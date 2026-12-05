@@ -1996,6 +1996,86 @@ describe("Live Activity late push results (#174)", () => {
     expect(await first.json()).toMatchObject({ activityId: c });
   });
 
+  it("2: refuses a replaced start's delayed first upload while an older unsent end waits", async () => {
+    const a = await startedId(start({ title: "A", status: "Running", deviceIds: [D1] }));
+    const endedA = await agent(`/${a}/end`, WRITE_SECRET, { method: "POST", body: "{}" });
+    expect(await endedA.json()).toMatchObject({ accepted: 0, failed: 1, updateTokenPending: true });
+    const b = await startedId(start({ title: "B", status: "Starting", deviceIds: [D1] }));
+    const c = await startedId(
+      start({ title: "C", status: "Starting", replace: true, deviceIds: [D1] }),
+    );
+    expect(activityRow(b)?.status).toBe("ended");
+    expect(
+      (await registerInBackground(deliveryRow(c).id, "native-c1", "c1".repeat(32))).status,
+    ).toBe(200);
+
+    const untouched = deliveryRow(a);
+    const callsBefore = apnsCalls.length;
+    const late = await registerUpdateToken(undefined, "native-b1", "b1".repeat(32));
+    expect(late.status).toBe(409);
+    expect(apnsCalls).toHaveLength(callsBefore);
+    expect(deliveryRow(a)).toEqual(untouched);
+    expect(deliveryRow(b)).toMatchObject({ nativeActivityId: null, updateTokenCiphertext: null });
+    expect(deliveryRow(c)).toMatchObject({ status: "active", nativeActivityId: "native-c1" });
+  });
+
+  it("2: refuses an upload naming neither activity while a replaced start may be on screen", async () => {
+    const a = await startedId(start({ title: "A", status: "Running", deviceIds: [D1] }));
+    const b = await startedId(
+      start({ title: "B", status: "Starting", replace: true, deviceIds: [D1] }),
+    );
+    const late = await registerUpdateToken(undefined, undefined, "a7".repeat(32));
+    expect(late.status).toBe(409);
+    expect(deliveryRow(a)).toMatchObject({ nativeActivityId: null, updateTokenCiphertext: null });
+    expect(deliveryRow(b)).toMatchObject({ nativeActivityId: null, updateTokenCiphertext: null });
+
+    await db.delete(schema.liveActivity);
+    const c = await startedId(start({ title: "C", status: "Running", deviceIds: [D1] }));
+    const only = await registerUpdateToken(undefined, undefined, "c7".repeat(32));
+    expect(only.status).toBe(200);
+    expect(await only.json()).toMatchObject({ activityId: c });
+    expect(plain(deliveryRow(c).updateTokenCiphertext)).toBe("c7".repeat(32));
+  });
+
+  it.each([
+    { name: "a conclusive 410 does not block", result: GONE, status: 200 },
+    { name: "a 503 keeps it ambiguous", result: UNAVAILABLE, status: 409 },
+  ])("2: a replaced start's late rejection: $name", async ({ result, status }) => {
+    const held = holdPush("start", { token: PUSH_TO_START[D1] });
+    const pendingA = start({ title: "A", status: "Starting", deviceIds: [D1] });
+    await held.entered;
+    const a = heldActivityId();
+    const b = await startedId(
+      start({ title: "B", status: "Starting", replace: true, deviceIds: [D1] }),
+    );
+    held.release(result);
+    expect((await pendingA).status).toBe(201);
+    expect(attempts(a, "start")).toMatchObject([{ apnsStatus: result.status }]);
+
+    const first = await registerUpdateToken(undefined, "native-b8", "b8".repeat(32));
+    expect(first.status).toBe(status);
+    expect(deliveryRow(b).nativeActivityId).toBe(status === 200 ? "native-b8" : null);
+  });
+
+  it("2: a replaced delivery whose end APNs accepted does not block its successor", async () => {
+    const a = await startedId(start({ title: "A", status: "Running", deviceIds: [D1] }));
+    expect((await registerUpdateToken(undefined, undefined, "a8".repeat(32))).status).toBe(200);
+    const b = await startedId(
+      start({ title: "B", status: "Starting", replace: true, deviceIds: [D1] }),
+    );
+    expect(deliveryRow(a)).toMatchObject({
+      status: "ended",
+      nativeActivityId: null,
+      updateTokenCiphertext: null,
+      lastEvent: "end",
+      lastApnsStatus: 200,
+    });
+
+    const first = await registerUpdateToken(undefined, "native-b10", "ba".repeat(32));
+    expect(first.status).toBe(200);
+    expect(await first.json()).toMatchObject({ activityId: b });
+  });
+
   it("3: absorbs a replaced start's late result without reviving it or reclaiming its key", async () => {
     const held = holdPush("start", { token: PUSH_TO_START[D1] });
     const pendingA = start({ title: "A", status: "Starting", key: "race-key", deviceIds: [D1] });
@@ -2158,48 +2238,102 @@ describe("Live Activity late push results (#174)", () => {
   ])(
     "5: keeps an explicit end's $name outcome after a successor cleans up its delivery",
     async ({ result }) => {
-      const a = await startedId(start({ title: "A", status: "Running", deviceIds: [D1] }));
-      expect((await registerUpdateToken(undefined, "native-end-a", "e1".repeat(32))).status).toBe(
-        200,
-      );
-      const held = holdPush("end", { activityId: a });
+      // Distinct clock readings, so an end that overwrote the cleanup's time would show.
+      const base = Date.now();
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        vi.setSystemTime(base);
+        const a = await startedId(start({ title: "A", status: "Running", deviceIds: [D1] }));
+        expect((await registerUpdateToken(undefined, "native-end-a", "e1".repeat(32))).status).toBe(
+          200,
+        );
+        const held = holdPush("end", { activityId: a });
+        const ending = agent(`/${a}/end`, WRITE_SECRET, { method: "POST", body: "{}" });
+        await held.entered;
+
+        vi.setSystemTime(base + 60_000);
+        const b = await startedId(start({ title: "B", status: "Starting", deviceIds: [D1] }));
+        expect(deliveryRow(a).endedAt?.getTime()).toBe(base + 60_000);
+        expect((await registerUpdateToken(undefined, "native-end-b", "e2".repeat(32))).status).toBe(
+          200,
+        );
+
+        vi.setSystemTime(base + 120_000);
+        held.release(result);
+        const ended = await ending;
+        expect(ended.status).toBe(200);
+        expect(await ended.json()).toMatchObject({
+          accepted: result.accepted ? 1 : 0,
+          failed: result.accepted ? 0 : 1,
+          activity: { status: "ended" },
+        });
+        expect(deliveryRow(a).endedAt?.getTime()).toBe(base + 60_000);
+        expect(deliveryRow(a)).toMatchObject({
+          status: "ended",
+          lastEvent: "end",
+          lastSequence: 1,
+          lastApnsStatus: result.status,
+          lastApnsReason: result.reason,
+          lastAttemptAt: new Date(base + 120_000),
+        });
+        expect(plain(deliveryRow(a).updateTokenCiphertext)).toBe(
+          result.accepted ? "e1".repeat(32) : null,
+        );
+        expect(deliveryRow(b)).toMatchObject({
+          status: "active",
+          nativeActivityId: "native-end-b",
+        });
+        expect(plain(deliveryRow(b).updateTokenCiphertext)).toBe("e2".repeat(32));
+        expect(activityRow(b)?.status).toBe("active");
+        expect(activityRow(a)).toMatchObject({
+          status: "ended",
+          acceptedCount: result.accepted ? 1 : 0,
+          failedCount: result.accepted ? 0 : 1,
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each([
+    { name: "503", result: UNAVAILABLE },
+    { name: "transport failure", result: { status: 0, reason: "Timeout", accepted: false } },
+  ])(
+    "5: a late $name start after registration leaves a held explicit end its outcome",
+    async ({ result }) => {
+      const heldStart = holdPush("start", { token: PUSH_TO_START[D1] });
+      const pending = start({ title: "A", status: "Starting", deviceIds: [D1] });
+      await heldStart.entered;
+      const a = heldActivityId();
+      expect(
+        (await registerUpdateToken(undefined, "native-late-fail", "f5".repeat(32))).status,
+      ).toBe(200);
+      expect(deliveryRow(a).status).toBe("active");
+      const heldEnd = holdPush("end", { activityId: a });
       const ending = agent(`/${a}/end`, WRITE_SECRET, { method: "POST", body: "{}" });
-      await held.entered;
+      await heldEnd.entered;
 
-      const b = await startedId(start({ title: "B", status: "Starting", deviceIds: [D1] }));
-      const cleanedAt = deliveryRow(a).endedAt;
-      expect(cleanedAt).toBeInstanceOf(Date);
-      expect((await registerUpdateToken(undefined, "native-end-b", "e2".repeat(32))).status).toBe(
-        200,
-      );
+      heldStart.release(result);
+      expect((await pending).status).toBe(201);
+      expect(attempts(a, "start")).toMatchObject([{ apnsStatus: result.status || null }]);
 
-      held.release(result);
+      heldEnd.release(OK);
       const ended = await ending;
       expect(ended.status).toBe(200);
       expect(await ended.json()).toMatchObject({
-        accepted: result.accepted ? 1 : 0,
-        failed: result.accepted ? 0 : 1,
+        accepted: 1,
+        failed: 0,
         activity: { status: "ended" },
       });
       expect(deliveryRow(a)).toMatchObject({
         status: "ended",
-        endedAt: cleanedAt,
         lastEvent: "end",
         lastSequence: 1,
-        lastApnsStatus: result.status,
-        lastApnsReason: result.reason,
+        lastApnsStatus: 200,
       });
-      expect(plain(deliveryRow(a).updateTokenCiphertext)).toBe(
-        result.accepted ? "e1".repeat(32) : null,
-      );
-      expect(deliveryRow(b)).toMatchObject({ status: "active", nativeActivityId: "native-end-b" });
-      expect(plain(deliveryRow(b).updateTokenCiphertext)).toBe("e2".repeat(32));
-      expect(activityRow(b)?.status).toBe("active");
-      expect(activityRow(a)).toMatchObject({
-        status: "ended",
-        acceptedCount: result.accepted ? 1 : 0,
-        failedCount: result.accepted ? 0 : 1,
-      });
+      expect(deliveryRow(a).endedAt).toBeInstanceOf(Date);
+      expect(activityRow(a)).toMatchObject({ status: "ended", acceptedCount: 1, failedCount: 0 });
     },
   );
 

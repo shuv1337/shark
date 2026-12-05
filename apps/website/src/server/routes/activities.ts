@@ -24,10 +24,15 @@ import {
   desc,
   eq,
   exists,
+  gt,
+  gte,
   inArray,
   isNotNull,
   isNull,
+  lt,
   lte,
+  ne,
+  notExists,
   or,
   sql,
 } from "drizzle-orm";
@@ -138,6 +143,41 @@ export function registrableLiveActivityDelivery() {
       inArray(liveActivityDelivery.status, LIVE_DELIVERY_STATES),
     ),
     and(unsentExplicitEnd(), isNull(liveActivityDelivery.updateTokenCiphertext)),
+  );
+}
+
+/**
+ * A delivery that never bound a native activity or token, yet whose start may have put one on
+ * the phone: the start is outstanding, accepted, or failed without a conclusive APNs rejection,
+ * and the activity has not expired. An end APNs accepted has dismissed it. Live or ended alike,
+ * any such delivery could be the source of an upload that names no server activity, so a first
+ * upload is only unambiguous while one exists. Queries must join `liveActivity`.
+ */
+export function unboundDeliveryMayBeOnDevice(now: Date) {
+  return and(
+    isNull(liveActivityDelivery.nativeActivityId),
+    isNull(liveActivityDelivery.updateTokenCiphertext),
+    gt(liveActivity.expiresAt, now),
+    or(
+      isNull(liveActivityDelivery.lastEvent),
+      ne(liveActivityDelivery.lastEvent, "end"),
+      isNull(liveActivityDelivery.lastApnsStatus),
+      ne(liveActivityDelivery.lastApnsStatus, 200),
+    ),
+    notExists(
+      db
+        .select({ id: liveActivityDeliveryAttempt.id })
+        .from(liveActivityDeliveryAttempt)
+        .where(
+          and(
+            eq(liveActivityDeliveryAttempt.deliveryId, liveActivityDelivery.id),
+            eq(liveActivityDeliveryAttempt.event, "start"),
+            gte(liveActivityDeliveryAttempt.apnsStatus, 400),
+            lt(liveActivityDeliveryAttempt.apnsStatus, 500),
+            ne(liveActivityDeliveryAttempt.apnsStatus, 429),
+          ),
+        ),
+    ),
   );
 }
 
@@ -412,8 +452,11 @@ async function recordDelivery(
       const owns =
         live ||
         (current.status === "ended" &&
-          (current.lastEvent !== "end" || current.lastSequence <= sequence));
+          (current.lastEvent !== "end" || current.lastSequence === sequence));
       if (owns) set = { ...outcome, status: "ended", endedAt: current.endedAt ?? now };
+    } else if (eventName === "start" && !result.accepted && current.status === "active") {
+      // The native activity registered its token, so it exists on the phone: a late start
+      // failure leaves the delivery and any later event's outcome alone.
     } else if (live) {
       // A late start or update never reopens a terminal delivery; on a live one it never
       // replaces a newer event's outcome.
@@ -1007,39 +1050,42 @@ export async function findBlockingDeliveries(
   now: Date,
 ): Promise<BlockingDelivery[]> {
   if (deviceIds.length === 0) return [];
-  const occupied = await db
-    .select({ delivery: liveActivityDelivery, activity: liveActivity })
-    .from(liveActivityDelivery)
-    .innerJoin(liveActivity, eq(liveActivity.id, liveActivityDelivery.activityId))
-    .where(
-      and(
-        inArray(liveActivityDelivery.deviceId, deviceIds),
-        inArray(liveActivityDelivery.status, ["pending", "accepted", "active"]),
-        isNull(liveActivity.interactionId),
-      ),
-    );
   const live = (item: BlockingDelivery) =>
     item.activity.expiresAt > now &&
     ["starting", "active", "partial"].includes(item.activity.status);
-  const expired = occupied.filter((item) => !live(item)).map((item) => item.delivery.id);
-  if (expired.length > 0) {
-    // A marker-free release: an explicit end still in flight for this delivery keeps
-    // ownership of its outcome, and an existing end time is never moved.
-    await db
-      .update(liveActivityDelivery)
-      .set({
-        status: "ended",
-        endedAt: sql`coalesce(${liveActivityDelivery.endedAt}, ${now.getTime()})`,
-        updatedAt: now,
-      })
+  return db.transaction((tx) => {
+    const occupied = tx
+      .select({ delivery: liveActivityDelivery, activity: liveActivity })
+      .from(liveActivityDelivery)
+      .innerJoin(liveActivity, eq(liveActivity.id, liveActivityDelivery.activityId))
       .where(
         and(
-          inArray(liveActivityDelivery.id, expired),
-          inArray(liveActivityDelivery.status, LIVE_DELIVERY_STATES),
+          inArray(liveActivityDelivery.deviceId, deviceIds),
+          inArray(liveActivityDelivery.status, ["pending", "accepted", "active"]),
+          isNull(liveActivity.interactionId),
         ),
-      );
-  }
-  return occupied.filter(live);
+      )
+      .all();
+    const expired = occupied.filter((item) => !live(item)).map((item) => item.delivery.id);
+    if (expired.length > 0) {
+      // A marker-free release: an explicit end still in flight for this delivery keeps
+      // ownership of its outcome, and an existing end time is never moved.
+      tx.update(liveActivityDelivery)
+        .set({
+          status: "ended",
+          endedAt: sql`coalesce(${liveActivityDelivery.endedAt}, ${now.getTime()})`,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            inArray(liveActivityDelivery.id, expired),
+            inArray(liveActivityDelivery.status, LIVE_DELIVERY_STATES),
+          ),
+        )
+        .run();
+    }
+    return occupied.filter(live);
+  });
 }
 
 export type ReplacementPlan = { activity: ActivityRow; deliveries: DeliveryRow[] }[];

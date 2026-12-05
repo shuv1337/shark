@@ -6,7 +6,7 @@ import {
   liveActivityPushToStartTokenSchema,
   liveActivityUpdateTokenSchema,
 } from "@hark/contracts";
-import { and, count, desc, eq, gt, inArray, isNull, lte, ne } from "drizzle-orm";
+import { and, count, desc, eq, inArray, isNull, ne } from "drizzle-orm";
 import { Hono } from "hono";
 import { db } from "../db";
 import {
@@ -30,7 +30,11 @@ import {
   requireAuth,
   requireScopes,
 } from "../middleware";
-import { registrableLiveActivityDelivery, replayLateTerminalDelivery } from "./activities";
+import {
+  registrableLiveActivityDelivery,
+  replayLateTerminalDelivery,
+  unboundDeliveryMayBeOnDevice,
+} from "./activities";
 
 /**
  * Whether a registration may move a device row off another account. A push
@@ -227,7 +231,6 @@ export const devicesRoute = new Hono<AuthedEnv>()
         id: liveActivityDelivery.id,
         activityId: liveActivityDelivery.activityId,
         activityStatus: liveActivity.status,
-        createdAt: liveActivityDelivery.createdAt,
       };
       let candidate: { id: string; activityId: string; activityStatus: string } | undefined;
       // A native activity this device already registered is pinned to its own delivery. If
@@ -272,12 +275,12 @@ export const devicesRoute = new Hono<AuthedEnv>()
         if (candidates.length > 1) return { kind: "ambiguous" } as const;
         const first = candidates[0];
         if (!first) return { kind: "delivery-not-found" } as const;
-        // A first upload without a server activity ID cannot tell a replacement's native
-        // activity from an older one that never registered and may still be on screen. While
-        // such a predecessor is unexpired, refuse; the replacement binds through its signed
-        // background registration instead.
-        if (parsed.data.nativeActivityId && !parsed.data.activityId) {
-          const predecessor = tx
+        // An upload without a server activity ID cannot tell this delivery's native activity
+        // from any other unbound one that may be on screen, whichever started first. While
+        // another exists, refuse; the right delivery binds through its signed background
+        // registration instead.
+        if (!parsed.data.activityId) {
+          const other = tx
             .select({ id: liveActivityDelivery.id })
             .from(liveActivityDelivery)
             .innerJoin(liveActivity, eq(liveActivity.id, liveActivityDelivery.activityId))
@@ -285,15 +288,14 @@ export const devicesRoute = new Hono<AuthedEnv>()
               and(
                 eq(liveActivityDelivery.deviceId, registeredDevice.id),
                 eq(liveActivity.userId, userId),
+                eq(liveActivity.schemaVersion, parsed.data.schemaVersion),
+                eq(liveActivityDelivery.schemaVersion, parsed.data.schemaVersion),
                 ne(liveActivityDelivery.id, first.id),
-                eq(liveActivityDelivery.status, "ended"),
-                isNull(liveActivityDelivery.nativeActivityId),
-                lte(liveActivityDelivery.createdAt, first.createdAt),
-                gt(liveActivity.expiresAt, now),
+                unboundDeliveryMayBeOnDevice(now),
               ),
             )
             .get();
-          if (predecessor) return { kind: "ambiguous" } as const;
+          if (other) return { kind: "ambiguous" } as const;
         }
         candidate = first;
       }
