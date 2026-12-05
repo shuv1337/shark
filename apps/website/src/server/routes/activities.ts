@@ -18,7 +18,19 @@ import {
   liveActivityStateDiagnostic,
   liveActivityUpdateSchema,
 } from "@hark/contracts";
-import { and, count, desc, eq, inArray, isNotNull, isNull, lte, or, sql } from "drizzle-orm";
+import {
+  and,
+  count,
+  desc,
+  eq,
+  exists,
+  inArray,
+  isNotNull,
+  isNull,
+  lte,
+  or,
+  sql,
+} from "drizzle-orm";
 import { Hono } from "hono";
 import { db, type Executor } from "../db";
 import {
@@ -66,6 +78,8 @@ export type ActivityRequester =
   | { requesterTokenId?: never; requesterServiceId: string };
 
 const MISSING_UPDATE_TOKEN = "MissingUpdateToken";
+const LIVE_ACTIVITY_STATES = ["starting", "active", "partial"];
+const LIVE_DELIVERY_STATES = ["pending", "accepted", "active"];
 // The reasons isInvalidApnsTokenReason accepts, for SQL predicates.
 const INVALID_UPDATE_TOKEN_REASONS = ["BadDeviceToken", "DeviceTokenNotForTopic", "Unregistered"];
 
@@ -80,6 +94,34 @@ export function unsentTerminalDelivery() {
     and(
       isNull(liveActivityDelivery.lastApnsStatus),
       inArray(liveActivityDelivery.lastApnsReason, INVALID_UPDATE_TOKEN_REASONS),
+    ),
+  );
+}
+
+/**
+ * An ended delivery whose explicit end never reached the phone and can be replayed once its
+ * native activity registers an update token. The end must have been attempted on this delivery
+ * at the activity's end sequence: an implicit replacement end can stamp the same sequence on a
+ * sibling delivery, but it never records an attempt, so it can never borrow another device's end.
+ */
+function unsentExplicitEnd() {
+  return and(
+    eq(liveActivity.status, "ended"),
+    eq(liveActivityDelivery.status, "ended"),
+    eq(liveActivityDelivery.lastEvent, "end"),
+    unsentTerminalDelivery(),
+    exists(
+      db
+        .select({ id: liveActivityDeliveryAttempt.id })
+        .from(liveActivityDeliveryAttempt)
+        .where(
+          and(
+            eq(liveActivityDeliveryAttempt.activityId, liveActivity.id),
+            eq(liveActivityDeliveryAttempt.deliveryId, liveActivityDelivery.id),
+            eq(liveActivityDeliveryAttempt.event, "end"),
+            eq(liveActivityDeliveryAttempt.sequence, liveActivity.sequence),
+          ),
+        ),
     ),
   );
 }
@@ -243,6 +285,25 @@ export async function enforceAgentRateLimit(
   return agentRateLimit(token, billing.limits);
 }
 
+type PushResult = Awaited<ReturnType<typeof sendLiveActivityPush>>;
+/** The credential a push actually used. Never logged or persisted. */
+type SentCredential = { token: string; environment: string };
+type DeliveryPush = { result: PushResult; credential: SentCredential | null };
+
+/** Whether a stored credential is still the one that was sent (ciphertexts differ per write). */
+function storesCredential(
+  ciphertext: string | null | undefined,
+  environment: string | null | undefined,
+  sent: SentCredential | null,
+): boolean {
+  if (!sent || !ciphertext || environment !== sent.environment) return false;
+  try {
+    return decryptLiveActivityToken(ciphertext) === sent.token;
+  } catch {
+    return false;
+  }
+}
+
 async function recordDelivery(
   operationId: string,
   requester: ActivityRequester,
@@ -250,23 +311,27 @@ async function recordDelivery(
   delivery: DeliveryRow,
   eventName: LiveActivityApnsEvent,
   sequence: number,
-  result: Awaited<ReturnType<typeof sendLiveActivityPush>>,
+  result: PushResult,
+  credential: SentCredential | null,
 ): Promise<void> {
   const now = new Date();
   // Status 0 is a result SHark produced without reaching APNs, so it must not clear a token.
-  const invalid = result.status !== 0 && isInvalidApnsTokenReason(result.reason);
+  const rejected = result.status !== 0 && isInvalidApnsTokenReason(result.reason);
   db.transaction((tx) => {
-    // The push was in flight outside this transaction. If the delivery has
-    // since left the active set (a newer Live Activity replaced it, or it
-    // ended or expired), keep that status: reviving it would clash with the
-    // device's new active delivery (one active task per device).
+    // The push was in flight outside this transaction: another request may have
+    // ended, replaced, or rotated this delivery since. Decide from the current row.
     const current = tx
-      .select({ status: liveActivityDelivery.status })
+      .select({
+        status: liveActivityDelivery.status,
+        lastEvent: liveActivityDelivery.lastEvent,
+        lastSequence: liveActivityDelivery.lastSequence,
+        endedAt: liveActivityDelivery.endedAt,
+        environment: liveActivityDelivery.environment,
+        updateTokenCiphertext: liveActivityDelivery.updateTokenCiphertext,
+      })
       .from(liveActivityDelivery)
       .where(eq(liveActivityDelivery.id, delivery.id))
       .get();
-    const settled =
-      current !== undefined && !["pending", "accepted", "active"].includes(current.status);
     tx.insert(liveActivityDeliveryAttempt)
       .values({
         id: newId("laa"),
@@ -282,41 +347,83 @@ async function recordDelivery(
         createdAt: now,
       })
       .run();
+    if (!current) return;
+
+    // APNs rejected the credential it was sent. Clear it only while it is still the stored
+    // one: a token rotated (or re-registered elsewhere) during the push survives.
+    let clearUpdateToken = false;
+    if (rejected && eventName === "start") {
+      const target = tx
+        .select({
+          token: device.liveActivityPushToStartTokenCiphertext,
+          environment: device.liveActivityTokenEnvironment,
+        })
+        .from(device)
+        .where(eq(device.id, delivery.deviceId))
+        .get();
+      if (storesCredential(target?.token, target?.environment, credential)) {
+        tx.update(device)
+          .set({
+            liveActivityPushToStartTokenCiphertext: null,
+            liveActivityTokenEnvironment: null,
+            liveActivitySchemaVersion: null,
+            liveActivityTokenUpdatedAt: null,
+          })
+          .where(eq(device.id, delivery.deviceId))
+          .run();
+      }
+    } else if (rejected) {
+      clearUpdateToken = storesCredential(
+        current.updateTokenCiphertext,
+        current.environment,
+        credential,
+      );
+    }
+
+    const outcome = {
+      lastEvent: eventName,
+      lastSequence: sequence,
+      lastApnsStatus: result.status || null,
+      lastApnsReason: result.reason,
+      lastApnsId: result.apnsId,
+      lastAttemptAt: now,
+    };
+    const live = LIVE_DELIVERY_STATES.includes(current.status);
+    let set: Partial<typeof liveActivityDelivery.$inferInsert> = {};
+    if (eventName === "end") {
+      // An explicit end owns its outcome on a live delivery, or on one a cleanup released
+      // without a terminal marker of its own. It never overrides another end's marker or
+      // an ownership revocation.
+      const owns =
+        live ||
+        (current.status === "ended" &&
+          (current.lastEvent !== "end" || current.lastSequence === sequence));
+      if (owns) set = { ...outcome, status: "ended", endedAt: current.endedAt ?? now };
+    } else if (eventName === "start" && !result.accepted && current.status === "active") {
+      // The native activity registered its token, so it exists on the phone: a late start
+      // failure leaves the delivery and any later event's outcome alone.
+    } else if (live) {
+      // A late start or update never reopens a terminal delivery; on a live one it never
+      // replaces a newer event's outcome.
+      set = {
+        status: result.accepted
+          ? current.status === "active"
+            ? "active"
+            : "accepted"
+          : eventName === "start"
+            ? "failed"
+            : current.status,
+        ...(sequence >= current.lastSequence && current.lastEvent !== "end" ? outcome : {}),
+      };
+    }
+    if (clearUpdateToken) {
+      set = { ...set, updateTokenCiphertext: null, updateTokenUpdatedAt: null };
+    }
+    if (Object.keys(set).length === 0) return;
     tx.update(liveActivityDelivery)
-      .set({
-        status:
-          eventName === "end"
-            ? "ended"
-            : settled
-              ? current.status
-              : result.accepted
-                ? "accepted"
-                : eventName === "start"
-                  ? "failed"
-                  : delivery.status,
-        lastEvent: eventName,
-        lastSequence: sequence,
-        lastApnsStatus: result.status || null,
-        lastApnsReason: result.reason,
-        lastApnsId: result.apnsId,
-        lastAttemptAt: now,
-        updatedAt: now,
-        ...(eventName === "end" ? { endedAt: now } : settled ? {} : { endedAt: null }),
-        ...(invalid ? { updateTokenCiphertext: null, updateTokenUpdatedAt: null } : {}),
-      })
+      .set({ ...set, updatedAt: now })
       .where(eq(liveActivityDelivery.id, delivery.id))
       .run();
-    if (invalid && eventName === "start") {
-      tx.update(device)
-        .set({
-          liveActivityPushToStartTokenCiphertext: null,
-          liveActivityTokenEnvironment: null,
-          liveActivitySchemaVersion: null,
-          liveActivityTokenUpdatedAt: null,
-        })
-        .where(eq(device.id, delivery.deviceId))
-        .run();
-    }
   });
 }
 
@@ -324,7 +431,7 @@ async function sendDeliveryEvent(
   row: ActivityRow,
   delivery: DeliveryRow,
   eventName: LiveActivityApnsEvent,
-): Promise<Awaited<ReturnType<typeof sendLiveActivityPush>>> {
+): Promise<DeliveryPush> {
   const props = liveActivityPropsSchema.parse(row.props);
   const linkedInteraction = props.interaction
     ? await db
@@ -340,10 +447,8 @@ async function sendDeliveryEvent(
     (linkedInteraction.status !== "pending" || linkedInteraction.expiresAt <= new Date())
   ) {
     return {
-      status: 0,
-      apnsId: null,
-      reason: "InteractionTerminal",
-      accepted: false,
+      result: { status: 0, apnsId: null, reason: "InteractionTerminal", accepted: false },
+      credential: null,
     };
   }
   let encryptedToken: string | null;
@@ -363,16 +468,24 @@ async function sendDeliveryEvent(
       ? delivery.lastApnsReason
       : null;
     return {
-      status: 0,
-      apnsId: null,
-      reason:
-        eventName === "start" ? "MissingPushToStartToken" : (invalidated ?? MISSING_UPDATE_TOKEN),
-      accepted: false,
+      result: {
+        status: 0,
+        apnsId: null,
+        reason:
+          eventName === "start" ? "MissingPushToStartToken" : (invalidated ?? MISSING_UPDATE_TOKEN),
+        accepted: false,
+      },
+      credential: null,
     };
   }
+  let credential: SentCredential | null = null;
   try {
-    return await sendLiveActivityPush(
-      decryptLiveActivityToken(encryptedToken),
+    credential = {
+      token: decryptLiveActivityToken(encryptedToken),
+      environment: delivery.environment,
+    };
+    const result = await sendLiveActivityPush(
+      credential.token,
       delivery.environment as "sandbox" | "production",
       {
         event: eventName,
@@ -409,12 +522,16 @@ async function sendDeliveryEvent(
       },
       10,
     );
+    return { result, credential };
   } catch (error) {
     return {
-      status: 0,
-      apnsId: null,
-      reason: error instanceof Error ? error.message : "DeliveryFailed",
-      accepted: false,
+      result: {
+        status: 0,
+        apnsId: null,
+        reason: error instanceof Error ? error.message : "DeliveryFailed",
+        accepted: false,
+      },
+      credential,
     };
   }
 }
@@ -428,7 +545,7 @@ export async function dispatchLiveActivity(
 ): Promise<{ accepted: number; failed: number; errors: string[]; updateTokenPending: boolean }> {
   const results = await Promise.all(
     deliveries.map(async (delivery) => {
-      const result = await sendDeliveryEvent(row, delivery, eventName);
+      const { result, credential } = await sendDeliveryEvent(row, delivery, eventName);
       await recordDelivery(
         operationId,
         requester,
@@ -437,6 +554,7 @@ export async function dispatchLiveActivity(
         eventName,
         row.sequence,
         result,
+        credential,
       );
       return result;
     }),
@@ -451,6 +569,84 @@ export async function dispatchLiveActivity(
       event: eventName,
     }),
   };
+}
+
+/**
+ * Records a dispatch's outcome on its activity once the pushes return. The pushes ran outside
+ * any transaction, so this re-reads the activity: a terminal activity absorbs the result
+ * unchanged, and a newer operation's sequence, props, and counts are never overwritten. A start
+ * whose sequence was superseded by a token-pending update still settles a `starting` activity
+ * from its deliveries' current statuses. Returns the fresh activity, for the response.
+ */
+export function recordActivityDispatch(
+  row: ActivityRow,
+  eventName: LiveActivityApnsEvent,
+  deliveries: readonly DeliveryRow[],
+  result: { accepted: number; failed: number },
+  updatedAt?: Date,
+): ActivityRow {
+  return db.transaction((tx) => {
+    const current = tx.select().from(liveActivity).where(eq(liveActivity.id, row.id)).get();
+    if (!current) return row;
+    const counts = {
+      acceptedCount: result.accepted,
+      failedCount: result.failed,
+      ...(updatedAt ? { updatedAt } : {}),
+    };
+    const write = (values: Partial<typeof liveActivity.$inferInsert>) =>
+      tx
+        .update(liveActivity)
+        .set(values)
+        .where(
+          and(
+            eq(liveActivity.id, current.id),
+            eq(liveActivity.sequence, current.sequence),
+            eq(liveActivity.status, current.status),
+          ),
+        )
+        .returning()
+        .get() ?? current;
+    if (eventName === "end") {
+      return current.status === "ended" && current.sequence === row.sequence
+        ? write(counts)
+        : current;
+    }
+    if (!LIVE_ACTIVITY_STATES.includes(current.status)) return current;
+    if (eventName === "update") {
+      if (current.sequence !== row.sequence) return current;
+      const retryable = deliveries.some((delivery) =>
+        LIVE_DELIVERY_STATES.includes(delivery.status),
+      );
+      const status =
+        result.accepted === 0
+          ? retryable
+            ? current.status
+            : "failed"
+          : result.failed > 0
+            ? "partial"
+            : "active";
+      return write({ status, ...counts });
+    }
+    const statuses = tx
+      .select({ status: liveActivityDelivery.status })
+      .from(liveActivityDelivery)
+      .where(eq(liveActivityDelivery.activityId, current.id))
+      .all()
+      .map((delivery) => delivery.status);
+    const pending = statuses.filter((status) => status === "pending").length;
+    const live = statuses.filter((status) => status === "accepted" || status === "active").length;
+    const status =
+      live === 0 && pending === 0
+        ? "failed"
+        : pending > 0
+          ? "starting"
+          : statuses.includes("failed")
+            ? "partial"
+            : "active";
+    if (current.sequence === row.sequence) return write({ status, ...counts });
+    if (current.status === "starting" && status !== "starting") return write({ status });
+    return current;
+  });
 }
 
 /**
@@ -517,11 +713,8 @@ export async function replayLateTerminalDelivery(
     .where(
       and(
         eq(liveActivity.id, activityId),
-        eq(liveActivity.status, "ended"),
         eq(liveActivityDelivery.id, deliveryId),
-        eq(liveActivityDelivery.status, "ended"),
-        eq(liveActivityDelivery.lastEvent, "end"),
-        unsentTerminalDelivery(),
+        unsentExplicitEnd(),
         isNotNull(liveActivityDelivery.updateTokenCiphertext),
       ),
     )
@@ -566,7 +759,13 @@ export async function replayLateTerminalDelivery(
         acceptedCount: sql`${liveActivity.acceptedCount} + ${result.accepted}`,
         failedCount: sql`max(0, ${liveActivity.failedCount} - 1 + ${result.failed})`,
       })
-      .where(eq(liveActivity.id, activityId)),
+      .where(
+        and(
+          eq(liveActivity.id, activityId),
+          eq(liveActivity.sequence, candidate.activity.sequence),
+          eq(liveActivity.status, "ended"),
+        ),
+      ),
   ]);
   return { accepted: result.accepted, failed: result.failed };
 }
@@ -682,17 +881,11 @@ export async function startInteractionLiveActivity(
     "start",
     requester,
   );
-  const status = result.accepted === 0 ? "failed" : result.failed > 0 ? "partial" : "active";
-  await Promise.all([
-    db
-      .update(liveActivity)
-      .set({ status, acceptedCount: result.accepted, failedCount: result.failed })
-      .where(eq(liveActivity.id, activityId)),
-    db
-      .update(liveActivityOperation)
-      .set({ acceptedCount: result.accepted, failedCount: result.failed })
-      .where(eq(liveActivityOperation.id, operationId)),
-  ]);
+  recordActivityDispatch(created.activityRow, "start", created.deliveries, result);
+  await db
+    .update(liveActivityOperation)
+    .set({ acceptedCount: result.accepted, failedCount: result.failed })
+    .where(eq(liveActivityOperation.id, operationId));
   return { activityId, ...result };
 }
 
@@ -802,28 +995,42 @@ export async function findBlockingDeliveries(
   now: Date,
 ): Promise<BlockingDelivery[]> {
   if (deviceIds.length === 0) return [];
-  const occupied = await db
-    .select({ delivery: liveActivityDelivery, activity: liveActivity })
-    .from(liveActivityDelivery)
-    .innerJoin(liveActivity, eq(liveActivity.id, liveActivityDelivery.activityId))
-    .where(
-      and(
-        inArray(liveActivityDelivery.deviceId, deviceIds),
-        inArray(liveActivityDelivery.status, ["pending", "accepted", "active"]),
-        isNull(liveActivity.interactionId),
-      ),
-    );
   const live = (item: BlockingDelivery) =>
     item.activity.expiresAt > now &&
     ["starting", "active", "partial"].includes(item.activity.status);
-  const expired = occupied.filter((item) => !live(item)).map((item) => item.delivery.id);
-  if (expired.length > 0) {
-    await db
-      .update(liveActivityDelivery)
-      .set({ status: "ended", endedAt: now, updatedAt: now })
-      .where(inArray(liveActivityDelivery.id, expired));
-  }
-  return occupied.filter(live);
+  return db.transaction((tx) => {
+    const occupied = tx
+      .select({ delivery: liveActivityDelivery, activity: liveActivity })
+      .from(liveActivityDelivery)
+      .innerJoin(liveActivity, eq(liveActivity.id, liveActivityDelivery.activityId))
+      .where(
+        and(
+          inArray(liveActivityDelivery.deviceId, deviceIds),
+          inArray(liveActivityDelivery.status, ["pending", "accepted", "active"]),
+          isNull(liveActivity.interactionId),
+        ),
+      )
+      .all();
+    const expired = occupied.filter((item) => !live(item)).map((item) => item.delivery.id);
+    if (expired.length > 0) {
+      // A marker-free release: an explicit end still in flight for this delivery keeps
+      // ownership of its outcome, and an existing end time is never moved.
+      tx.update(liveActivityDelivery)
+        .set({
+          status: "ended",
+          endedAt: sql`coalesce(${liveActivityDelivery.endedAt}, ${now.getTime()})`,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            inArray(liveActivityDelivery.id, expired),
+            inArray(liveActivityDelivery.status, LIVE_DELIVERY_STATES),
+          ),
+        )
+        .run();
+    }
+    return occupied.filter(live);
+  });
 }
 
 export type ReplacementPlan = { activity: ActivityRow; deliveries: DeliveryRow[] }[];
@@ -888,6 +1095,30 @@ export function endReplaced(tx: Executor, plan: ReplacementPlan, now: Date): Rep
     const activity = tx.select().from(liveActivity).where(eq(liveActivity.id, planned.id)).get();
     if (!activity) continue;
     const live = ["starting", "active", "partial"].includes(activity.status);
+    if (activity.status === "ended") {
+      // The activity was explicitly ended between the plan and this transaction, so that end
+      // owns these deliveries. Free the device without a replacement end: no new sequence, no
+      // push, and the update token stays for that end's outcome or replay.
+      if (deliveries.length > 0) {
+        tx.update(liveActivityDelivery)
+          .set({
+            status: "ended",
+            endedAt: sql`coalesce(${liveActivityDelivery.endedAt}, ${now.getTime()})`,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              inArray(
+                liveActivityDelivery.id,
+                deliveries.map((delivery) => delivery.id),
+              ),
+              inArray(liveActivityDelivery.status, LIVE_DELIVERY_STATES),
+            ),
+          )
+          .run();
+      }
+      continue;
+    }
     const ending: ActivityRow = {
       ...activity,
       sequence: activity.sequence + 1,
@@ -901,6 +1132,11 @@ export function endReplaced(tx: Executor, plan: ReplacementPlan, now: Date): Rep
           status: "ended",
           lastEvent: "end",
           lastSequence: ending.sequence,
+          // The previous event's outcome must not read as this end's until
+          // sendReplacementEnds records it.
+          lastApnsStatus: null,
+          lastApnsReason: null,
+          lastApnsId: null,
           lastAttemptAt: now,
           updatedAt: now,
           endedAt: now,
@@ -979,7 +1215,8 @@ export class ReplacementConflictError extends Error {
 export async function sendReplacementEnds(ended: ReplacedDelivery[], now: Date): Promise<void> {
   await Promise.all(
     ended.map(async ({ ending, delivery }) => {
-      const result = await sendDeliveryEvent(ending, delivery, "end");
+      const { result } = await sendDeliveryEvent(ending, delivery, "end");
+      // Only while this replacement's end still owns the delivery.
       await db
         .update(liveActivityDelivery)
         .set({
@@ -988,7 +1225,13 @@ export async function sendReplacementEnds(ended: ReplacedDelivery[], now: Date):
           lastApnsId: result.apnsId,
           lastAttemptAt: now,
         })
-        .where(eq(liveActivityDelivery.id, delivery.id));
+        .where(
+          and(
+            eq(liveActivityDelivery.id, delivery.id),
+            eq(liveActivityDelivery.lastEvent, "end"),
+            eq(liveActivityDelivery.lastSequence, ending.sequence),
+          ),
+        );
     }),
   );
 }
@@ -1490,18 +1733,11 @@ export const activitiesAgentRoute = new Hono<AgentEnv>()
       return c.json({ error: RATE_LIMIT_ERRORS[created.refused], retryAfterSeconds: 60 }, 429);
     }
     const { deliveries } = created;
-    let row = created.row;
     await sendReplacementEnds(created.ended, now);
-    const result = await dispatchLiveActivity(row, deliveries, operationId, "start", {
+    const result = await dispatchLiveActivity(created.row, deliveries, operationId, "start", {
       requesterTokenId: token.id,
     });
-    const status = result.accepted === 0 ? "failed" : result.failed > 0 ? "partial" : "active";
-    const [updatedRow] = await db
-      .update(liveActivity)
-      .set({ status, acceptedCount: result.accepted, failedCount: result.failed, updatedAt: now })
-      .where(eq(liveActivity.id, row.id))
-      .returning();
-    row = updatedRow ?? row;
+    const row = recordActivityDispatch(created.row, "start", deliveries, result, now);
     await db
       .update(liveActivityOperation)
       .set({ acceptedCount: result.accepted, failedCount: result.failed })
@@ -1655,32 +1891,14 @@ export const activitiesAgentRoute = new Hono<AgentEnv>()
       requesterTokenId: token.id,
     });
     trackActivityOutcome("live_activity_updated", token.userId, deliveries.length, result);
-    const retryable = deliveries.some((delivery) =>
-      ["pending", "accepted", "active"].includes(delivery.status),
-    );
-    const [updated] = await db
-      .update(liveActivity)
-      .set({
-        status:
-          result.accepted === 0
-            ? retryable
-              ? row.status
-              : "failed"
-            : result.failed > 0
-              ? "partial"
-              : "active",
-        acceptedCount: result.accepted,
-        failedCount: result.failed,
-      })
-      .where(eq(liveActivity.id, row.id))
-      .returning();
+    const updated = recordActivityDispatch(row, "update", deliveries, result);
     await db
       .update(liveActivityOperation)
       .set({ acceptedCount: result.accepted, failedCount: result.failed })
       .where(eq(liveActivityOperation.id, operationId));
     if (result.accepted > 0) await trackNotification(token.userId, operationId);
     return c.json<LiveActivityMutationResponse>({
-      activity: toLiveActivityDto(updated ?? row),
+      activity: toLiveActivityDto(updated),
       accepted: result.accepted,
       failed: result.failed,
       ...(result.errors.length ? { message: result.errors.join("; ") } : {}),
@@ -1805,18 +2023,14 @@ export const activitiesAgentRoute = new Hono<AgentEnv>()
       requesterTokenId: token.id,
     });
     trackActivityOutcome("live_activity_ended", token.userId, deliveries.length, result);
-    const [updated] = await db
-      .update(liveActivity)
-      .set({ acceptedCount: result.accepted, failedCount: result.failed })
-      .where(eq(liveActivity.id, row.id))
-      .returning();
+    const updated = recordActivityDispatch(row, "end", deliveries, result);
     await db
       .update(liveActivityOperation)
       .set({ acceptedCount: result.accepted, failedCount: result.failed })
       .where(eq(liveActivityOperation.id, operationId));
     if (result.accepted > 0) await trackNotification(token.userId, operationId);
     return c.json<LiveActivityMutationResponse>({
-      activity: toLiveActivityDto(updated ?? row),
+      activity: toLiveActivityDto(updated),
       accepted: result.accepted,
       failed: result.failed,
       ...(result.errors.length ? { message: result.errors.join("; ") } : {}),
