@@ -377,6 +377,9 @@ Deferred on purpose:
   push finishes after replacement, end, or expiry, while still recording the attempt. The re-read
   uses SHark's existing immediate write transaction. The webhook insert-conflict fallback returns
   SHark's existing 409 for a different payload, matching the transaction's idempotency recheck.
+  SHark also guards post-push activity status writes by sequence and live status, preserves the
+  terminal delivery outcome for late end replay, and excludes replaced deliveries from signed-in
+  token registration while their sibling deliveries remain live.
 
 ## Upstream review
 

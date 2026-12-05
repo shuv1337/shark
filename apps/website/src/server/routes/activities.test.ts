@@ -673,10 +673,11 @@ describe("Live Activity agent routes", () => {
     expect(oldDelivery).toMatchObject({ status: "ended", lastEvent: "end" });
   });
 
-  it("does not revive a delivery that a newer activity replaced mid-push", async () => {
+  it("does not revive a keyed activity or delivery that was replaced mid-push", async () => {
     const first = await start({
       title: "Old run",
       status: "Running",
+      key: "racing-run",
       deviceIds: ["activity_dev_1"],
     });
     expect(first.status).toBe(201);
@@ -691,17 +692,18 @@ describe("Live Activity agent routes", () => {
         .where(eq(schema.liveActivityDelivery.activityId, activity.id))
         .get();
     let replacement: Response | undefined;
-    let endedAt: Date | null | undefined;
+    let endedDelivery: ReturnType<typeof oldDelivery>;
     apnsState.duringPush = async (input) => {
       if (input.event !== "update") return;
       apnsState.duringPush = null;
       replacement = await start({
         title: "New run",
         status: "Starting",
+        key: "racing-run",
         replace: true,
         deviceIds: ["activity_dev_1"],
       });
-      endedAt = oldDelivery()?.endedAt;
+      endedDelivery = oldDelivery();
     };
 
     const response = await agent(`/${activity.id}`, WRITE_SECRET, {
@@ -711,8 +713,14 @@ describe("Live Activity agent routes", () => {
 
     expect(replacement?.status).toBe(201);
     expect(response.status).toBe(200);
-    expect(endedAt).toBeInstanceOf(Date);
-    expect(oldDelivery()).toMatchObject({ status: "ended", endedAt, lastEvent: "update" });
+    expect(await response.json()).toMatchObject({
+      activity: { id: activity.id, status: "ended", endedAt: expect.any(String) },
+    });
+    expect(
+      db.select().from(schema.liveActivity).where(eq(schema.liveActivity.id, activity.id)).get(),
+    ).toMatchObject({ status: "ended", endedAt: expect.any(Date) });
+    expect(endedDelivery).toMatchObject({ status: "ended", endedAt: expect.any(Date) });
+    expect(oldDelivery()).toEqual(endedDelivery);
     expect(
       db
         .select()
@@ -725,6 +733,44 @@ describe("Live Activity agent routes", () => {
         )
         .all(),
     ).toMatchObject([{ apnsStatus: 200 }]);
+  });
+
+  it("does not reactivate a replaced delivery when its old token registers again", async () => {
+    const first = await start({
+      title: "Two devices",
+      status: "Running",
+      deviceIds: ["activity_dev_1", "activity_dev_2"],
+    });
+    expect(first.status).toBe(201);
+    const { activity } = (await first.json()) as { activity: { id: string } };
+    const token = "de".repeat(32);
+    const initial = await registerUpdateToken(activity.id, "native-replaced-sibling", token);
+    expect(initial.status).toBe(200);
+    const second = await start({
+      title: "One device",
+      status: "Running",
+      replace: true,
+      deviceIds: ["activity_dev_1"],
+    });
+    expect(second.status).toBe(201);
+    expect(await (await agent(`/${activity.id}`)).json()).toMatchObject({
+      activity: { status: "active" },
+    });
+
+    const registered = await registerUpdateToken(activity.id, "native-replaced-sibling", token);
+    expect(registered.status).toBe(404);
+    expect(
+      db
+        .select()
+        .from(schema.liveActivityDelivery)
+        .where(
+          and(
+            eq(schema.liveActivityDelivery.activityId, activity.id),
+            eq(schema.liveActivityDelivery.deviceId, "activity_dev_1"),
+          ),
+        )
+        .get(),
+    ).toMatchObject({ status: "ended", updateTokenCiphertext: null });
   });
 
   it("ends a blocker from its current row when an update lands after the replace plan", async () => {
@@ -1066,6 +1112,51 @@ describe("Live Activity agent routes", () => {
       activity: { status: "ended" },
     });
     expect(settledBody.updateTokenPending).toBeUndefined();
+  });
+
+  it("replays a missed end after the earlier start push finishes late", async () => {
+    let ended: Response | undefined;
+    apnsState.duringPush = async (input) => {
+      if (input.event !== "start") return;
+      apnsState.duringPush = null;
+      const { activityId } = input.props as { activityId: string };
+      ended = await agent(`/${activityId}/end`, WRITE_SECRET, {
+        method: "POST",
+        body: JSON.stringify({ status: "Complete" }),
+      });
+    };
+    const started = await start({
+      title: "End before token",
+      status: "Running",
+      deviceIds: ["activity_dev_1"],
+    });
+    expect(ended?.status).toBe(200);
+    expect(await ended?.json()).toMatchObject({ updateTokenPending: true });
+    expect(started.status).toBe(201);
+    const { activity } = (await started.json()) as { activity: { id: string; status: string } };
+    expect(activity.status).toBe("ended");
+
+    const token = "ef".repeat(32);
+    const registered = await registerUpdateToken(activity.id, "native-ended-mid-start", token);
+    expect(registered.status).toBe(200);
+    expect(await registered.json()).toMatchObject({ replayedTerminal: true });
+    expect(apnsCalls).toHaveLength(2);
+    expect(apnsCalls[1]).toMatchObject({
+      token,
+      input: { event: "end", props: { status: "Complete" } },
+    });
+    expect(
+      db
+        .select()
+        .from(schema.liveActivityDelivery)
+        .where(eq(schema.liveActivityDelivery.activityId, activity.id))
+        .get(),
+    ).toMatchObject({
+      status: "ended",
+      lastEvent: "end",
+      lastApnsStatus: 200,
+      lastApnsReason: null,
+    });
   });
 
   it("revokes Live Activity capability atomically when device ownership changes", async () => {
