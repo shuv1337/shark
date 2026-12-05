@@ -45,6 +45,7 @@ import {
   planReplacement,
   type ReplacedDelivery,
   ReplacementConflictError,
+  recordActivityDispatch,
   sendReplacementEnds,
   terminalLiveActivityConflict,
   toLiveActivityDto,
@@ -553,12 +554,7 @@ export const activityHooksRoute = new Hono()
       "start",
       { requesterServiceId: service.id },
     );
-    const status = result.accepted === 0 ? "failed" : result.failed > 0 ? "partial" : "active";
-    const [row] = await db
-      .update(liveActivity)
-      .set({ status, acceptedCount: result.accepted, failedCount: result.failed, updatedAt: now })
-      .where(and(eq(liveActivity.id, activityId), eq(liveActivity.sequence, 0)))
-      .returning();
+    const row = recordActivityDispatch(created.row, "start", created.deliveries, result, now);
     await db
       .update(liveActivityOperation)
       .set({ acceptedCount: result.accepted, failedCount: result.failed })
@@ -572,7 +568,7 @@ export const activityHooksRoute = new Hono()
     );
     if (result.accepted > 0) await trackNotification(service.userId, operationId);
     return c.json(
-      response(row ?? created.row, result, {
+      response(row, result, {
         ...(parsed.data.replace ? { replaced: replacement.length } : {}),
         ...(result.accepted === 0
           ? { message: "No Live Activity-capable iOS devices accepted the request." }
@@ -713,31 +709,13 @@ export const activityHooksRoute = new Hono()
       result,
       service.id,
     );
-    const retryable = deliveries.some((delivery) =>
-      ["pending", "accepted", "active"].includes(delivery.status),
-    );
-    const [updated] = await db
-      .update(liveActivity)
-      .set({
-        status:
-          result.accepted === 0
-            ? retryable
-              ? row.status
-              : "failed"
-            : result.failed > 0
-              ? "partial"
-              : "active",
-        acceptedCount: result.accepted,
-        failedCount: result.failed,
-      })
-      .where(and(eq(liveActivity.id, row.id), eq(liveActivity.sequence, row.sequence)))
-      .returning();
+    const updated = recordActivityDispatch(row, "update", deliveries, result);
     await db
       .update(liveActivityOperation)
       .set({ acceptedCount: result.accepted, failedCount: result.failed })
       .where(eq(liveActivityOperation.id, operationId));
     if (result.accepted > 0) await trackNotification(service.userId, operationId);
-    return c.json(response(updated ?? row, result, pendingTokenAck(result)));
+    return c.json(response(updated, result, pendingTokenAck(result)));
   })
   .post("/:token/live-activities/:identifier/end", async (c) => {
     const authenticated = await authenticate(c.req.param("token"));
@@ -852,15 +830,11 @@ export const activityHooksRoute = new Hono()
       result,
       service.id,
     );
-    const [updated] = await db
-      .update(liveActivity)
-      .set({ acceptedCount: result.accepted, failedCount: result.failed })
-      .where(eq(liveActivity.id, row.id))
-      .returning();
+    const updated = recordActivityDispatch(row, "end", deliveries, result);
     await db
       .update(liveActivityOperation)
       .set({ acceptedCount: result.accepted, failedCount: result.failed })
       .where(eq(liveActivityOperation.id, operationId));
     if (result.accepted > 0) await trackNotification(service.userId, operationId);
-    return c.json(response(updated ?? row, result, pendingTokenAck(result)));
+    return c.json(response(updated, result, pendingTokenAck(result)));
   });

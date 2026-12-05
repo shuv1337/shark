@@ -377,8 +377,12 @@ Deferred on purpose:
   write transaction. A late start or update result preserves a terminal status and `endedAt`
   while still recording the attempt and APNs outcome. The webhook insert-conflict fallback returns
   SHark's existing 409 for a different payload, matching the transaction's idempotency recheck.
-  [#174](https://github.com/shuv1337/shark/issues/174) tracks the deferred SHark-specific activity,
-  delivery outcome, and token registration race fixes.
+  [#174](https://github.com/shuv1337/shark/issues/174) extends this port with SHark-specific
+  rules: a late start or update now records only its attempt (and APNs outcome on a live
+  delivery), an explicit end keeps its outcome on a cleanup-released delivery, post-dispatch
+  activity writes re-read the activity instead of reviving or overwriting it, a rejected token is
+  cleared only while it is still the stored credential, and a known native activity ID is pinned
+  to its own delivery during update-token registration.
 
 ## Upstream review
 

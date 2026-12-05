@@ -1,12 +1,12 @@
 import { liveActivityBackgroundTokenSchema } from "@hark/contracts";
-import { and, eq, gt, inArray, isNull, or } from "drizzle-orm";
+import { and, eq, gt, ne } from "drizzle-orm";
 import { Hono } from "hono";
 import { db } from "../db";
 import { liveActivity, liveActivityDelivery, user } from "../db/schema";
 import { isEmailAllowed } from "../lib/admission";
 import { verifyLiveActivityRegistrationToken } from "../lib/live-activity-registration";
 import { encryptLiveActivityToken } from "../lib/token";
-import { replayLateTerminalDelivery, unsentTerminalDelivery } from "./activities";
+import { registrableLiveActivityDelivery, replayLateTerminalDelivery } from "./activities";
 
 export const liveActivityRegistrationRoute = new Hono().post("/update-token", async (c) => {
   const parsed = liveActivityBackgroundTokenSchema.safeParse(await c.req.json().catch(() => null));
@@ -19,6 +19,8 @@ export const liveActivityRegistrationRoute = new Hono().post("/update-token", as
     const candidate = tx
       .select({
         deliveryId: liveActivityDelivery.id,
+        deviceId: liveActivityDelivery.deviceId,
+        nativeActivityId: liveActivityDelivery.nativeActivityId,
         activityId: liveActivity.id,
         activityStatus: liveActivity.status,
         expiresAt: liveActivity.expiresAt,
@@ -30,19 +32,7 @@ export const liveActivityRegistrationRoute = new Hono().post("/update-token", as
       .where(
         and(
           eq(liveActivityDelivery.id, parsed.data.deliveryId),
-          or(
-            and(
-              inArray(liveActivityDelivery.status, ["pending", "accepted", "active"]),
-              inArray(liveActivity.status, ["starting", "active", "partial"]),
-            ),
-            and(
-              eq(liveActivityDelivery.status, "ended"),
-              eq(liveActivity.status, "ended"),
-              eq(liveActivityDelivery.lastEvent, "end"),
-              unsentTerminalDelivery(),
-              isNull(liveActivityDelivery.updateTokenCiphertext),
-            ),
-          ),
+          registrableLiveActivityDelivery(),
           gt(liveActivity.expiresAt, now),
         ),
       )
@@ -59,6 +49,26 @@ export const liveActivityRegistrationRoute = new Hono().post("/update-token", as
     ) {
       return null;
     }
+    // Binds an unset native ID or rotates the same one; never rebinds a delivery to a
+    // different native activity, or takes a native ID another delivery on the device holds.
+    if (
+      candidate.nativeActivityId !== null &&
+      candidate.nativeActivityId !== parsed.data.nativeActivityId
+    ) {
+      return null;
+    }
+    const claimed = tx
+      .select({ id: liveActivityDelivery.id })
+      .from(liveActivityDelivery)
+      .where(
+        and(
+          eq(liveActivityDelivery.deviceId, candidate.deviceId),
+          eq(liveActivityDelivery.nativeActivityId, parsed.data.nativeActivityId),
+          ne(liveActivityDelivery.id, candidate.deliveryId),
+        ),
+      )
+      .get();
+    if (claimed) return null;
 
     tx.update(liveActivityDelivery)
       .set({

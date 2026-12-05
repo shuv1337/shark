@@ -1829,7 +1829,8 @@ describe("Live Activity late push results (#174)", () => {
   }
 
   function heldActivityId(): string {
-    const props = (apnsCalls.at(-1)?.input as { props?: { activityId?: string } }).props;
+    const input = apnsCalls.at(-1)?.input as { props?: { activityId?: string } } | undefined;
+    const props = input?.props;
     if (!props?.activityId) throw new Error("Expected a held push");
     return props.activityId;
   }
@@ -1895,14 +1896,15 @@ describe("Live Activity late push results (#174)", () => {
         (item.input as { attributes?: { deliveryId?: string } }).attributes?.deliveryId ===
         deliveryId,
     );
-    const attributes = (call?.input as { attributes: { tokenRegistrationToken: string } })
-      .attributes;
+    const input = call?.input as { attributes?: { tokenRegistrationToken?: string } } | undefined;
+    const registrationToken = input?.attributes?.tokenRegistrationToken;
+    if (!registrationToken) throw new Error(`Expected a start push for ${deliveryId}`);
     return app.request("/api/live-activity/update-token", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         deliveryId,
-        registrationToken: attributes.tokenRegistrationToken,
+        registrationToken,
         nativeActivityId,
         updateToken,
       }),
@@ -1913,7 +1915,12 @@ describe("Live Activity late push results (#174)", () => {
     return app.request("/api/devices/live-activity/push-to-start", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ deviceId, pushToStartToken: token, environment: "sandbox", schemaVersion: 1 }),
+      body: JSON.stringify({
+        deviceId,
+        pushToStartToken: token,
+        environment: "sandbox",
+        schemaVersion: 1,
+      }),
     });
   }
 
@@ -2022,68 +2029,68 @@ describe("Live Activity late push results (#174)", () => {
     { outcome: "all-failed", results: [UNAVAILABLE, UNAVAILABLE], status: "failed" },
     { outcome: "all-accepted", results: [OK, OK], status: "active" },
     { outcome: "mixed", results: [OK, UNAVAILABLE], status: "partial" },
-  ])("4: settles a $outcome start that lands after a token-pending PATCH", async ({
-    results,
-    status,
-  }) => {
-    const holds = [
-      holdPush("start", { token: PUSH_TO_START[D1] }),
-      holdPush("start", { token: PUSH_TO_START[D2] }),
-    ];
-    const pending = start({
-      title: "Start",
-      status: "Starting",
-      key: "pending-key",
-      deviceIds: [D1, D2],
-    });
-    await Promise.all(holds.map((hold) => hold.entered));
-    const a = heldActivityId();
-
-    const patched = await agent("/pending-key", WRITE_SECRET, {
-      method: "PATCH",
-      body: JSON.stringify({ status: "Patched" }),
-    });
-    expect(patched.status).toBe(200);
-    expect(await patched.json()).toMatchObject({
-      accepted: 0,
-      failed: 2,
-      updateTokenPending: true,
-      activity: { status: "starting", sequence: 1 },
-    });
-
-    holds.forEach((hold, index) => {
-      hold.release(results[index] ?? OK);
-    });
-    const accepted = results.filter((result) => result.accepted).length;
-    const started = await pending;
-    expect(started.status).toBe(201);
-    expect(await started.json()).toMatchObject({
-      accepted,
-      failed: 2 - accepted,
-      activity: { status, sequence: 1 },
-    });
-    expect(activityRow(a)).toMatchObject({
-      status,
-      sequence: 1,
-      acceptedCount: 0,
-      failedCount: 2,
-      props: { status: "Patched" },
-    });
-    expect(deliveryRow(a)).toMatchObject({ lastEvent: "update", lastSequence: 1 });
-    expect(operation(a, "start")).toMatchObject({
-      acceptedCount: accepted,
-      failedCount: 2 - accepted,
-    });
-    if (status === "failed") {
-      const again = await start({
-        title: "Again",
+  ])(
+    "4: settles a $outcome start that lands after a token-pending PATCH",
+    async ({ results, status }) => {
+      const holds = [
+        holdPush("start", { token: PUSH_TO_START[D1] }),
+        holdPush("start", { token: PUSH_TO_START[D2] }),
+      ];
+      const pending = start({
+        title: "Start",
         status: "Starting",
         key: "pending-key",
         deviceIds: [D1, D2],
       });
-      expect(again.status).toBe(201);
-    }
-  });
+      await Promise.all(holds.map((hold) => hold.entered));
+      const a = heldActivityId();
+
+      const patched = await agent("/pending-key", WRITE_SECRET, {
+        method: "PATCH",
+        body: JSON.stringify({ status: "Patched" }),
+      });
+      expect(patched.status).toBe(200);
+      expect(await patched.json()).toMatchObject({
+        accepted: 0,
+        failed: 2,
+        updateTokenPending: true,
+        activity: { status: "starting", sequence: 1 },
+      });
+
+      holds.forEach((hold, index) => {
+        hold.release(results[index] ?? OK);
+      });
+      const accepted = results.filter((result) => result.accepted).length;
+      const started = await pending;
+      expect(started.status).toBe(201);
+      expect(await started.json()).toMatchObject({
+        accepted,
+        failed: 2 - accepted,
+        activity: { status, sequence: 1 },
+      });
+      expect(activityRow(a)).toMatchObject({
+        status,
+        sequence: 1,
+        acceptedCount: 0,
+        failedCount: 2,
+        props: { status: "Patched" },
+      });
+      expect(deliveryRow(a)).toMatchObject({ lastEvent: "update", lastSequence: 1 });
+      expect(operation(a, "start")).toMatchObject({
+        acceptedCount: accepted,
+        failedCount: 2 - accepted,
+      });
+      if (status === "failed") {
+        const again = await start({
+          title: "Again",
+          status: "Starting",
+          key: "pending-key",
+          deviceIds: [D1, D2],
+        });
+        expect(again.status).toBe(201);
+      }
+    },
+  );
 
   it("4: never restores starting when the start lands before a PATCH's dispatch completes", async () => {
     const heldStart = holdPush("start", { token: PUSH_TO_START[D1] });
@@ -2127,52 +2134,53 @@ describe("Live Activity late push results (#174)", () => {
   it.each([
     { name: "accepted", result: OK },
     { name: "410", result: GONE },
-  ])("5: keeps an explicit end's $name outcome after a successor cleans up its delivery", async ({
-    result,
-  }) => {
-    const a = await startedId(start({ title: "A", status: "Running", deviceIds: [D1] }));
-    expect((await registerUpdateToken(undefined, "native-end-a", "e1".repeat(32))).status).toBe(
-      200,
-    );
-    const held = holdPush("end", { activityId: a });
-    const ending = agent(`/${a}/end`, WRITE_SECRET, { method: "POST", body: "{}" });
-    await held.entered;
+  ])(
+    "5: keeps an explicit end's $name outcome after a successor cleans up its delivery",
+    async ({ result }) => {
+      const a = await startedId(start({ title: "A", status: "Running", deviceIds: [D1] }));
+      expect((await registerUpdateToken(undefined, "native-end-a", "e1".repeat(32))).status).toBe(
+        200,
+      );
+      const held = holdPush("end", { activityId: a });
+      const ending = agent(`/${a}/end`, WRITE_SECRET, { method: "POST", body: "{}" });
+      await held.entered;
 
-    const b = await startedId(start({ title: "B", status: "Starting", deviceIds: [D1] }));
-    const cleanedAt = deliveryRow(a).endedAt;
-    expect(cleanedAt).toBeInstanceOf(Date);
-    expect((await registerUpdateToken(undefined, "native-end-b", "e2".repeat(32))).status).toBe(
-      200,
-    );
+      const b = await startedId(start({ title: "B", status: "Starting", deviceIds: [D1] }));
+      const cleanedAt = deliveryRow(a).endedAt;
+      expect(cleanedAt).toBeInstanceOf(Date);
+      expect((await registerUpdateToken(undefined, "native-end-b", "e2".repeat(32))).status).toBe(
+        200,
+      );
 
-    held.release(result);
-    const ended = await ending;
-    expect(ended.status).toBe(200);
-    expect(await ended.json()).toMatchObject({
-      accepted: result.accepted ? 1 : 0,
-      failed: result.accepted ? 0 : 1,
-      activity: { status: "ended" },
-    });
-    expect(deliveryRow(a)).toMatchObject({
-      status: "ended",
-      endedAt: cleanedAt,
-      lastEvent: "end",
-      lastSequence: 1,
-      lastApnsStatus: result.status,
-      lastApnsReason: result.reason,
-    });
-    expect(plain(deliveryRow(a).updateTokenCiphertext)).toBe(
-      result.accepted ? "e1".repeat(32) : null,
-    );
-    expect(deliveryRow(b)).toMatchObject({ status: "active", nativeActivityId: "native-end-b" });
-    expect(plain(deliveryRow(b).updateTokenCiphertext)).toBe("e2".repeat(32));
-    expect(activityRow(b)?.status).toBe("active");
-    expect(activityRow(a)).toMatchObject({
-      status: "ended",
-      acceptedCount: result.accepted ? 1 : 0,
-      failedCount: result.accepted ? 0 : 1,
-    });
-  });
+      held.release(result);
+      const ended = await ending;
+      expect(ended.status).toBe(200);
+      expect(await ended.json()).toMatchObject({
+        accepted: result.accepted ? 1 : 0,
+        failed: result.accepted ? 0 : 1,
+        activity: { status: "ended" },
+      });
+      expect(deliveryRow(a)).toMatchObject({
+        status: "ended",
+        endedAt: cleanedAt,
+        lastEvent: "end",
+        lastSequence: 1,
+        lastApnsStatus: result.status,
+        lastApnsReason: result.reason,
+      });
+      expect(plain(deliveryRow(a).updateTokenCiphertext)).toBe(
+        result.accepted ? "e1".repeat(32) : null,
+      );
+      expect(deliveryRow(b)).toMatchObject({ status: "active", nativeActivityId: "native-end-b" });
+      expect(plain(deliveryRow(b).updateTokenCiphertext)).toBe("e2".repeat(32));
+      expect(activityRow(b)?.status).toBe("active");
+      expect(activityRow(a)).toMatchObject({
+        status: "ended",
+        acceptedCount: result.accepted ? 1 : 0,
+        failedCount: result.accepted ? 0 : 1,
+      });
+    },
+  );
 
   it("5: still replays an unsent end with a rotated token after a successor starts", async () => {
     const a = await startedId(start({ title: "A", status: "Running", deviceIds: [D1] }));
@@ -2241,43 +2249,43 @@ describe("Live Activity late push results (#174)", () => {
   it.each([
     { name: "a rotated token survives", next: "f3".repeat(32), cleared: false },
     { name: "a re-upload of the same token is cleared", next: "f2".repeat(32), cleared: true },
-  ])("7: a held update rejection clears only the token it sent: $name", async ({
-    next,
-    cleared,
-  }) => {
-    const a = await startedId(start({ title: "A", status: "Running", deviceIds: [D1] }));
-    expect((await registerUpdateToken(undefined, "native-reject", "f2".repeat(32))).status).toBe(
-      200,
-    );
-    const held = holdPush("update", { activityId: a });
-    const patch = agent(`/${a}`, WRITE_SECRET, {
-      method: "PATCH",
-      body: JSON.stringify({ status: "Rejected" }),
-    });
-    await held.entered;
-    expect((await registerUpdateToken(undefined, "native-reject", next)).status).toBe(200);
+  ])(
+    "7: a held update rejection clears only the token it sent: $name",
+    async ({ next, cleared }) => {
+      const a = await startedId(start({ title: "A", status: "Running", deviceIds: [D1] }));
+      expect((await registerUpdateToken(undefined, "native-reject", "f2".repeat(32))).status).toBe(
+        200,
+      );
+      const held = holdPush("update", { activityId: a });
+      const patch = agent(`/${a}`, WRITE_SECRET, {
+        method: "PATCH",
+        body: JSON.stringify({ status: "Rejected" }),
+      });
+      await held.entered;
+      expect((await registerUpdateToken(undefined, "native-reject", next)).status).toBe(200);
 
-    held.release(GONE);
-    expect((await patch).status).toBe(200);
-    expect(plain(deliveryRow(a).updateTokenCiphertext)).toBe(cleared ? null : next);
-  });
+      held.release(GONE);
+      expect((await patch).status).toBe(200);
+      expect(plain(deliveryRow(a).updateTokenCiphertext)).toBe(cleared ? null : next);
+    },
+  );
 
   it.each([
     { name: "a rotated token survives", next: "dd".repeat(32), cleared: false },
     { name: "a re-upload of the same token is cleared", next: "aa".repeat(32), cleared: true },
-  ])("7: a held start rejection clears only the push-to-start token it sent: $name", async ({
-    next,
-    cleared,
-  }) => {
-    const held = holdPush("start", { token: PUSH_TO_START[D1] });
-    const pending = start({ title: "A", status: "Starting", deviceIds: [D1] });
-    await held.entered;
-    expect((await registerPushToStart(next)).status).toBe(200);
+  ])(
+    "7: a held start rejection clears only the push-to-start token it sent: $name",
+    async ({ next, cleared }) => {
+      const held = holdPush("start", { token: PUSH_TO_START[D1] });
+      const pending = start({ title: "A", status: "Starting", deviceIds: [D1] });
+      await held.entered;
+      expect((await registerPushToStart(next)).status).toBe(200);
 
-    held.release(GONE);
-    expect((await pending).status).toBe(201);
-    expect(devicePushToStart()).toBe(cleared ? null : next);
-  });
+      held.release(GONE);
+      expect((await pending).status).toBe(201);
+      expect(devicePushToStart()).toBe(cleared ? null : next);
+    },
+  );
 
   it("7: a rejected start after replacement clears the device credential, not the successor's token", async () => {
     const held = holdPush("start", { token: PUSH_TO_START[D1] });
@@ -2382,12 +2390,19 @@ describe("Live Activity late push results (#174)", () => {
     ).toBe(200);
 
     const callsBefore = apnsCalls.length;
-    const background = await registerInBackground(replacedDelivery.id, "native-a9", "a9".repeat(32));
+    const background = await registerInBackground(
+      replacedDelivery.id,
+      "native-a9",
+      "a9".repeat(32),
+    );
     expect(background.status).toBe(404);
     const signedIn = await registerUpdateToken(undefined, "native-a9", "a9".repeat(32), D1);
     expect(signedIn.status).toBe(404);
     expect(apnsCalls).toHaveLength(callsBefore);
-    expect(deliveryRow(a, D1)).toMatchObject({ nativeActivityId: null, updateTokenCiphertext: null });
+    expect(deliveryRow(a, D1)).toMatchObject({
+      nativeActivityId: null,
+      updateTokenCiphertext: null,
+    });
     expect(operation(a, "end")).toMatchObject({ acceptedCount: 0, failedCount: 1 });
     expect(activityRow(a)).toMatchObject({ acceptedCount: 0, failedCount: 1 });
   });

@@ -1036,7 +1036,8 @@ describe("Live Activity webhook late push results (#174)", () => {
   }
 
   function heldActivityId(): string {
-    const props = (apnsCalls.at(-1)?.input as { props?: { activityId?: string } }).props;
+    const input = apnsCalls.at(-1)?.input as { props?: { activityId?: string } } | undefined;
+    const props = input?.props;
     if (!props?.activityId) throw new Error("Expected a held push");
     return props.activityId;
   }
@@ -1107,51 +1108,51 @@ describe("Live Activity webhook late push results (#174)", () => {
   it.each([
     { outcome: "failed", result: UNAVAILABLE, status: "failed" },
     { outcome: "accepted", result: OK, status: "active" },
-  ])("4: settles a $outcome start that lands after a token-pending PATCH", async ({
-    result,
-    status,
-  }) => {
-    const held = holdPush("start");
-    const pending = startKeyed("hook-pending");
-    await held.entered;
-    const a = heldActivityId();
+  ])(
+    "4: settles a $outcome start that lands after a token-pending PATCH",
+    async ({ result, status }) => {
+      const held = holdPush("start");
+      const pending = startKeyed("hook-pending");
+      await held.entered;
+      const a = heldActivityId();
 
-    const patched = await activityRequest(TOKEN, "/hook-pending", "PATCH", { status: "Patched" });
-    expect(patched.status).toBe(200);
-    expect(await patched.json()).toMatchObject({
-      status: "starting",
-      sequence: 1,
-      accepted: 0,
-      failed: 1,
-      updateTokenPending: true,
-    });
+      const patched = await activityRequest(TOKEN, "/hook-pending", "PATCH", { status: "Patched" });
+      expect(patched.status).toBe(200);
+      expect(await patched.json()).toMatchObject({
+        status: "starting",
+        sequence: 1,
+        accepted: 0,
+        failed: 1,
+        updateTokenPending: true,
+      });
 
-    held.release(result);
-    const started = await pending;
-    expect(started.status).toBe(201);
-    expect(await started.json()).toMatchObject({
-      activityId: a,
-      status,
-      sequence: 1,
-      accepted: result.accepted ? 1 : 0,
-      failed: result.accepted ? 0 : 1,
-    });
-    expect(activityRow(a)).toMatchObject({
-      status,
-      sequence: 1,
-      acceptedCount: 0,
-      failedCount: 1,
-      props: { status: "Patched" },
-    });
-    expect(deliveryRow(a)).toMatchObject({ lastEvent: "update", lastSequence: 1 });
-    expect(startOperation(a)).toMatchObject({
-      acceptedCount: result.accepted ? 1 : 0,
-      failedCount: result.accepted ? 0 : 1,
-    });
-    if (status === "failed") {
-      expect((await startKeyed("hook-pending")).status).toBe(201);
-    }
-  });
+      held.release(result);
+      const started = await pending;
+      expect(started.status).toBe(201);
+      expect(await started.json()).toMatchObject({
+        activityId: a,
+        status,
+        sequence: 1,
+        accepted: result.accepted ? 1 : 0,
+        failed: result.accepted ? 0 : 1,
+      });
+      expect(activityRow(a)).toMatchObject({
+        status,
+        sequence: 1,
+        acceptedCount: 0,
+        failedCount: 1,
+        props: { status: "Patched" },
+      });
+      expect(deliveryRow(a)).toMatchObject({ lastEvent: "update", lastSequence: 1 });
+      expect(startOperation(a)).toMatchObject({
+        acceptedCount: result.accepted ? 1 : 0,
+        failedCount: result.accepted ? 0 : 1,
+      });
+      if (status === "failed") {
+        expect((await startKeyed("hook-pending")).status).toBe(201);
+      }
+    },
+  );
 
   it("4: never restores starting when the start lands before a PATCH's dispatch completes", async () => {
     const heldStart = holdPush("start");

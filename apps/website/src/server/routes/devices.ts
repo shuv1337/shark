@@ -6,7 +6,7 @@ import {
   liveActivityPushToStartTokenSchema,
   liveActivityUpdateTokenSchema,
 } from "@hark/contracts";
-import { and, count, desc, eq, inArray, isNull, or } from "drizzle-orm";
+import { and, count, desc, eq, gt, inArray, isNull, lte, ne } from "drizzle-orm";
 import { Hono } from "hono";
 import { db } from "../db";
 import {
@@ -30,7 +30,7 @@ import {
   requireAuth,
   requireScopes,
 } from "../middleware";
-import { replayLateTerminalDelivery, unsentTerminalDelivery } from "./activities";
+import { registrableLiveActivityDelivery, replayLateTerminalDelivery } from "./activities";
 
 /**
  * Whether a registration may move a device row off another account. A push
@@ -214,53 +214,54 @@ export const devicesRoute = new Hono<AuthedEnv>()
         .get();
       if (!registeredDevice) return { kind: "device-not-found" } as const;
 
-      const activeCandidate = inArray(liveActivity.status, ["starting", "active", "partial"]);
-      const lateTerminalCandidate = and(
-        eq(liveActivity.status, "ended"),
-        eq(liveActivityDelivery.status, "ended"),
-        eq(liveActivityDelivery.lastEvent, "end"),
-        unsentTerminalDelivery(),
-        isNull(liveActivityDelivery.updateTokenCiphertext),
-      );
-      const candidateWhere = [
+      const now = new Date();
+      const inScope = [
         eq(liveActivityDelivery.deviceId, registeredDevice.id),
         eq(liveActivity.userId, userId),
         eq(liveActivity.schemaVersion, parsed.data.schemaVersion),
         eq(liveActivityDelivery.schemaVersion, parsed.data.schemaVersion),
-        or(activeCandidate, lateTerminalCandidate),
+        registrableLiveActivityDelivery(),
       ];
-      if (parsed.data.activityId) candidateWhere.push(eq(liveActivity.id, parsed.data.activityId));
-      let candidates: Array<{ id: string; activityId: string; activityStatus: string }> = [];
-      if (parsed.data.nativeActivityId) {
-        const exact = tx
-          .select({
-            id: liveActivityDelivery.id,
-            activityId: liveActivityDelivery.activityId,
-            activityStatus: liveActivity.status,
-          })
+      if (parsed.data.activityId) inScope.push(eq(liveActivity.id, parsed.data.activityId));
+      const selection = {
+        id: liveActivityDelivery.id,
+        activityId: liveActivityDelivery.activityId,
+        activityStatus: liveActivity.status,
+        createdAt: liveActivityDelivery.createdAt,
+      };
+      let candidate: { id: string; activityId: string; activityStatus: string } | undefined;
+      // A native activity this device already registered is pinned to its own delivery. If
+      // that delivery can no longer take a token (replaced, ended, failed), the upload is
+      // refused; it never falls through to bind some other delivery.
+      const pinned = parsed.data.nativeActivityId
+        ? tx
+            .select({ id: liveActivityDelivery.id })
+            .from(liveActivityDelivery)
+            .where(
+              and(
+                eq(liveActivityDelivery.deviceId, registeredDevice.id),
+                eq(liveActivityDelivery.nativeActivityId, parsed.data.nativeActivityId),
+              ),
+            )
+            .orderBy(desc(liveActivityDelivery.createdAt))
+            .get()
+        : undefined;
+      if (pinned) {
+        candidate = tx
+          .select(selection)
           .from(liveActivityDelivery)
           .innerJoin(liveActivity, eq(liveActivity.id, liveActivityDelivery.activityId))
-          .where(
-            and(
-              ...candidateWhere,
-              eq(liveActivityDelivery.nativeActivityId, parsed.data.nativeActivityId),
-            ),
-          )
+          .where(and(eq(liveActivityDelivery.id, pinned.id), ...inScope))
           .get();
-        if (exact) candidates = [exact];
-      }
-      if (candidates.length === 0) {
-        candidates = tx
-          .select({
-            id: liveActivityDelivery.id,
-            activityId: liveActivityDelivery.activityId,
-            activityStatus: liveActivity.status,
-          })
+        if (!candidate) return { kind: "delivery-not-found" } as const;
+      } else {
+        const candidates = tx
+          .select(selection)
           .from(liveActivityDelivery)
           .innerJoin(liveActivity, eq(liveActivity.id, liveActivityDelivery.activityId))
           .where(
             and(
-              ...candidateWhere,
+              ...inScope,
               parsed.data.nativeActivityId
                 ? isNull(liveActivityDelivery.nativeActivityId)
                 : isNull(liveActivityDelivery.updateTokenCiphertext),
@@ -268,15 +269,39 @@ export const devicesRoute = new Hono<AuthedEnv>()
           )
           .limit(2)
           .all();
+        if (candidates.length > 1) return { kind: "ambiguous" } as const;
+        const first = candidates[0];
+        if (!first) return { kind: "delivery-not-found" } as const;
+        // A first upload without a server activity ID cannot tell a replacement's native
+        // activity from an older one that never registered and may still be on screen. While
+        // such a predecessor is unexpired, refuse; the replacement binds through its signed
+        // background registration instead.
+        if (parsed.data.nativeActivityId && !parsed.data.activityId) {
+          const predecessor = tx
+            .select({ id: liveActivityDelivery.id })
+            .from(liveActivityDelivery)
+            .innerJoin(liveActivity, eq(liveActivity.id, liveActivityDelivery.activityId))
+            .where(
+              and(
+                eq(liveActivityDelivery.deviceId, registeredDevice.id),
+                eq(liveActivity.userId, userId),
+                ne(liveActivityDelivery.id, first.id),
+                eq(liveActivityDelivery.status, "ended"),
+                isNull(liveActivityDelivery.nativeActivityId),
+                lte(liveActivityDelivery.createdAt, first.createdAt),
+                gt(liveActivity.expiresAt, now),
+              ),
+            )
+            .get();
+          if (predecessor) return { kind: "ambiguous" } as const;
+        }
+        candidate = first;
       }
-      if (candidates.length === 0) return { kind: "delivery-not-found" } as const;
-      if (candidates.length > 1) return { kind: "ambiguous" } as const;
-      const candidate = candidates[0];
-      if (!candidate) return { kind: "delivery-not-found" } as const;
-      const now = new Date();
       tx.update(liveActivityDelivery)
         .set({
-          nativeActivityId: parsed.data.nativeActivityId ?? null,
+          ...(parsed.data.nativeActivityId
+            ? { nativeActivityId: parsed.data.nativeActivityId }
+            : {}),
           updateTokenCiphertext: encryptLiveActivityToken(parsed.data.updateToken.toLowerCase()),
           updateTokenUpdatedAt: now,
           environment: parsed.data.environment,
