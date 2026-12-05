@@ -10,6 +10,9 @@ const HOUR = 60 * 60 * 1000;
 const START = Date.parse("2026-12-01T12:00:00.000Z");
 const OPS_URL = "https://ops.example.test/hooks/whk_synthetic_ops_token";
 
+/** Display names are chosen by whoever minted the token, so they never reach reports. */
+const TOKEN_NAME = "laptop alice@example.invalid";
+const OAUTH_NAME = "Claude Code (bob@example.invalid)";
 const owner = `hark_${"a".repeat(43)}`;
 const ownerSecond = `hark_${"b".repeat(43)}`;
 const other = `hark_${"c".repeat(43)}`;
@@ -48,11 +51,11 @@ beforeAll(async () => {
       .values({ id, email: `${id}@example.invalid`, name: id, createdAt: now, updatedAt: now })
       .run();
   }
-  for (const [id, secret, userId, name, scopes] of [
-    ["tok_owner", owner, "owner", "sharkctl", ["notifications:send"]],
-    ["tok_owner_2", ownerSecond, "owner", "Claude Code", ["billing:read"]],
-    ["tok_other", other, "other", "sharkctl", ["notifications:send"]],
-    ["tok_none", noScopes, "other", "bare", []],
+  for (const [id, secret, userId, name, scopes, oauthClientId] of [
+    ["tok_owner", owner, "owner", "sharkctl", ["notifications:send"], null],
+    ["tok_owner_2", ownerSecond, "owner", OAUTH_NAME, ["billing:read"], "client_synthetic"],
+    ["tok_other", other, "other", "sharkctl", ["notifications:send"], null],
+    ["tok_none", noScopes, "other", TOKEN_NAME, [], null],
   ] as const) {
     db.insert(schema.apiToken)
       .values({
@@ -62,6 +65,7 @@ beforeAll(async () => {
         tokenHash: hashApiToken(secret),
         prefix: secret.slice(0, 12),
         scopes: [...scopes],
+        oauthClientId,
         createdAt: now,
       })
       .run();
@@ -113,7 +117,7 @@ describe("POST /api/agent/feedback", () => {
         id: body.feedback.id,
         userId: "other",
         tokenId: "tok_none",
-        client: "bare",
+        client: "agent token tok_none",
         kind: "feature",
         message: "Add a dark mode",
         context: "sharkctl feedback",
@@ -125,7 +129,11 @@ describe("POST /api/agent/feedback", () => {
   it("defaults kind to bug and leaves context null", async () => {
     const response = await send(owner, { message: "notify returned 500" });
     expect(response.status).toBe(201);
-    expect(rows()[0]).toMatchObject({ kind: "bug", context: null, client: "sharkctl" });
+    expect(rows()[0]).toMatchObject({
+      kind: "bug",
+      context: null,
+      client: "agent token tok_owner",
+    });
   });
 
   it("rejects bad input with 400 and stores nothing", async () => {
@@ -151,6 +159,32 @@ describe("POST /api/agent/feedback", () => {
     });
     expect(leaked.status).toBe(422);
     expect(rows()).toEqual([]);
+  });
+
+  it("refuses credential-bearing SHark links with 422 and forwards nothing", async () => {
+    ops.opsSink.url = OPS_URL;
+    for (const text of [
+      "open https://shark.example.test/conversation/v1/opaqueReference123 fails",
+      "https://shark.example.test/join/inviteCode123 says expired",
+      "shark://join/inviteCode123",
+      "hark://JOIN/inviteCode123",
+      "GET /api/team-invites/inviteCode123 returned 500",
+      "POST https://shark.example.test/hooks/whk_syntheticWebhook123 failed",
+    ]) {
+      expect((await send(owner, { message: text })).status, text).toBe(422);
+      expect((await send(owner, { message: "fine", context: text })).status, text).toBe(422);
+    }
+    await settle();
+    expect(rows()).toEqual([]);
+    expect(post).not.toHaveBeenCalled();
+
+    // Ordinary paths that only look similar still go through.
+    for (const text of [
+      "git hook .git/hooks/pre-commit fails",
+      "rejoin/retry loop in teams_list",
+    ]) {
+      expect((await send(other, { message: text })).status, text).toBe(201);
+    }
   });
 
   it("requires a valid agent token", async () => {
@@ -215,9 +249,11 @@ describe("POST /api/agent/feedback", () => {
       summary: "Why does ask time out?",
       project: "SHark ops",
     });
-    expect(alert.body).toContain(`From owner via Claude Code (${feedback.id})`);
+    expect(alert.body).toContain(`From owner via OAuth client tok_owner_2 (${feedback.id})`);
     expect(alert.body).toContain("Context:\nMCP ask, timeoutSeconds 600");
-    expect(alert.body).not.toContain("@example.invalid");
+    expect(options.body).not.toContain("@example.invalid");
+    expect(options.body).not.toContain("Claude Code");
+    expect(rows().find((row) => row.id === feedback.id)?.client).toBe("OAuth client tok_owner_2");
   });
 
   it("still answers 201 when the forward fails", async () => {

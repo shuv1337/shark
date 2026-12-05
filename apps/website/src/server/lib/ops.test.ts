@@ -3,8 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 process.env.NODE_ENV = "test";
 process.env.DATABASE_URL = ":memory:";
 
-const { ERROR_ALERT_INTERVAL_MS, notifyOps, opsSink, reportServerError, resetOpsThrottle } =
+const { clip, ERROR_ALERT_INTERVAL_MS, notifyOps, opsSink, reportServerError, resetOpsThrottle } =
   await import("./ops");
+const { utf8ByteLength, webhookRequestSchema } = await import("@hark/contracts");
 const { redactedRequestPath } = await import("./access-log");
 
 const OPS_URL = "https://ops.example.test/hooks/whk_synthetic_ops_token";
@@ -66,6 +67,39 @@ describe("ops alerts", () => {
     expect(body.summary).toHaveLength(500);
     expect(body.body?.length).toBeLessThanOrEqual(8000);
     expect(Buffer.byteLength(body.body ?? "", "utf8")).toBeLessThanOrEqual(16_384);
+  });
+
+  it("clips to whole code points within both the UTF-16 and UTF-8 limits", () => {
+    expect(clip("ab😀cd", 3)).toBe("ab");
+    expect(clip("ab😀cd", 4)).toBe("ab😀");
+    expect(clip("😀😀😀", 10, 9)).toBe("😀😀");
+    expect(clip("é".repeat(10), 100, 5)).toBe("éé");
+    for (const sample of [clip("😀".repeat(5000), 8000, 16_384), clip("x😀".repeat(5000), 79)]) {
+      expect(sample).not.toMatch(/[\uD800-\uDBFF]$/);
+      expect(() => encodeURIComponent(sample)).not.toThrow();
+    }
+  });
+
+  it("sends payloads the webhook schema accepts, even for emoji-heavy text", async () => {
+    opsSink.url = OPS_URL;
+    const post = stubPost();
+    const cases = [
+      { title: "😀".repeat(100), body: "😀".repeat(9000), summary: "😀".repeat(600) },
+      { title: `${"x".repeat(79)}😀`, body: `${"a".repeat(7999)}😀tail`, summary: "s" },
+      { title: "t", body: "🧪é".repeat(6000) },
+    ];
+    for (const message of cases) await notifyOps(message);
+    expect(post).toHaveBeenCalledTimes(cases.length);
+    for (const body of sentBodies(post)) {
+      const parsed = webhookRequestSchema.safeParse(body);
+      expect(parsed.success, JSON.stringify(parsed.error?.issues)).toBe(true);
+      expect(body.title?.length).toBeLessThanOrEqual(80);
+      expect(body.body?.length).toBeLessThanOrEqual(8000);
+      expect(utf8ByteLength(body.body ?? "")).toBeLessThanOrEqual(16_384);
+      for (const value of [body.title, body.body, body.summary]) {
+        if (value) expect(() => encodeURIComponent(value)).not.toThrow();
+      }
+    }
   });
 
   it("alerts on the first error, holds later ones for ten minutes, then reports the count", async () => {

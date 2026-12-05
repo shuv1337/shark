@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { chmod, mkdir, open, readFile, rename, rm, stat } from "node:fs/promises";
 import { homedir, platform } from "node:os";
 import { dirname, join } from "node:path";
-import { BOARD_HELP, BoardUsageError, boardCommand } from "./board.mjs";
+import { BOARD_HELP, BoardUsageError, boardCommand, findBoardSecret } from "./board.mjs";
 import { publicRequest, RequestError, request, scopedRequest } from "./client.mjs";
 import { REQUIRED_PERMISSION_SCOPES, sharkEnvironment } from "./permissions/ask.mjs";
 import { main as permissionsMain } from "./permissions/cli.mjs";
@@ -1059,6 +1059,14 @@ export async function execute(argv, env = process.env, overrides = {}) {
     const kinds = ["bug", "feature", "question", "other"];
     if (options.kind !== undefined && !kinds.includes(options.kind)) {
       throw new UsageError(`--kind must be one of ${kinds.join(", ")}`);
+    }
+    for (const value of [message, options.context]) {
+      const hit = findBoardSecret(value);
+      if (hit) {
+        throw new UsageError(
+          `Refusing to send feedback that looks like it contains a ${hit}; leave secrets out`,
+        );
+      }
     }
     const body = await request(config, "/api/agent/feedback", {
       method: "POST",

@@ -336,6 +336,19 @@ describe("agent OpenAPI document", () => {
     }
   });
 
+  it("documents feedback's 422 and 429 rate_limited responses", () => {
+    const document = openApi.agentOpenApiDocument as unknown as {
+      paths: Record<string, { post?: { responses: Record<string, { description: string }> } }>;
+    };
+    const responses = document.paths["/feedback"]?.post?.responses ?? {};
+    expect(Object.keys(responses)).toEqual(
+      expect.arrayContaining(["201", "400", "401", "422", "429"]),
+    );
+    expect(responses["422"]?.description).toContain("credential");
+    expect(responses["429"]?.description).toContain("rate_limited");
+    expect(openApi.agentOperations["/feedback"]?.post?.scopes).toEqual([]);
+  });
+
   it("generates request bodies from the zod contracts", async () => {
     const document = openApi.agentOpenApiDocument as unknown as {
       paths: Record<

@@ -2,6 +2,7 @@ import {
   NOTIFICATION_BODY_MAX_BYTES,
   NOTIFICATION_BODY_MAX_CHARS,
   NOTIFICATION_SUMMARY_MAX_CHARS,
+  utf8ByteLength,
 } from "@hark/contracts";
 import { env } from "../env";
 import { postCallback } from "./outbound";
@@ -32,10 +33,20 @@ export const opsSink: {
   post: postCallback,
 };
 
-/** Cuts `text` to at most `maxChars` characters and `maxBytes` bytes of UTF-8. */
-function clip(text: string, maxChars: number, maxBytes = Number.POSITIVE_INFINITY): string {
-  let out = [...text].slice(0, maxChars).join("");
-  while (Buffer.byteLength(out, "utf8") > maxBytes) out = [...out].slice(0, -64).join("");
+/**
+ * Longest prefix of whole code points within `maxChars` UTF-16 units (the
+ * webhook schema's `.max()`) and `maxBytes` of UTF-8, so a surrogate pair is
+ * never split.
+ */
+export function clip(text: string, maxChars: number, maxBytes = Number.POSITIVE_INFINITY): string {
+  let out = "";
+  let bytes = 0;
+  for (const character of text) {
+    const size = utf8ByteLength(character);
+    if (out.length + character.length > maxChars || bytes + size > maxBytes) break;
+    out += character;
+    bytes += size;
+  }
   return out;
 }
 

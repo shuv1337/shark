@@ -389,10 +389,13 @@ Deferred on purpose:
   - `lib/ops.ts` posts to the optional `OPS_WEBHOOK_URL` (https only; unset, empty, or under
     tests it sends nothing). Unlike upstream's bare `fetch`, it goes through the pinned
     `lib/outbound.ts` helper like every other server-side POST, with a 5-second limit, and logs
-    only a coarse failure reason. It never throws. `app.onError` (including the OAuth token
-    endpoint's 500 branch) and the on-call worker report errors: SHark's equivalents of upstream's
+    only a coarse failure reason. It never throws. `OPS_WEBHOOK_URL` must pass `publicHttpsHref`.
+    `app.onError` and the OAuth token endpoint (a thrown handler or a Better Auth 5xx, reported
+    once; 4xx stays quiet) and the on-call worker report errors: SHark's equivalents of upstream's
     repeat-alert, escalation, and worker-tick paths are the undelivered-page retry, each
-    escalation, and a failed worker tick, which previously escaped as an unhandled rejection. The
+    escalation, and a failed worker tick, which previously escaped as an unhandled rejection.
+    Overlapping ticks join the one in flight, so a slow failing tick reports once. Text is clipped
+    by whole code points within both the webhook schema's UTF-16 limits and the UTF-8 byte limit. The
     first error alerts at once, then one per 10 minutes with the count held back. Alerts carry the
     access-log-redacted path (`redactedRequestPath`, `/conversation/v1/` redaction kept) or job
     name and only the fixed `errorClass` label, never the error message, because messages can
@@ -402,8 +405,10 @@ Deferred on purpose:
     (429 `rate_limited`). Rows go to a new `feedback` table in additive migration
     `0031_agent_feedback` (upstream's `0027` collides with SHark's numbering), generated with
     `drizzle-kit generate`; the readiness and backup contracts expect it. Text that looks like a
-    credential (`findBoardSecret`) is refused with 422, as on the board. The forward names the
-    account ID and token name rather than the email. Reports go to "the SHark operator", not the
+    credential (`findBoardSecret`) or a credential-bearing SHark link (conversation reference,
+    team invite) is refused with 422; `sharkctl feedback` screens with `findBoardSecret` before
+    sending. Reports and the forward name the account ID and a neutral sender (`agent token tok_…`
+    or `OAuth client tok_…`), never the email or the token/client display name. Reports go to "the SHark operator", not the
     Hark team; the `support@hark.fyi` and Hark-issue pointers are not imported.
   - MCP `feedback_submit` (user's go-ahead, no secrets), one MCP server-instruction line, the
     OpenAPI operation, docs, `sharkctl feedback <message> [--kind] [--context]`, the sharkctl

@@ -640,6 +640,8 @@ export interface AgentOperation {
   status?: 200 | 201;
   replayStatus?: 200;
   conflict?: string;
+  /** Further documented error statuses (for example 422 or 429) and their meaning. */
+  errors?: Partial<Record<"422" | "429", string>>;
   response: JsonSchema;
   description?: string;
 }
@@ -1361,7 +1363,11 @@ export const agentOperations: Record<string, Partial<Record<AgentMethod, AgentOp
         feedback: object({ id: str, kind: str, createdAt: str }),
         message: str,
       }),
-      description: `For problems with SHark itself (errors, wrong or confusing behaviour, docs that do not match, missing features), not with the user's own apps. Put what happened in \`message\` and the tool or command, the request and the exact error text in \`context\`. Never include secrets, tokens, webhook URLs or other people's personal data; text that looks like a credential is refused with \`422\`. Reports go to the SHark operator; there is no reply through the API. Limited to ${FEEDBACK_LIMIT_PER_HOUR} an hour and ${FEEDBACK_LIMIT_PER_DAY} a day per account (\`429\`, code \`rate_limited\`).`,
+      errors: {
+        "422": "The report looks like it contains a credential or a credential-bearing link",
+        "429": `Feedback limit reached (code \`rate_limited\`): ${FEEDBACK_LIMIT_PER_HOUR} an hour, ${FEEDBACK_LIMIT_PER_DAY} a day per account`,
+      },
+      description: `For problems with SHark itself (errors, wrong or confusing behaviour, docs that do not match, missing features), not with the user's own apps. Put what happened in \`message\` and the tool or command, the request and the exact error text in \`context\`. Never include secrets, tokens, webhook URLs or other people's personal data; text that looks like a credential or a credential-bearing SHark link (conversation reference, team invite) is refused with \`422\`. Reports go to the SHark operator; there is no reply through the API. Limited to ${FEEDBACK_LIMIT_PER_HOUR} an hour and ${FEEDBACK_LIMIT_PER_DAY} a day per account (\`429\`, code \`rate_limited\`).`,
     },
   },
 };
@@ -1416,6 +1422,9 @@ function toPathItem(path: string): Record<string, unknown> {
         "403": errorResponse("The token lacks a required scope"),
         "404": errorResponse("Not found for this account"),
         ...(operation.conflict ? { "409": errorResponse(operation.conflict) } : {}),
+        ...Object.fromEntries(
+          Object.entries(operation.errors ?? {}).map(([code, text]) => [code, errorResponse(text)]),
+        ),
       },
     };
   }

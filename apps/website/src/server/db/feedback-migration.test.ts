@@ -12,6 +12,10 @@ const journal = JSON.parse(readFileSync(resolve(migrationRoot, "meta/_journal.js
   entries: Array<{ tag: string }>;
 };
 
+/** Journal entries up to and including 0030, wherever later migrations land. */
+const AT_0030 = journal.entries.findIndex((entry) => entry.tag === "0030_message_drafts") + 1;
+const FEEDBACK_INDEX = journal.entries.findIndex((entry) => entry.tag === "0031_agent_feedback");
+
 const databases: Database.Database[] = [];
 const folders: string[] = [];
 
@@ -54,24 +58,28 @@ const tables = (database: Database.Database) =>
   ).map((row) => row.name);
 
 describe("0031_agent_feedback migration", () => {
-  it("is the newest journal entry", () => {
+  it("follows 0030 directly in the journal", () => {
+    expect(AT_0030).toBeGreaterThan(0);
+    expect(FEEDBACK_INDEX).toBe(AT_0030);
+  });
+
+  it("leaves the full current history matching the readiness contract", () => {
     expect(journal.entries).toHaveLength(EXPECTED_MIGRATION_COUNT);
-    expect(journal.entries.at(-1)?.tag).toBe("0031_agent_feedback");
-    expect(journal.entries.at(-2)?.tag).toBe("0030_message_drafts");
+    const database = open();
+    runDrizzle(database, migrationRoot);
+    expect(databaseContractIssue(database)).toBeNull();
   });
 
   it("applies cleanly to a fresh database", () => {
     const database = open();
     runDrizzle(database, migrationRoot);
     expect(tables(database)).toContain("feedback");
-    expect(databaseContractIssue(database)).toBeNull();
   });
 
   it("upgrades a database at 0030 and keeps existing rows", () => {
     const database = open();
-    runDrizzle(database, migrationsUpTo(EXPECTED_MIGRATION_COUNT - 1));
+    runDrizzle(database, migrationsUpTo(AT_0030));
     expect(tables(database)).not.toContain("feedback");
-    expect(databaseContractIssue(database)).toBe("Database has an unexpected migration version.");
     database.exec(`
       INSERT INTO user (id, name, email, email_verified, created_at, updated_at)
         VALUES ('owner', 'Owner', 'owner@example.test', 1, 1, 1);
@@ -79,8 +87,8 @@ describe("0031_agent_feedback migration", () => {
         VALUES ('tok', 'owner', 'Agent', 'synthetic-agent-hash', 'synthetic', '[]', 1);
     `);
 
-    runDrizzle(database, migrationRoot);
-    expect(databaseContractIssue(database)).toBeNull();
+    runDrizzle(database, migrationsUpTo(FEEDBACK_INDEX + 1));
+    expect(tables(database)).toContain("feedback");
     expect(database.prepare("select name from api_token where id = 'tok'").get()).toEqual({
       name: "Agent",
     });

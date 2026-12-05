@@ -1304,11 +1304,23 @@ export function processDueEscalations(now = new Date()): Promise<void> {
   return running;
 }
 
-function processOncallWork(): Promise<void> {
-  return processDueEscalations().catch((error: unknown) => {
-    console.error("[oncall] Worker tick failed", error);
-    reportServerError("On-call worker", error);
-  });
+let tick: Promise<void> | null = null;
+
+/**
+ * One worker tick. A tick still in flight is joined rather than started again,
+ * so a slow failing tick is logged and reported once, not once per interval.
+ */
+export function processOncallWork(): Promise<void> {
+  if (tick) return tick;
+  tick = processDueEscalations()
+    .catch((error: unknown) => {
+      console.error("[oncall] Worker tick failed", error);
+      reportServerError("On-call worker", error);
+    })
+    .finally(() => {
+      tick = null;
+    });
+  return tick;
 }
 
 export function startOncallEscalationWorker(): () => void {

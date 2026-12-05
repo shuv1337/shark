@@ -1,3 +1,4 @@
+import { publicHttpsHref } from "@hark/contracts";
 import { z } from "zod";
 
 const DEV_SECRET = "hark-insecure-dev-secret-change-me";
@@ -77,7 +78,12 @@ export const envSchema = z.object({
    */
   OPS_WEBHOOK_URL: z.preprocess(
     (value) => (typeof value === "string" && value.trim() === "" ? undefined : value),
-    z.url({ protocol: /^https$/, error: "OPS_WEBHOOK_URL must be an https URL" }).optional(),
+    z
+      .string()
+      .refine((value) => publicHttpsHref(value) !== null, {
+        error: "OPS_WEBHOOK_URL must be a public https URL without credentials",
+      })
+      .optional(),
   ),
   /** Feature rollback that leaves the draft schema and data in place. */
   SHARK_MESSAGE_DRAFTS_ENABLED: z

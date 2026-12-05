@@ -10,6 +10,7 @@ import {
   parseDuration,
   RequestError,
   run,
+  UsageError,
 } from "../src/cli.mjs";
 
 test("parses repeatable devices and notify ask options", () => {
@@ -2264,4 +2265,19 @@ test("feedback sends a report to the SHark operator", async () => {
   );
   await assert.rejects(execute(["feedback"], AGENT_ENV), /requires a message/);
   await assert.rejects(execute(["feedback", "x", "--kind", "rant"], AGENT_ENV), /--kind must be/);
+  await withMockServer(
+    () => Response.json({}, { status: 201 }),
+    async (requests) => {
+      const token = `hark_${"z".repeat(43)}`;
+      await assert.rejects(
+        execute(["feedback", "my", "token", token, "fails"], AGENT_ENV),
+        (error) => error instanceof UsageError && /SHark API token/.test(error.message),
+      );
+      await assert.rejects(
+        execute(["feedback", "auth fails", "--context", `Bearer ${"q".repeat(40)}`], AGENT_ENV),
+        (error) => error instanceof UsageError && /bearer token/.test(error.message),
+      );
+      assert.deepEqual(requests, []);
+    },
+  );
 });

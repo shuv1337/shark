@@ -223,7 +223,14 @@ app.on(["GET", "POST"], "/api/auth/*", async (c) => {
     response = await auth.handler(request);
   } catch (error) {
     console.error("[oauth] token endpoint threw", errorClass(error));
+    reportServerError(`${c.req.method} ${OAUTH_TOKEN_ENDPOINT_PATH} 500`, error);
     return tokenErrorResponse(500, "server_error", "the token request could not be completed");
+  }
+  if (response.status >= 500) {
+    reportServerError(
+      `${c.req.method} ${OAUTH_TOKEN_ENDPOINT_PATH} ${response.status}`,
+      new Error("token endpoint server error"),
+    );
   }
   for (const [name, value] of Object.entries(TOKEN_RESPONSE_HEADERS)) {
     if (!response.headers.has(name)) response.headers.set(name, value);
