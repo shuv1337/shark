@@ -371,6 +371,15 @@ Deferred on purpose:
   `production-update.yml` were not copied.
 - `3ec02d3` and every later landing, pricing, dashboard, and Live Activity commit.
 
+## Upstream fix ports
+
+- `0bc301d` — Live Activity delivery recording re-reads status inside SHark's existing immediate
+  write transaction. A late start or update result preserves a terminal status and `endedAt`
+  while still recording the attempt and APNs outcome. The webhook insert-conflict fallback returns
+  SHark's existing 409 for a different payload, matching the transaction's idempotency recheck.
+  [#174](https://github.com/shuv1337/shark/issues/174) tracks the deferred SHark-specific activity,
+  delivery outcome, and token registration race fixes.
+
 ## Upstream review
 
 Before importing upstream changes, fetch upstream, inspect commits and the full diff, resolve the
