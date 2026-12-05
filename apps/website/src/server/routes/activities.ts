@@ -126,21 +126,6 @@ function unsentExplicitEnd() {
   );
 }
 
-/**
- * Update-token registration eligibility, shared by the signed-in and signed background routes:
- * a live delivery of a live activity, or an unsent explicit end still waiting for its token.
- * Queries must join `liveActivity` to `liveActivityDelivery`.
- */
-export function registrableLiveActivityDelivery() {
-  return or(
-    and(
-      inArray(liveActivity.status, LIVE_ACTIVITY_STATES),
-      inArray(liveActivityDelivery.status, LIVE_DELIVERY_STATES),
-    ),
-    and(unsentExplicitEnd(), isNull(liveActivityDelivery.updateTokenCiphertext)),
-  );
-}
-
 function hash(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }

@@ -6,7 +6,7 @@ import {
   liveActivityPushToStartTokenSchema,
   liveActivityUpdateTokenSchema,
 } from "@hark/contracts";
-import { and, count, desc, eq, inArray, isNull } from "drizzle-orm";
+import { and, count, desc, eq, inArray, isNull, or } from "drizzle-orm";
 import { Hono } from "hono";
 import { db } from "../db";
 import {
@@ -30,7 +30,7 @@ import {
   requireAuth,
   requireScopes,
 } from "../middleware";
-import { registrableLiveActivityDelivery, replayLateTerminalDelivery } from "./activities";
+import { replayLateTerminalDelivery, unsentTerminalDelivery } from "./activities";
 
 /**
  * Whether a registration may move a device row off another account. A push
@@ -214,60 +214,69 @@ export const devicesRoute = new Hono<AuthedEnv>()
         .get();
       if (!registeredDevice) return { kind: "device-not-found" } as const;
 
-      const now = new Date();
-      const inScope = [
+      const activeCandidate = inArray(liveActivity.status, ["starting", "active", "partial"]);
+      const lateTerminalCandidate = and(
+        eq(liveActivity.status, "ended"),
+        eq(liveActivityDelivery.status, "ended"),
+        eq(liveActivityDelivery.lastEvent, "end"),
+        unsentTerminalDelivery(),
+        isNull(liveActivityDelivery.updateTokenCiphertext),
+      );
+      const candidateWhere = [
         eq(liveActivityDelivery.deviceId, registeredDevice.id),
         eq(liveActivity.userId, userId),
         eq(liveActivity.schemaVersion, parsed.data.schemaVersion),
         eq(liveActivityDelivery.schemaVersion, parsed.data.schemaVersion),
-        registrableLiveActivityDelivery(),
+        or(activeCandidate, lateTerminalCandidate),
       ];
-      if (parsed.data.activityId) inScope.push(eq(liveActivity.id, parsed.data.activityId));
-      const selection = {
-        id: liveActivityDelivery.id,
-        activityId: liveActivityDelivery.activityId,
-        activityStatus: liveActivity.status,
-        nativeActivityId: liveActivityDelivery.nativeActivityId,
-      };
-      // This route never guesses which delivery an unknown native activity belongs to; the
-      // native registrar binds each server-started activity through the signed
-      // /api/live-activity route. A native activity this device already registered is pinned
-      // to its own delivery, and if that delivery can no longer take a token the upload is
-      // refused rather than falling through. Otherwise only an upload naming its server
-      // activity may bind, and only that activity's delivery on this device.
-      const pinned = parsed.data.nativeActivityId
-        ? tx
-            .select({ id: liveActivityDelivery.id })
-            .from(liveActivityDelivery)
-            .where(
-              and(
-                eq(liveActivityDelivery.deviceId, registeredDevice.id),
-                eq(liveActivityDelivery.nativeActivityId, parsed.data.nativeActivityId),
-              ),
-            )
-            .orderBy(desc(liveActivityDelivery.createdAt))
-            .get()
-        : undefined;
-      if (!pinned && !parsed.data.activityId) return { kind: "delivery-not-found" } as const;
-      const candidate = tx
-        .select(selection)
-        .from(liveActivityDelivery)
-        .innerJoin(liveActivity, eq(liveActivity.id, liveActivityDelivery.activityId))
-        .where(and(...inScope, pinned ? eq(liveActivityDelivery.id, pinned.id) : undefined))
-        .get();
-      if (!candidate) return { kind: "delivery-not-found" } as const;
-      if (
-        parsed.data.nativeActivityId &&
-        candidate.nativeActivityId !== null &&
-        candidate.nativeActivityId !== parsed.data.nativeActivityId
-      ) {
-        return { kind: "delivery-not-found" } as const;
+      if (parsed.data.activityId) candidateWhere.push(eq(liveActivity.id, parsed.data.activityId));
+      let candidates: Array<{ id: string; activityId: string; activityStatus: string }> = [];
+      if (parsed.data.nativeActivityId) {
+        const exact = tx
+          .select({
+            id: liveActivityDelivery.id,
+            activityId: liveActivityDelivery.activityId,
+            activityStatus: liveActivity.status,
+          })
+          .from(liveActivityDelivery)
+          .innerJoin(liveActivity, eq(liveActivity.id, liveActivityDelivery.activityId))
+          .where(
+            and(
+              ...candidateWhere,
+              eq(liveActivityDelivery.nativeActivityId, parsed.data.nativeActivityId),
+            ),
+          )
+          .get();
+        if (exact) candidates = [exact];
       }
+      if (candidates.length === 0) {
+        candidates = tx
+          .select({
+            id: liveActivityDelivery.id,
+            activityId: liveActivityDelivery.activityId,
+            activityStatus: liveActivity.status,
+          })
+          .from(liveActivityDelivery)
+          .innerJoin(liveActivity, eq(liveActivity.id, liveActivityDelivery.activityId))
+          .where(
+            and(
+              ...candidateWhere,
+              parsed.data.nativeActivityId
+                ? isNull(liveActivityDelivery.nativeActivityId)
+                : isNull(liveActivityDelivery.updateTokenCiphertext),
+            ),
+          )
+          .limit(2)
+          .all();
+      }
+      if (candidates.length === 0) return { kind: "delivery-not-found" } as const;
+      if (candidates.length > 1) return { kind: "ambiguous" } as const;
+      const candidate = candidates[0];
+      if (!candidate) return { kind: "delivery-not-found" } as const;
+      const now = new Date();
       tx.update(liveActivityDelivery)
         .set({
-          ...(parsed.data.nativeActivityId
-            ? { nativeActivityId: parsed.data.nativeActivityId }
-            : {}),
+          nativeActivityId: parsed.data.nativeActivityId ?? null,
           updateTokenCiphertext: encryptLiveActivityToken(parsed.data.updateToken.toLowerCase()),
           updateTokenUpdatedAt: now,
           environment: parsed.data.environment,
@@ -288,6 +297,15 @@ export const devicesRoute = new Hono<AuthedEnv>()
     if (result.kind === "device-not-found") return c.json({ error: "Device not found" }, 404);
     if (result.kind === "delivery-not-found") {
       return c.json({ error: "Live Activity delivery not found" }, 404);
+    }
+    if (result.kind === "ambiguous") {
+      return c.json(
+        {
+          error:
+            "Activity token association is ambiguous; reopen SHark after other pending starts resolve.",
+        },
+        409,
+      );
     }
     const replay = result.replayTerminal
       ? await replayLateTerminalDelivery(result.activityId, result.deliveryId)

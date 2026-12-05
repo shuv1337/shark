@@ -379,14 +379,12 @@ Deferred on purpose:
   SHark's existing 409 for a different payload, matching the transaction's idempotency recheck.
   [#174](https://github.com/shuv1337/shark/issues/174) extends this port with SHark-specific
   rules: a late start or update now records only its attempt (and APNs outcome on a live
-  delivery), an explicit end keeps its outcome on a cleanup-released delivery, post-dispatch
-  activity writes re-read the activity instead of reviving or overwriting it, a rejected token is
-  cleared only while it is still the stored credential, and a known native activity ID is pinned
-  to its own delivery during update-token registration. Unlike upstream, SHark's signed-in
-  `/api/devices/live-activity/update-token` never first-associates a token: it only rotates a
-  pinned native activity or binds a delivery the upload names by server `activityId`. First
-  binding goes only through the signed `/api/live-activity/update-token` route that the
-  expo-widgets native registrar patch calls for every server-started activity.
+  delivery), a late start failure leaves a natively registered delivery alone, an explicit end
+  keeps its outcome on a cleanup-released delivery, a replacement end marker carries no earlier
+  outcome, post-dispatch activity writes re-read the activity instead of reviving or overwriting
+  it, a rejected token is cleared only while it is still the stored credential, and a late end
+  replay only resends an end attempted on that delivery. Update-token registration routing is
+  unchanged; its race fixes are tracked in [#175](https://github.com/shuv1337/shark/issues/175).
 
 ## Upstream review
 
