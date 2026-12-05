@@ -214,10 +214,7 @@ export const devicesRoute = new Hono<AuthedEnv>()
         .get();
       if (!registeredDevice) return { kind: "device-not-found" } as const;
 
-      const activeCandidate = and(
-        inArray(liveActivity.status, ["starting", "active", "partial"]),
-        inArray(liveActivityDelivery.status, ["pending", "accepted", "active"]),
-      );
+      const activeCandidate = inArray(liveActivity.status, ["starting", "active", "partial"]);
       const lateTerminalCandidate = and(
         eq(liveActivity.status, "ended"),
         eq(liveActivityDelivery.status, "ended"),

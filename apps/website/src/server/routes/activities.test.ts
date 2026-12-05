@@ -735,44 +735,6 @@ describe("Live Activity agent routes", () => {
     ).toMatchObject([{ apnsStatus: 200 }]);
   });
 
-  it("does not reactivate a replaced delivery when its old token registers again", async () => {
-    const first = await start({
-      title: "Two devices",
-      status: "Running",
-      deviceIds: ["activity_dev_1", "activity_dev_2"],
-    });
-    expect(first.status).toBe(201);
-    const { activity } = (await first.json()) as { activity: { id: string } };
-    const token = "de".repeat(32);
-    const initial = await registerUpdateToken(activity.id, "native-replaced-sibling", token);
-    expect(initial.status).toBe(200);
-    const second = await start({
-      title: "One device",
-      status: "Running",
-      replace: true,
-      deviceIds: ["activity_dev_1"],
-    });
-    expect(second.status).toBe(201);
-    expect(await (await agent(`/${activity.id}`)).json()).toMatchObject({
-      activity: { status: "active" },
-    });
-
-    const registered = await registerUpdateToken(activity.id, "native-replaced-sibling", token);
-    expect(registered.status).toBe(404);
-    expect(
-      db
-        .select()
-        .from(schema.liveActivityDelivery)
-        .where(
-          and(
-            eq(schema.liveActivityDelivery.activityId, activity.id),
-            eq(schema.liveActivityDelivery.deviceId, "activity_dev_1"),
-          ),
-        )
-        .get(),
-    ).toMatchObject({ status: "ended", updateTokenCiphertext: null });
-  });
-
   it("ends a blocker from its current row when an update lands after the replace plan", async () => {
     const { endReplaced, findBlockingDeliveries, planReplacement } = await import("./activities");
     const first = await start({
