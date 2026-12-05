@@ -1979,6 +1979,9 @@ describe("Live Activity late push results (#174)", () => {
     const own = await registerInBackground(deliveryRow(b).id, "native-own-b", "b5".repeat(32));
     expect(own.status).toBe(200);
     expect(deliveryRow(b)).toMatchObject({ status: "active", nativeActivityId: "native-own-b" });
+    const rebind = await registerInBackground(deliveryRow(b).id, "native-other", "b6".repeat(32));
+    expect(rebind.status).toBe(404);
+    expect(deliveryRow(b).nativeActivityId).toBe("native-own-b");
 
     const retry = await registerUpdateToken(undefined, "native-late-a", "a6".repeat(32));
     expect(retry.status).toBe(404);
@@ -2023,6 +2026,24 @@ describe("Live Activity late push results (#174)", () => {
     expect(deliveryRow(a)).toMatchObject({ status: "ended", lastEvent: "end", lastSequence: 1 });
     expect(attempts(a, "start")).toMatchObject([{ apnsStatus: 200 }]);
     expect(operation(a, "start")).toMatchObject({ acceptedCount: 1, failedCount: 0 });
+  });
+
+  it("3: keeps an activity that expired mid-start expired when the start lands", async () => {
+    const held = holdPush("start", { token: PUSH_TO_START[D1] });
+    const pending = start({ title: "A", status: "Starting", deviceIds: [D1] });
+    await held.entered;
+    const a = heldActivityId();
+    await db
+      .update(schema.liveActivity)
+      .set({ expiresAt: new Date(Date.now() - 1000) })
+      .where(eq(schema.liveActivity.id, a));
+    expect(await (await agent(`/${a}`)).json()).toMatchObject({ activity: { status: "expired" } });
+
+    held.release(OK);
+    const started = await pending;
+    expect(started.status).toBe(201);
+    expect(await started.json()).toMatchObject({ accepted: 1, activity: { status: "expired" } });
+    expect(activityRow(a)).toMatchObject({ status: "expired", sequence: 0 });
   });
 
   it.each([
