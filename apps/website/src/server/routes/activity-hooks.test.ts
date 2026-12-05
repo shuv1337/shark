@@ -6,8 +6,15 @@ process.env.DATABASE_URL = ":memory:";
 
 const authState = vi.hoisted(() => ({ userId: "hook_activity_user" as string | null }));
 const apnsCalls = vi.hoisted(() => [] as Array<Record<string, unknown>>);
+type HeldPushResult = { status: number; reason: string | null; accepted: boolean };
 const apnsState = vi.hoisted(() => ({
   rejection: null as { status: number; reason: string | null } | null,
+  holds: [] as Array<{
+    event: string;
+    activityId?: string;
+    enter: () => void;
+    result: Promise<HeldPushResult>;
+  }>,
 }));
 const billingState = vi.hoisted(() => ({ pro: true, serviceRate: 1000 }));
 
@@ -57,6 +64,20 @@ vi.mock("../lib/apns", () => ({
     priority: number,
   ) => {
     apnsCalls.push({ token, environment, input, priority });
+    const props = input.props as { activityId?: string } | undefined;
+    const held = apnsState.holds.findIndex(
+      (hold) =>
+        hold.event === input.event &&
+        (hold.activityId === undefined || hold.activityId === props?.activityId),
+    );
+    if (held >= 0) {
+      const [hold] = apnsState.holds.splice(held, 1);
+      if (hold) {
+        hold.enter();
+        const result = await hold.result;
+        return { ...result, apnsId: result.accepted ? `hook-held-${apnsCalls.length}` : null };
+      }
+    }
     if (apnsState.rejection) return { ...apnsState.rejection, apnsId: null, accepted: false };
     return { status: 200, apnsId: `hook-apns-${apnsCalls.length}`, reason: null, accepted: true };
   },
@@ -124,6 +145,7 @@ beforeEach(async () => {
   authState.userId = "hook_activity_user";
   apnsCalls.length = 0;
   apnsState.rejection = null;
+  apnsState.holds.length = 0;
   billingState.pro = true;
   billingState.serviceRate = 1000;
   await db.delete(schema.liveActivity);
@@ -991,6 +1013,184 @@ describe("Live Activity webhook routes", () => {
       status: "failed",
       updateTokenCiphertext: null,
       lastApnsReason: "OwnerChanged",
+    });
+  });
+});
+
+describe("Live Activity webhook late push results (#174)", () => {
+  const DEVICE = "hook_activity_device";
+  const OK: HeldPushResult = { status: 200, reason: null, accepted: true };
+  const UNAVAILABLE: HeldPushResult = { status: 503, reason: "Unavailable", accepted: false };
+
+  function holdPush(event: string, activityId?: string) {
+    let enter = () => {};
+    let release: (result: HeldPushResult) => void = () => {};
+    const entered = new Promise<void>((resolve) => {
+      enter = resolve;
+    });
+    const result = new Promise<HeldPushResult>((resolve) => {
+      release = resolve;
+    });
+    apnsState.holds.push({ event, activityId, enter, result });
+    return { entered, release };
+  }
+
+  function heldActivityId(): string {
+    const props = (apnsCalls.at(-1)?.input as { props?: { activityId?: string } }).props;
+    if (!props?.activityId) throw new Error("Expected a held push");
+    return props.activityId;
+  }
+
+  function startKeyed(key: string, replace = false) {
+    return activityRequest(TOKEN, "", "POST", {
+      title: "Deploy",
+      status: "Building",
+      key,
+      deviceIds: [DEVICE],
+      ...(replace ? { replace: true } : {}),
+    });
+  }
+
+  function activityRow(id: string) {
+    return db.select().from(schema.liveActivity).where(eq(schema.liveActivity.id, id)).get();
+  }
+
+  function deliveryRow(activityId: string) {
+    return db
+      .select()
+      .from(schema.liveActivityDelivery)
+      .where(eq(schema.liveActivityDelivery.activityId, activityId))
+      .get();
+  }
+
+  function startOperation(activityId: string) {
+    return db
+      .select()
+      .from(schema.liveActivityOperation)
+      .where(eq(schema.liveActivityOperation.activityId, activityId))
+      .all()
+      .find((operation) => operation.event === "start");
+  }
+
+  it("3: absorbs a replaced start's late result without reviving it or reclaiming its key", async () => {
+    const held = holdPush("start");
+    const pendingA = startKeyed("hook-race");
+    await held.entered;
+    const a = heldActivityId();
+    const replaced = await startKeyed("hook-race", true);
+    expect(replaced.status).toBe(201);
+    const b = ((await replaced.json()) as { activityId: string }).activityId;
+
+    held.release(OK);
+    const responseA = await pendingA;
+    expect(responseA.status).toBe(201);
+    expect(await responseA.json()).toMatchObject({
+      activityId: a,
+      status: "ended",
+      accepted: 1,
+      failed: 0,
+    });
+    expect(activityRow(a)).toMatchObject({ status: "ended", sequence: 1 });
+    expect(
+      db
+        .select({ id: schema.liveActivity.id, status: schema.liveActivity.status })
+        .from(schema.liveActivity)
+        .where(eq(schema.liveActivity.key, "hook-race"))
+        .all()
+        .filter((row) => ["starting", "active", "partial"].includes(row.status))
+        .map((row) => row.id),
+    ).toEqual([b]);
+    expect(deliveryRow(a)).toMatchObject({ status: "ended", lastEvent: "end", lastSequence: 1 });
+    expect(startOperation(a)).toMatchObject({ acceptedCount: 1, failedCount: 0 });
+  });
+
+  it.each([
+    { outcome: "failed", result: UNAVAILABLE, status: "failed" },
+    { outcome: "accepted", result: OK, status: "active" },
+  ])("4: settles a $outcome start that lands after a token-pending PATCH", async ({
+    result,
+    status,
+  }) => {
+    const held = holdPush("start");
+    const pending = startKeyed("hook-pending");
+    await held.entered;
+    const a = heldActivityId();
+
+    const patched = await activityRequest(TOKEN, "/hook-pending", "PATCH", { status: "Patched" });
+    expect(patched.status).toBe(200);
+    expect(await patched.json()).toMatchObject({
+      status: "starting",
+      sequence: 1,
+      accepted: 0,
+      failed: 1,
+      updateTokenPending: true,
+    });
+
+    held.release(result);
+    const started = await pending;
+    expect(started.status).toBe(201);
+    expect(await started.json()).toMatchObject({
+      activityId: a,
+      status,
+      sequence: 1,
+      accepted: result.accepted ? 1 : 0,
+      failed: result.accepted ? 0 : 1,
+    });
+    expect(activityRow(a)).toMatchObject({
+      status,
+      sequence: 1,
+      acceptedCount: 0,
+      failedCount: 1,
+      props: { status: "Patched" },
+    });
+    expect(deliveryRow(a)).toMatchObject({ lastEvent: "update", lastSequence: 1 });
+    expect(startOperation(a)).toMatchObject({
+      acceptedCount: result.accepted ? 1 : 0,
+      failedCount: result.accepted ? 0 : 1,
+    });
+    if (status === "failed") {
+      expect((await startKeyed("hook-pending")).status).toBe(201);
+    }
+  });
+
+  it("4: never restores starting when the start lands before a PATCH's dispatch completes", async () => {
+    const heldStart = holdPush("start");
+    const pending = startKeyed("hook-reverse");
+    await heldStart.entered;
+    const a = heldActivityId();
+    const registered = await app.request("/api/devices/live-activity/update-token", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        deviceId: DEVICE,
+        nativeActivityId: "native-hook-reverse",
+        updateToken: "cd".repeat(32),
+        environment: "sandbox",
+        schemaVersion: 1,
+      }),
+    });
+    expect(registered.status).toBe(200);
+    const heldUpdate = holdPush("update", a);
+    const patch = activityRequest(TOKEN, "/hook-reverse", "PATCH", { status: "Patched" });
+    await heldUpdate.entered;
+
+    heldStart.release(OK);
+    expect((await pending).status).toBe(201);
+    expect(activityRow(a)?.status).toBe("active");
+
+    heldUpdate.release(UNAVAILABLE);
+    const patched = await patch;
+    expect(patched.status).toBe(200);
+    expect(await patched.json()).toMatchObject({
+      status: "active",
+      sequence: 1,
+      accepted: 0,
+      failed: 1,
+    });
+    expect(activityRow(a)).toMatchObject({
+      status: "active",
+      sequence: 1,
+      props: { status: "Patched" },
     });
   });
 });
