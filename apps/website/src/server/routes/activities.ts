@@ -256,14 +256,12 @@ async function recordDelivery(
   // Status 0 is a result SHark produced without reaching APNs, so it must not clear a token.
   const invalid = result.status !== 0 && isInvalidApnsTokenReason(result.reason);
   db.transaction((tx) => {
-    // A replacement, end, or expiry may have released the device while APNs
-    // was in flight. Record the attempt without reopening a settled delivery.
+    // The push was in flight outside this transaction. If the delivery has
+    // since left the active set (a newer Live Activity replaced it, or it
+    // ended or expired), keep that status: reviving it would clash with the
+    // device's new active delivery (one active task per device).
     const current = tx
-      .select({
-        status: liveActivityDelivery.status,
-        lastEvent: liveActivityDelivery.lastEvent,
-        lastSequence: liveActivityDelivery.lastSequence,
-      })
+      .select({ status: liveActivityDelivery.status })
       .from(liveActivityDelivery)
       .where(eq(liveActivityDelivery.id, delivery.id))
       .get();
@@ -284,28 +282,18 @@ async function recordDelivery(
         createdAt: now,
       })
       .run();
-    // Only a replay of the same end may update a settled delivery's outcome.
-    if (
-      settled &&
-      !(eventName === "end" && current.lastEvent === "end" && current.lastSequence === sequence)
-    ) {
-      return;
-    }
     tx.update(liveActivityDelivery)
       .set({
-        ...(settled
-          ? {}
-          : {
-              status:
-                eventName === "end"
-                  ? "ended"
-                  : result.accepted
-                    ? "accepted"
-                    : eventName === "start"
-                      ? "failed"
-                      : (current?.status ?? delivery.status),
-              endedAt: eventName === "end" ? now : null,
-            }),
+        status:
+          eventName === "end"
+            ? "ended"
+            : settled
+              ? current.status
+              : result.accepted
+                ? "accepted"
+                : eventName === "start"
+                  ? "failed"
+                  : delivery.status,
         lastEvent: eventName,
         lastSequence: sequence,
         lastApnsStatus: result.status || null,
@@ -313,6 +301,7 @@ async function recordDelivery(
         lastApnsId: result.apnsId,
         lastAttemptAt: now,
         updatedAt: now,
+        ...(eventName === "end" ? { endedAt: now } : settled ? {} : { endedAt: null }),
         ...(invalid ? { updateTokenCiphertext: null, updateTokenUpdatedAt: null } : {}),
       })
       .where(eq(liveActivityDelivery.id, delivery.id))
@@ -462,25 +451,6 @@ export async function dispatchLiveActivity(
       event: eventName,
     }),
   };
-}
-
-async function recordActivityDispatch(
-  row: ActivityRow,
-  outcome: Pick<ActivityRow, "status" | "acceptedCount" | "failedCount"> &
-    Partial<Pick<ActivityRow, "updatedAt">>,
-): Promise<ActivityRow> {
-  const [updated] = await db
-    .update(liveActivity)
-    .set(outcome)
-    .where(
-      and(
-        eq(liveActivity.id, row.id),
-        eq(liveActivity.sequence, row.sequence),
-        inArray(liveActivity.status, ["starting", "active", "partial"]),
-      ),
-    )
-    .returning();
-  return updated ?? db.select().from(liveActivity).where(eq(liveActivity.id, row.id)).get() ?? row;
 }
 
 /**
@@ -714,11 +684,10 @@ export async function startInteractionLiveActivity(
   );
   const status = result.accepted === 0 ? "failed" : result.failed > 0 ? "partial" : "active";
   await Promise.all([
-    recordActivityDispatch(created.activityRow, {
-      status,
-      acceptedCount: result.accepted,
-      failedCount: result.failed,
-    }),
+    db
+      .update(liveActivity)
+      .set({ status, acceptedCount: result.accepted, failedCount: result.failed })
+      .where(eq(liveActivity.id, activityId)),
     db
       .update(liveActivityOperation)
       .set({ acceptedCount: result.accepted, failedCount: result.failed })
@@ -1521,17 +1490,18 @@ export const activitiesAgentRoute = new Hono<AgentEnv>()
       return c.json({ error: RATE_LIMIT_ERRORS[created.refused], retryAfterSeconds: 60 }, 429);
     }
     const { deliveries } = created;
+    let row = created.row;
     await sendReplacementEnds(created.ended, now);
-    const result = await dispatchLiveActivity(created.row, deliveries, operationId, "start", {
+    const result = await dispatchLiveActivity(row, deliveries, operationId, "start", {
       requesterTokenId: token.id,
     });
     const status = result.accepted === 0 ? "failed" : result.failed > 0 ? "partial" : "active";
-    const row = await recordActivityDispatch(created.row, {
-      status,
-      acceptedCount: result.accepted,
-      failedCount: result.failed,
-      updatedAt: now,
-    });
+    const [updatedRow] = await db
+      .update(liveActivity)
+      .set({ status, acceptedCount: result.accepted, failedCount: result.failed, updatedAt: now })
+      .where(eq(liveActivity.id, row.id))
+      .returning();
+    row = updatedRow ?? row;
     await db
       .update(liveActivityOperation)
       .set({ acceptedCount: result.accepted, failedCount: result.failed })
@@ -1688,25 +1658,29 @@ export const activitiesAgentRoute = new Hono<AgentEnv>()
     const retryable = deliveries.some((delivery) =>
       ["pending", "accepted", "active"].includes(delivery.status),
     );
-    const updated = await recordActivityDispatch(row, {
-      status:
-        result.accepted === 0
-          ? retryable
-            ? row.status
-            : "failed"
-          : result.failed > 0
-            ? "partial"
-            : "active",
-      acceptedCount: result.accepted,
-      failedCount: result.failed,
-    });
+    const [updated] = await db
+      .update(liveActivity)
+      .set({
+        status:
+          result.accepted === 0
+            ? retryable
+              ? row.status
+              : "failed"
+            : result.failed > 0
+              ? "partial"
+              : "active",
+        acceptedCount: result.accepted,
+        failedCount: result.failed,
+      })
+      .where(eq(liveActivity.id, row.id))
+      .returning();
     await db
       .update(liveActivityOperation)
       .set({ acceptedCount: result.accepted, failedCount: result.failed })
       .where(eq(liveActivityOperation.id, operationId));
     if (result.accepted > 0) await trackNotification(token.userId, operationId);
     return c.json<LiveActivityMutationResponse>({
-      activity: toLiveActivityDto(updated),
+      activity: toLiveActivityDto(updated ?? row),
       accepted: result.accepted,
       failed: result.failed,
       ...(result.errors.length ? { message: result.errors.join("; ") } : {}),

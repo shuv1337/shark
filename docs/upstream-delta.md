@@ -373,17 +373,12 @@ Deferred on purpose:
 
 ## Upstream fix ports
 
-- `0bc301d` — Live Activity delivery recording keeps a terminal status and `endedAt` when an APNs
-  push finishes after replacement, end, or expiry, while still recording the attempt. The re-read
-  uses SHark's existing immediate write transaction. The webhook insert-conflict fallback returns
+- `0bc301d` — Live Activity delivery recording re-reads status inside SHark's existing immediate
+  write transaction. A late start or update result preserves a terminal status and `endedAt`
+  while still recording the attempt and APNs outcome. The webhook insert-conflict fallback returns
   SHark's existing 409 for a different payload, matching the transaction's idempotency recheck.
-  SHark also guards post-push activity status writes by sequence and live status and preserves
-  the terminal delivery outcome for late end replay.
-
-  Planned Live Activity follow-up: native-ID-only token registration must neither revive a
-  replaced delivery nor bind its token to the replacement; an end push racing with replacement
-  must retain the outcome needed for replay; an update racing with a start must not leave the
-  activity stuck in `starting`.
+  [#174](https://github.com/shuv1337/shark/issues/174) tracks the deferred SHark-specific activity,
+  delivery outcome, and token registration race fixes.
 
 ## Upstream review
 
