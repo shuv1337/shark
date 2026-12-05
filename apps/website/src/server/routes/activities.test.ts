@@ -2182,6 +2182,31 @@ describe("Live Activity late push results (#174)", () => {
     },
   );
 
+  it("5: a replacement planned before an explicit end frees the device without its own end", async () => {
+    const { endReplaced, findBlockingDeliveries, planReplacement } = await import("./activities");
+    const a = await startedId(start({ title: "A", status: "Running", deviceIds: [D1] }));
+    expect((await registerUpdateToken(undefined, "native-planned", "e5".repeat(32))).status).toBe(
+      200,
+    );
+    const plan = await planReplacement(await findBlockingDeliveries([D1], new Date()));
+    const held = holdPush("end", { activityId: a });
+    const ending = agent(`/${a}/end`, WRITE_SECRET, { method: "POST", body: "{}" });
+    await held.entered;
+
+    expect(db.transaction((tx) => endReplaced(tx, plan, new Date()))).toEqual([]);
+    expect(activityRow(a)).toMatchObject({ status: "ended", sequence: 1 });
+    expect(deliveryRow(a)).toMatchObject({ status: "ended", lastEvent: "start", lastSequence: 0 });
+    expect(plain(deliveryRow(a).updateTokenCiphertext)).toBe("e5".repeat(32));
+
+    held.release(OK);
+    expect(await (await ending).json()).toMatchObject({ accepted: 1, failed: 0 });
+    expect(deliveryRow(a)).toMatchObject({
+      lastEvent: "end",
+      lastSequence: 1,
+      lastApnsStatus: 200,
+    });
+  });
+
   it("5: still replays an unsent end with a rotated token after a successor starts", async () => {
     const a = await startedId(start({ title: "A", status: "Running", deviceIds: [D1] }));
     expect((await registerUpdateToken(undefined, "native-unsent", "e3".repeat(32))).status).toBe(
