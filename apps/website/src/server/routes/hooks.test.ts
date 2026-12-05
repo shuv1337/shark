@@ -15,6 +15,7 @@ const billingTestState = vi.hoisted(() => ({
   pro: false,
   accountPerMinute: null as number | null,
 }));
+const checkNotificationAllowance = vi.hoisted(() => vi.fn(async () => true));
 
 vi.mock("../auth", () => ({
   auth: {
@@ -42,7 +43,7 @@ vi.mock("../lib/billing", () => ({
     },
     usage: { notificationsRemaining: 10_000 },
   }),
-  checkNotificationAllowance: async () => true,
+  checkNotificationAllowance,
   trackNotification: async () => undefined,
   hasAutumn: () => false,
   clearBillingCache: () => undefined,
@@ -680,6 +681,38 @@ describe("POST /hooks/:token", () => {
       ok: false,
       error: "Idempotency-Key was already used with a different payload",
     });
+  });
+
+  it("returns 409 when a different webhook payload wins an idempotency insert conflict", async () => {
+    const { eq } = await import("drizzle-orm");
+    const key = "deploy-conflict";
+    let winner: Response | undefined;
+
+    checkNotificationAllowance.mockImplementationOnce(async () => {
+      // The losing request has passed its first lookup. Let the winner commit.
+      winner = await post(TOKEN, { body: "Winning payload" }, key);
+      // BEGIN IMMEDIATE normally lets the transaction see the winner on its
+      // recheck. Inject the insert error to exercise the fallback.
+      vi.spyOn(db, "transaction").mockImplementationOnce(() => {
+        throw Object.assign(
+          new Error("UNIQUE constraint failed: event.service_id, event.idempotency_key"),
+          { code: "SQLITE_CONSTRAINT_UNIQUE" },
+        );
+      });
+      return true;
+    });
+
+    const loser = await post(TOKEN, { body: "Losing payload" }, key);
+
+    expect(winner?.status).toBe(200);
+    expect(loser.status).toBe(409);
+    expect(await loser.json()).toEqual({
+      ok: false,
+      error: "Idempotency-Key was already used with a different payload",
+    });
+    expect(
+      db.select().from(schema.event).where(eq(schema.event.idempotencyKey, key)).all(),
+    ).toMatchObject([{ body: "Winning payload" }]);
   });
 
   it("deactivates devices Expo reports as unregistered", async () => {

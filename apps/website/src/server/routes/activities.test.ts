@@ -9,6 +9,7 @@ const apnsCalls = vi.hoisted(() => [] as Array<Record<string, unknown>>);
 const apnsState = vi.hoisted(() => ({
   rejectEvent: null as string | null,
   rejection: { status: 503, reason: "Unavailable" as string | null },
+  duringPush: null as ((input: Record<string, unknown>) => Promise<void>) | null,
 }));
 const billingState = vi.hoisted(() => ({ pro: true, serviceRate: 1000, accountRate: 1000 }));
 
@@ -58,6 +59,7 @@ vi.mock("../lib/apns", () => ({
     priority: number,
   ) => {
     apnsCalls.push({ token, environment, input, priority });
+    if (apnsState.duringPush) await apnsState.duringPush(input);
     if (input.event === apnsState.rejectEvent) {
       return { ...apnsState.rejection, apnsId: null, accepted: false };
     }
@@ -185,6 +187,7 @@ beforeEach(async () => {
   apnsCalls.length = 0;
   apnsState.rejectEvent = null;
   apnsState.rejection = { status: 503, reason: "Unavailable" };
+  apnsState.duringPush = null;
   await db.delete(schema.liveActivity);
   const { eq } = await import("drizzle-orm");
   await db
@@ -668,6 +671,60 @@ describe("Live Activity agent routes", () => {
       .where(eq(schema.liveActivityDelivery.activityId, firstBody.activity.id))
       .get();
     expect(oldDelivery).toMatchObject({ status: "ended", lastEvent: "end" });
+  });
+
+  it("does not revive a delivery that a newer activity replaced mid-push", async () => {
+    const first = await start({
+      title: "Old run",
+      status: "Running",
+      deviceIds: ["activity_dev_1"],
+    });
+    expect(first.status).toBe(201);
+    const { activity } = (await first.json()) as { activity: { id: string } };
+    const registered = await registerUpdateToken(activity.id, "native-racing", "cd".repeat(32));
+    expect(registered.status).toBe(200);
+
+    const oldDelivery = () =>
+      db
+        .select()
+        .from(schema.liveActivityDelivery)
+        .where(eq(schema.liveActivityDelivery.activityId, activity.id))
+        .get();
+    let replacement: Response | undefined;
+    let endedAt: Date | null | undefined;
+    apnsState.duringPush = async (input) => {
+      if (input.event !== "update") return;
+      apnsState.duringPush = null;
+      replacement = await start({
+        title: "New run",
+        status: "Starting",
+        replace: true,
+        deviceIds: ["activity_dev_1"],
+      });
+      endedAt = oldDelivery()?.endedAt;
+    };
+
+    const response = await agent(`/${activity.id}`, WRITE_SECRET, {
+      method: "PATCH",
+      body: JSON.stringify({ status: "Still running" }),
+    });
+
+    expect(replacement?.status).toBe(201);
+    expect(response.status).toBe(200);
+    expect(endedAt).toBeInstanceOf(Date);
+    expect(oldDelivery()).toMatchObject({ status: "ended", endedAt, lastEvent: "update" });
+    expect(
+      db
+        .select()
+        .from(schema.liveActivityDeliveryAttempt)
+        .where(
+          and(
+            eq(schema.liveActivityDeliveryAttempt.activityId, activity.id),
+            eq(schema.liveActivityDeliveryAttempt.event, "update"),
+          ),
+        )
+        .all(),
+    ).toMatchObject([{ apnsStatus: 200 }]);
   });
 
   it("ends a blocker from its current row when an update lands after the replace plan", async () => {

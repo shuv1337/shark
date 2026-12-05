@@ -437,7 +437,13 @@ export const hooksRoute = new Hono()
           .from(event)
           .where(and(eq(event.serviceId, svc.id), eq(event.idempotencyKey, idempotencyKey)))
           .limit(1);
-        if (existing?.requestHash === requestHash) {
+        if (existing) {
+          if (existing.requestHash !== requestHash) {
+            return c.json<WebhookResponse>(
+              { ok: false, error: "Idempotency-Key was already used with a different payload" },
+              409,
+            );
+          }
           const replay = replayResponse(existing);
           return c.json(replay.body, replay.status);
         }

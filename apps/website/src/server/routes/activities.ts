@@ -256,6 +256,14 @@ async function recordDelivery(
   // Status 0 is a result SHark produced without reaching APNs, so it must not clear a token.
   const invalid = result.status !== 0 && isInvalidApnsTokenReason(result.reason);
   db.transaction((tx) => {
+    // A replacement, end, or expiry may have released the device while APNs
+    // was in flight. Record the attempt without reopening a settled delivery.
+    const current = tx
+      .select({ status: liveActivityDelivery.status })
+      .from(liveActivityDelivery)
+      .where(eq(liveActivityDelivery.id, delivery.id))
+      .get();
+    const settled = current && !["pending", "accepted", "active"].includes(current.status);
     tx.insert(liveActivityDeliveryAttempt)
       .values({
         id: newId("laa"),
@@ -273,14 +281,19 @@ async function recordDelivery(
       .run();
     tx.update(liveActivityDelivery)
       .set({
-        status:
-          eventName === "end"
-            ? "ended"
-            : result.accepted
-              ? "accepted"
-              : eventName === "start"
-                ? "failed"
-                : delivery.status,
+        ...(settled
+          ? {}
+          : {
+              status:
+                eventName === "end"
+                  ? "ended"
+                  : result.accepted
+                    ? "accepted"
+                    : eventName === "start"
+                      ? "failed"
+                      : delivery.status,
+              endedAt: eventName === "end" ? now : null,
+            }),
         lastEvent: eventName,
         lastSequence: sequence,
         lastApnsStatus: result.status || null,
@@ -288,7 +301,6 @@ async function recordDelivery(
         lastApnsId: result.apnsId,
         lastAttemptAt: now,
         updatedAt: now,
-        endedAt: eventName === "end" ? now : null,
         ...(invalid ? { updateTokenCiphertext: null, updateTokenUpdatedAt: null } : {}),
       })
       .where(eq(liveActivityDelivery.id, delivery.id))
