@@ -24,15 +24,10 @@ import {
   desc,
   eq,
   exists,
-  gt,
-  gte,
   inArray,
   isNotNull,
   isNull,
-  lt,
   lte,
-  ne,
-  notExists,
   or,
   sql,
 } from "drizzle-orm";
@@ -143,41 +138,6 @@ export function registrableLiveActivityDelivery() {
       inArray(liveActivityDelivery.status, LIVE_DELIVERY_STATES),
     ),
     and(unsentExplicitEnd(), isNull(liveActivityDelivery.updateTokenCiphertext)),
-  );
-}
-
-/**
- * A delivery that never bound a native activity or token, yet whose start may have put one on
- * the phone: the start is outstanding, accepted, or failed without a conclusive APNs rejection,
- * and the activity has not expired. An end APNs accepted has dismissed it. Live or ended alike,
- * any such delivery could be the source of an upload that names no server activity, so a first
- * upload is only unambiguous while one exists. Queries must join `liveActivity`.
- */
-export function unboundDeliveryMayBeOnDevice(now: Date) {
-  return and(
-    isNull(liveActivityDelivery.nativeActivityId),
-    isNull(liveActivityDelivery.updateTokenCiphertext),
-    gt(liveActivity.expiresAt, now),
-    or(
-      isNull(liveActivityDelivery.lastEvent),
-      ne(liveActivityDelivery.lastEvent, "end"),
-      isNull(liveActivityDelivery.lastApnsStatus),
-      ne(liveActivityDelivery.lastApnsStatus, 200),
-    ),
-    notExists(
-      db
-        .select({ id: liveActivityDeliveryAttempt.id })
-        .from(liveActivityDeliveryAttempt)
-        .where(
-          and(
-            eq(liveActivityDeliveryAttempt.deliveryId, liveActivityDelivery.id),
-            eq(liveActivityDeliveryAttempt.event, "start"),
-            gte(liveActivityDeliveryAttempt.apnsStatus, 400),
-            lt(liveActivityDeliveryAttempt.apnsStatus, 500),
-            ne(liveActivityDeliveryAttempt.apnsStatus, 429),
-          ),
-        ),
-    ),
   );
 }
 
@@ -1187,6 +1147,11 @@ export function endReplaced(tx: Executor, plan: ReplacementPlan, now: Date): Rep
           status: "ended",
           lastEvent: "end",
           lastSequence: ending.sequence,
+          // The previous event's outcome must not read as this end's until
+          // sendReplacementEnds records it.
+          lastApnsStatus: null,
+          lastApnsReason: null,
+          lastApnsId: null,
           lastAttemptAt: now,
           updatedAt: now,
           endedAt: now,

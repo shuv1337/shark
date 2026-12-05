@@ -1159,15 +1159,18 @@ describe("Live Activity webhook late push results (#174)", () => {
     const pending = startKeyed("hook-reverse");
     await heldStart.entered;
     const a = heldActivityId();
-    const registered = await app.request("/api/devices/live-activity/update-token", {
+    const startInput = apnsCalls.at(-1)?.input as
+      | { attributes?: { deliveryId?: string; tokenRegistrationToken?: string } }
+      | undefined;
+    const attributes = startInput?.attributes;
+    const registered = await app.request("/api/live-activity/update-token", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        deviceId: DEVICE,
+        deliveryId: attributes?.deliveryId,
+        registrationToken: attributes?.tokenRegistrationToken,
         nativeActivityId: "native-hook-reverse",
         updateToken: "cd".repeat(32),
-        environment: "sandbox",
-        schemaVersion: 1,
       }),
     });
     expect(registered.status).toBe(200);

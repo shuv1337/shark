@@ -382,7 +382,11 @@ Deferred on purpose:
   delivery), an explicit end keeps its outcome on a cleanup-released delivery, post-dispatch
   activity writes re-read the activity instead of reviving or overwriting it, a rejected token is
   cleared only while it is still the stored credential, and a known native activity ID is pinned
-  to its own delivery during update-token registration.
+  to its own delivery during update-token registration. Unlike upstream, SHark's signed-in
+  `/api/devices/live-activity/update-token` never first-associates a token: it only rotates a
+  pinned native activity or binds a delivery the upload names by server `activityId`. First
+  binding goes only through the signed `/api/live-activity/update-token` route that the
+  expo-widgets native registrar patch calls for every server-started activity.
 
 ## Upstream review
 
