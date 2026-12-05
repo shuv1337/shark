@@ -19,6 +19,7 @@ sharkctl
 ├─ oncall       list · me · get · create · update · override · remove-override
 ├─ page         <group_id> <title>                page whoever is on call
 ├─ pages        list · get · resolve
+├─ feedback     <message>                         report a SHark problem to the operator
 └─ board        ask · cancel · get · wait · answers · ack · work · done · note
 ```
 
@@ -373,6 +374,10 @@ at transport time while the full body stays in the inbox. Interactive Live Activ
   Moving origin clears consent. All SHark CLI success output remains JSON, including these commands.
 - `billing` reports the fixed self-hosted entitlement (`billing:read`); there is no paid checkout.
 - `tokens list` and `tokens revoke <id>` require opt-in `tokens:manage`. Agents cannot mint tokens.
+- `feedback <message> [--kind <bug|feature|question|other>] [--context <text>]` reports a problem
+  with SHark itself to the SHark operator (`--kind` defaults to `bug`). Put the command and the
+  exact error in `--context`, and never include tokens or webhook URLs; text that looks like a
+  credential is refused. Any login can send it, up to 5 an hour and 20 a day per account.
 
 New logins include inbox, device-write, and billing-read scopes; older credentials do not gain
 scopes automatically. The authenticated `/api/agent/openapi.json` describes the full agent API,

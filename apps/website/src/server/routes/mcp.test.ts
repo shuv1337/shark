@@ -324,12 +324,22 @@ describe("MCP tool catalog", () => {
     expect(client.getServerVersion()?.name).toBe("shark");
     expect(client.getInstructions()).toContain("Human-only boundary");
     expect(client.getInstructions()).toContain("Untrusted content");
+    expect(client.getInstructions()).toContain("`feedback_submit`");
 
     const byName = new Map(listed.map((tool) => [tool.name, tool]));
     expect(byName.get("teams_list")?.annotations).toMatchObject({ readOnlyHint: true });
     expect(byName.get("teams_delete")?.annotations).toMatchObject({ destructiveHint: true });
     expect(byName.get("teams_create")?.description).toContain("`teams:write`");
     expect(byName.get("notify")?.inputSchema.required).toEqual(["body"]);
+    const feedbackTool = byName.get("feedback_submit");
+    expect(feedbackTool?.annotations).toMatchObject({ readOnlyHint: false, openWorldHint: true });
+    expect(feedbackTool?.description).toContain("go-ahead");
+    expect(feedbackTool?.inputSchema.required).toEqual(["message"]);
+    expect(Object.keys(feedbackTool?.inputSchema.properties ?? {}).sort()).toEqual([
+      "context",
+      "kind",
+      "message",
+    ]);
     expect(Object.keys(byName.get("ask")?.inputSchema.properties ?? {})).toEqual(
       expect.arrayContaining(["prompt", "kind", "timeoutSeconds", "idempotencyKey"]),
     );
@@ -383,6 +393,17 @@ describe("MCP tools", () => {
     });
     expect(cleared.isError, text(cleared)).toBeFalsy();
 
+    await client.close();
+  });
+
+  it("submits feedback with a limited grant", async () => {
+    const client = await connect(NO_TEAMS);
+    const sent = await client.callTool({
+      name: "feedback_submit",
+      arguments: { kind: "bug", message: "teams_list returned 500", context: "MCP teams_list" },
+    });
+    expect(sent.isError).toBeFalsy();
+    expect(json(sent)).toMatchObject({ feedback: { kind: "bug" } });
     await client.close();
   });
 

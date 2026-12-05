@@ -54,6 +54,7 @@ function makeDatabase(options?: { migrationCount?: number; latest?: number }) {
       "oauth_refresh_token",
       "oauth_consent",
       "agent_notification_retry",
+      "feedback",
     ]
       .map((name) => `create table "${name}" (id text primary key);`)
       .join("\n")}
@@ -81,6 +82,12 @@ describe("databaseIsReady", () => {
   it("rejects a database missing message drafts despite a current ledger", () => {
     const database = makeDatabase();
     database.exec('drop table "message_draft"');
+    expect(databaseIsReady(database)).toBe(false);
+  });
+
+  it("rejects a database missing the feedback table despite a current ledger", () => {
+    const database = makeDatabase();
+    database.exec('drop table "feedback"');
     expect(databaseIsReady(database)).toBe(false);
   });
 

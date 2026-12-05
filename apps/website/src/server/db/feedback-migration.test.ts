@@ -1,0 +1,105 @@
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import Database from "better-sqlite3";
+import { drizzle } from "drizzle-orm/better-sqlite3";
+import { migrate } from "drizzle-orm/better-sqlite3/migrator";
+import { afterEach, describe, expect, it } from "vitest";
+import { databaseContractIssue, EXPECTED_MIGRATION_COUNT } from "./contract";
+
+const migrationRoot = resolve(process.cwd(), "drizzle");
+const journal = JSON.parse(readFileSync(resolve(migrationRoot, "meta/_journal.json"), "utf8")) as {
+  entries: Array<{ tag: string }>;
+};
+
+const databases: Database.Database[] = [];
+const folders: string[] = [];
+
+afterEach(() => {
+  for (const database of databases.splice(0)) database.close();
+  for (const folder of folders.splice(0)) rmSync(folder, { recursive: true, force: true });
+});
+
+/** The real migrations folder, cut to the first `count` journal entries. */
+function migrationsUpTo(count: number): string {
+  const folder = mkdtempSync(join(tmpdir(), "shark-migrations-"));
+  folders.push(folder);
+  cpSync(migrationRoot, folder, { recursive: true });
+  writeFileSync(
+    join(folder, "meta/_journal.json"),
+    JSON.stringify({ ...journal, entries: journal.entries.slice(0, count) }),
+  );
+  return folder;
+}
+
+function open(): Database.Database {
+  const database = new Database(":memory:");
+  databases.push(database);
+  return database;
+}
+
+/** Same steps as runMigrations: foreign keys off around Drizzle's transaction, then a check. */
+function runDrizzle(database: Database.Database, migrationsFolder: string) {
+  database.pragma("foreign_keys = OFF");
+  migrate(drizzle(database), { migrationsFolder });
+  database.pragma("foreign_keys = ON");
+  expect(database.pragma("foreign_key_check")).toEqual([]);
+}
+
+const tables = (database: Database.Database) =>
+  (
+    database.prepare("select name from sqlite_master where type = 'table'").all() as Array<{
+      name: string;
+    }>
+  ).map((row) => row.name);
+
+describe("0031_agent_feedback migration", () => {
+  it("is the newest journal entry", () => {
+    expect(journal.entries).toHaveLength(EXPECTED_MIGRATION_COUNT);
+    expect(journal.entries.at(-1)?.tag).toBe("0031_agent_feedback");
+    expect(journal.entries.at(-2)?.tag).toBe("0030_message_drafts");
+  });
+
+  it("applies cleanly to a fresh database", () => {
+    const database = open();
+    runDrizzle(database, migrationRoot);
+    expect(tables(database)).toContain("feedback");
+    expect(databaseContractIssue(database)).toBeNull();
+  });
+
+  it("upgrades a database at 0030 and keeps existing rows", () => {
+    const database = open();
+    runDrizzle(database, migrationsUpTo(EXPECTED_MIGRATION_COUNT - 1));
+    expect(tables(database)).not.toContain("feedback");
+    expect(databaseContractIssue(database)).toBe("Database has an unexpected migration version.");
+    database.exec(`
+      INSERT INTO user (id, name, email, email_verified, created_at, updated_at)
+        VALUES ('owner', 'Owner', 'owner@example.test', 1, 1, 1);
+      INSERT INTO api_token (id, user_id, name, token_hash, prefix, scopes, created_at)
+        VALUES ('tok', 'owner', 'Agent', 'synthetic-agent-hash', 'synthetic', '[]', 1);
+    `);
+
+    runDrizzle(database, migrationRoot);
+    expect(databaseContractIssue(database)).toBeNull();
+    expect(database.prepare("select name from api_token where id = 'tok'").get()).toEqual({
+      name: "Agent",
+    });
+
+    database
+      .prepare(
+        `insert into feedback (id, user_id, token_id, client, kind, message, context, created_at)
+         values ('fb', 'owner', 'tok', 'Agent', 'bug', 'Broken', null, 2)`,
+      )
+      .run();
+    expect(
+      database
+        .prepare("select name from sqlite_master where type = 'index' and tbl_name = 'feedback'")
+        .all(),
+    ).toContainEqual({ name: "feedback_user_created_at_idx" });
+    // Deleting the account removes its reports; revoking the token does not.
+    database.prepare("delete from api_token where id = 'tok'").run();
+    expect(database.prepare("select count(*) as n from feedback").get()).toEqual({ n: 1 });
+    database.prepare("delete from user where id = 'owner'").run();
+    expect(database.prepare("select count(*) as n from feedback").get()).toEqual({ n: 0 });
+  });
+});

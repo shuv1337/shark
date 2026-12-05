@@ -51,6 +51,7 @@ import {
   type Shift,
   upcomingShifts,
 } from "./oncall-schedule";
+import { reportServerError } from "./ops";
 import { buildPageClaimedPushMessages, buildPagePushMessages, sendPushMessages } from "./push";
 import { RATE_LIMIT_ERRORS, type RateAdmission, type RateWindow } from "./rate-windows";
 import { memberIds } from "./teams";
@@ -1264,6 +1265,7 @@ async function retryUndelivered(now: Date): Promise<void> {
       }
     } catch (error) {
       console.error("[oncall] Page retry failed", error);
+      reportServerError("On-call page retry", error);
     }
   }
 }
@@ -1292,6 +1294,7 @@ export function processDueEscalations(now = new Date()): Promise<void> {
         await escalatePage(id, false);
       } catch (error) {
         console.error("[oncall] Escalation failed", error);
+        reportServerError("On-call escalation", error);
       }
     }
     await retryUndelivered(now);
@@ -1301,9 +1304,16 @@ export function processDueEscalations(now = new Date()): Promise<void> {
   return running;
 }
 
+function processOncallWork(): Promise<void> {
+  return processDueEscalations().catch((error: unknown) => {
+    console.error("[oncall] Worker tick failed", error);
+    reportServerError("On-call worker", error);
+  });
+}
+
 export function startOncallEscalationWorker(): () => void {
-  void processDueEscalations();
-  const timer = setInterval(() => void processDueEscalations(), 15_000);
+  void processOncallWork();
+  const timer = setInterval(() => void processOncallWork(), 15_000);
   timer.unref();
   return () => clearInterval(timer);
 }

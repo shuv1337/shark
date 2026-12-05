@@ -6,10 +6,11 @@ import { HTTPException } from "hono/http-exception";
 import { secureHeaders } from "hono/secure-headers";
 import { auth, TOKEN_RESPONSE_HEADERS, tokenErrorResponse } from "./auth";
 import { env } from "./env";
-import { accessLog } from "./lib/access-log";
+import { accessLog, redactedRequestPath } from "./lib/access-log";
 import { trustedClientIp, withTrustedClientIp } from "./lib/client-ip";
 import { OAUTH_TOKEN_ENDPOINT_PATH } from "./lib/oauth";
 import { guardOAuthConsentReplay } from "./lib/oauth-consent-replay";
+import { reportServerError } from "./lib/ops";
 import { databaseIsReady } from "./lib/readiness";
 import { safeReturnPath } from "./lib/return-path";
 import { errorClass } from "./lib/teams";
@@ -30,6 +31,7 @@ import { deviceAuthorizationRoute } from "./routes/device-authorization";
 import { devicesAgentRoute, devicesRoute } from "./routes/devices";
 import { docsTextRoute } from "./routes/docs";
 import { eventsRoute } from "./routes/events";
+import { feedbackAgentRoute } from "./routes/feedback";
 import { hooksRoute } from "./routes/hooks";
 import { inboxRoute } from "./routes/inbox";
 import {
@@ -251,6 +253,7 @@ app.route("/api/agent/services", servicesAgentRoute);
 app.route("/api/agent/teams", teamsAgentRoute);
 app.route("/api/agent/tokens", apiTokensAgentRoute);
 app.route("/api/agent/billing", billingAgentRoute);
+app.route("/api/agent/feedback", feedbackAgentRoute);
 app.route("/api/agent/inbox", inboxAgentRoute);
 app.route("/api/agent/activity-feed", activityFeedAgentRoute);
 app.route("/api/agent/message-drafts", agentMessageDraftRoute);
@@ -304,10 +307,12 @@ app.onError((err, c) => {
       return response;
     }
     console.error("[oauth] token request failed", errorClass(err));
+    reportServerError(`${c.req.method} ${redactedRequestPath(c.req.path)} 500`, err);
     return tokenErrorResponse(500, "server_error", "the token request could not be completed");
   }
   // Middleware rejections (for example the body-size limit) carry their own status.
   if (err instanceof HTTPException) return err.getResponse();
   console.error(err);
+  reportServerError(`${c.req.method} ${redactedRequestPath(c.req.path)} 500`, err);
   return c.json({ error: "Internal server error" }, 500);
 });

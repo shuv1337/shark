@@ -18,21 +18,25 @@ process.env.DATABASE_URL = ":memory:";
 
 const sent = vi.hoisted(() => [] as Array<Record<string, unknown>>);
 const pushState = vi.hoisted(() => ({ accept: true }));
+const billingState = vi.hoisted(() => ({ fail: false }));
 
 vi.mock("../lib/billing", () => ({
-  getBilling: async (user: { id: string }) => ({
-    configured: true,
-    plan: user.id === "user_a" ? "pro" : "free",
-    priceMonthly: 8,
-    features: { deviceRouting: true },
-    limits: {
-      devices: null,
-      notificationsPerMonth: 100_000,
-      servicePerMinute: 10_000,
-      accountPerMinute: 10_000,
-    },
-    usage: { notificationsRemaining: 100 },
-  }),
+  getBilling: async (user: { id: string }) => {
+    if (billingState.fail) throw new Error("synthetic failure hark_secret_material");
+    return {
+      configured: true,
+      plan: user.id === "user_a" ? "pro" : "free",
+      priceMonthly: 8,
+      features: { deviceRouting: true },
+      limits: {
+        devices: null,
+        notificationsPerMonth: 100_000,
+        servicePerMinute: 10_000,
+        accountPerMinute: 10_000,
+      },
+      usage: { notificationsRemaining: 100 },
+    };
+  },
   checkNotificationAllowance: async () => true,
   trackNotification: async () => undefined,
   hasAutumn: () => false,
@@ -689,6 +693,35 @@ describe("agent billing", () => {
     expect((await call("GET", "/api/agent/billing", READ_ONLY)).status).toBe(403);
     expect((await call("POST", "/api/agent/billing/checkout", FULL)).status).toBe(404);
     expect((await call("POST", "/api/agent/billing/portal", FULL)).status).toBe(404);
+  });
+});
+
+describe("server error alerts", () => {
+  it("reports an unhandled route error to the ops webhook with a redacted, class-only alert", async () => {
+    const ops = await import("../lib/ops");
+    const realPost = ops.opsSink.post;
+    const post = vi.fn(async () => ({ ok: true as const }));
+    ops.opsSink.url = "https://ops.example.test/hooks/whk_synthetic_ops";
+    ops.opsSink.post = post as unknown as typeof ops.opsSink.post;
+    ops.resetOpsThrottle();
+    const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    billingState.fail = true;
+    try {
+      const response = await call("GET", "/api/agent/billing", FULL);
+      expect(response.status).toBe(500);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(post).toHaveBeenCalledTimes(1);
+      const [, options] = post.mock.calls[0] as unknown as [string, { body: string }];
+      const alert = JSON.parse(options.body) as Record<string, string>;
+      expect(alert.body).toContain("GET /api/agent/billing 500\nError");
+      expect(options.body).not.toContain("hark_secret_material");
+    } finally {
+      billingState.fail = false;
+      logged.mockRestore();
+      ops.opsSink.url = undefined;
+      ops.opsSink.post = realPost;
+      ops.resetOpsThrottle();
+    }
   });
 });
 

@@ -155,8 +155,8 @@ been.
 
 ## Manual checks
 
-SHark v1 has no proactive monitoring or alerts. Check these manually after deployment and during
-operator review:
+SHark has no proactive monitoring beyond the optional ops webhook below. Check these manually
+after deployment and during operator review:
 
 - `https://shark.shuv.dev/api/health` returns 200 and only `{"ok":true}`.
 - Anonymous `/`, `/docs`, `/privacy`, `/terms`, `/board`, `/inbox`, `/teams`, `/settings`,
@@ -218,6 +218,27 @@ operator review:
 Never retain emails, tokens, webhook URLs, push identifiers, OAuth codes, callback credentials,
 private keys, or notification/reply content in Git, CI output, logs, screenshots, or verification
 records.
+
+### Optional ops alerts and agent feedback
+
+`OPS_WEBHOOK_URL` is optional and unset by default; production does not set it. When set, it must be
+a public `https` URL, normally a SHark webhook service on the operator's own account, and it is a
+secret like any webhook URL. The server posts to it through the pinned outbound helper
+(`lib/outbound.ts`: public addresses only, no redirects, 5-second limit) and never lets a failed
+alert break the request or worker that raised it. It receives:
+
+- Server errors from `app.onError` (including the OAuth token endpoint's 500) and the on-call
+  worker (escalations, undelivered-page retries, and a failed worker tick). The first error alerts
+  at once, then at most one alert per 10 minutes, carrying the count of errors held back. An alert
+  holds only the access-log-redacted method and path (or the job name) and a fixed error class;
+  messages and stack traces stay in the container log.
+- Agent feedback from `POST /api/agent/feedback` (MCP `feedback_submit`, `sharkctl feedback`),
+  filed under the `SHark ops` project with the account ID, the sending token's name, and the
+  report. Reports are also stored in the `feedback` table (migration `0031_agent_feedback`), so
+  nothing is lost while the webhook is unset. Each account may send 5 an hour and 20 a day.
+
+`compose.yaml` and `shark-materialize-secrets` do not pass `OPS_WEBHOOK_URL`. Enabling it in
+production is a separate reviewed change to both, with the URL stored in the application vault.
 
 ### Watch message drafts: feature rollback
 

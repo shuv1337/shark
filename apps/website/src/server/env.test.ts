@@ -120,3 +120,20 @@ it("defaults draft review on and only accepts explicit true or false", () => {
   );
   expect(() => parseEnv({ SHARK_MESSAGE_DRAFTS_ENABLED: "off" })).toThrow();
 });
+
+it("keeps OPS_WEBHOOK_URL optional and https-only without echoing it", () => {
+  expect(parseEnv({}).OPS_WEBHOOK_URL).toBeUndefined();
+  expect(parseEnv({ OPS_WEBHOOK_URL: "  " }).OPS_WEBHOOK_URL).toBeUndefined();
+  const url = "https://ops.example.test/hooks/whk_synthetic_ops";
+  expect(parseEnv({ OPS_WEBHOOK_URL: url }).OPS_WEBHOOK_URL).toBe(url);
+  for (const value of ["http://ops.example.test/hooks/whk_synthetic_ops", "not a url"]) {
+    let message = "";
+    try {
+      parseEnv({ OPS_WEBHOOK_URL: value });
+    } catch (error) {
+      message = String(error);
+    }
+    expect(message).toContain("OPS_WEBHOOK_URL must be an https URL");
+    expect(message).not.toContain("whk_synthetic_ops");
+  }
+});
