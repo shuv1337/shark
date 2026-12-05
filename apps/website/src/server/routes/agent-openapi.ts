@@ -1364,10 +1364,10 @@ export const agentOperations: Record<string, Partial<Record<AgentMethod, AgentOp
         message: str,
       }),
       errors: {
-        "422": "The report looks like it contains a credential or a credential-bearing link",
+        "422": "The report looks like it contains a credential",
         "429": `Feedback limit reached (code \`rate_limited\`): ${FEEDBACK_LIMIT_PER_HOUR} an hour, ${FEEDBACK_LIMIT_PER_DAY} a day per account`,
       },
-      description: `For problems with SHark itself (errors, wrong or confusing behaviour, docs that do not match, missing features), not with the user's own apps. Put what happened in \`message\` and the tool or command, the request and the exact error text in \`context\`. Never include secrets, tokens, webhook URLs or other people's personal data; text that looks like a credential or a credential-bearing SHark link (conversation reference, team invite) is refused with \`422\`. Reports go to the SHark operator; there is no reply through the API. Limited to ${FEEDBACK_LIMIT_PER_HOUR} an hour and ${FEEDBACK_LIMIT_PER_DAY} a day per account (\`429\`, code \`rate_limited\`).`,
+      description: `For problems with SHark itself (errors, wrong or confusing behaviour, docs that do not match, missing features), not with the user's own apps. Put what happened in \`message\` and the tool or command, the request and the exact error text in \`context\`. Never include secrets, tokens, webhook URLs or other people's personal data; text that looks like a credential is refused with \`422\`. Reports go to the SHark operator; there is no reply through the API. Limited to ${FEEDBACK_LIMIT_PER_HOUR} an hour and ${FEEDBACK_LIMIT_PER_DAY} a day per account (\`429\`, code \`rate_limited\`).`,
     },
   },
 };

@@ -74,9 +74,16 @@ describe("on-call worker ops reports", () => {
     await Promise.all([first, second]);
     expect(reported).toEqual([["On-call worker", failure]]);
 
-    // The in-flight guard clears, so the next tick runs again.
-    queueSelects([]);
+    // The in-flight guard clears, so the next tick runs again: it queries due escalations,
+    // escalates the one it finds, and goes on to the undelivered-page retry pass.
+    const escalation = new Error("synthetic escalation failure after recovery");
+    select.mockClear();
+    const next = queueSelects([{ id: "page_after" }], escalation, []);
     await oncall.processOncallWork();
-    expect(reported).toHaveLength(1);
+    expect(next).toHaveBeenCalledTimes(3);
+    expect(reported).toEqual([
+      ["On-call worker", failure],
+      ["On-call escalation", escalation],
+    ]);
   });
 });

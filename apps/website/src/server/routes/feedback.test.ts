@@ -161,30 +161,25 @@ describe("POST /api/agent/feedback", () => {
     expect(rows()).toEqual([]);
   });
 
-  it("refuses credential-bearing SHark links with 422 and forwards nothing", async () => {
+  it("refuses a pasted webhook URL with 422 and forwards nothing", async () => {
     ops.opsSink.url = OPS_URL;
-    for (const text of [
-      "open https://shark.example.test/conversation/v1/opaqueReference123 fails",
-      "https://shark.example.test/join/inviteCode123 says expired",
-      "shark://join/inviteCode123",
-      "hark://JOIN/inviteCode123",
-      "GET /api/team-invites/inviteCode123 returned 500",
-      "POST https://shark.example.test/hooks/whk_syntheticWebhook123 failed",
-    ]) {
-      expect((await send(owner, { message: text })).status, text).toBe(422);
-      expect((await send(owner, { message: "fine", context: text })).status, text).toBe(422);
-    }
+    const text = "POST https://shark.example.test/hooks/whk_syntheticWebhook123 failed";
+    expect((await send(owner, { message: text })).status).toBe(422);
+    expect((await send(owner, { message: "fine", context: text })).status).toBe(422);
     await settle();
     expect(rows()).toEqual([]);
     expect(post).not.toHaveBeenCalled();
+  });
 
-    // Ordinary paths that only look similar still go through.
+  it("accepts ordinary prose that mentions SHark paths", async () => {
     for (const text of [
+      "join/leave buttons are reversed",
+      "GET /api/team-invites/:code returned 500",
       "git hook .git/hooks/pre-commit fails",
-      "rejoin/retry loop in teams_list",
     ]) {
       expect((await send(other, { message: text })).status, text).toBe(201);
     }
+    expect(rows().map((row) => row.message)).toHaveLength(3);
   });
 
   it("requires a valid agent token", async () => {

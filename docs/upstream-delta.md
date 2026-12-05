@@ -405,9 +405,8 @@ Deferred on purpose:
     (429 `rate_limited`). Rows go to a new `feedback` table in additive migration
     `0031_agent_feedback` (upstream's `0027` collides with SHark's numbering), generated with
     `drizzle-kit generate`; the readiness and backup contracts expect it. Text that looks like a
-    credential (`findBoardSecret`) or a credential-bearing SHark link (conversation reference,
-    team invite) is refused with 422; `sharkctl feedback` screens with `findBoardSecret` before
-    sending. Reports and the forward name the account ID and a neutral sender (`agent token tok_…`
+    credential (`findBoardSecret`, the board's screen) is refused with 422; `sharkctl feedback`
+    screens with the same check before sending. No feedback-specific link screening is added. Reports and the forward name the account ID and a neutral sender (`agent token tok_…`
     or `OAuth client tok_…`), never the email or the token/client display name. Reports go to "the SHark operator", not the
     Hark team; the `support@hark.fyi` and Hark-issue pointers are not imported.
   - MCP `feedback_submit` (user's go-ahead, no secrets), one MCP server-instruction line, the

@@ -15,25 +15,6 @@ import { type AgentEnv, requireApiToken } from "../middleware";
 const HOUR_MS = 60 * 60 * 1000;
 
 /**
- * SHark links whose path segment is itself a credential, beyond what the board
- * screen catches (which includes `/hooks/whk_…` webhook URLs): conversation
- * references and team-invite join links (web, API, and `shark://`/`hark://`).
- */
-const CREDENTIAL_LINKS: Array<{ name: string; pattern: RegExp }> = [
-  { name: "conversation reference link", pattern: /\/conversation\/v1\/[^\s/?#]+/i },
-  { name: "team invite link", pattern: /\/api\/team-invites\/[^\s/?#]+/i },
-  { name: "team invite link", pattern: /(?:^|[/\s])join\/[^\s/?#]+/i },
-];
-
-/** The kind of secret `text` appears to contain, or null. */
-export function findFeedbackSecret(text: string | null | undefined): string | null {
-  if (!text) return null;
-  const board = findBoardSecret(text);
-  if (board) return board;
-  return CREDENTIAL_LINKS.find(({ pattern }) => pattern.test(text))?.name ?? null;
-}
-
-/**
  * A neutral sender label. Token and OAuth client display names are chosen by
  * whoever minted them and are never copied into reports or alerts; the token
  * ID (`tok_…`) is not a secret and lets the operator look the token up.
@@ -56,7 +37,7 @@ export const feedbackAgentRoute = new Hono<AgentEnv>()
     if (!parsed.success) {
       return c.json({ error: "Invalid feedback", issues: parsed.error.issues }, 400);
     }
-    const hit = findFeedbackSecret(parsed.data.message) ?? findFeedbackSecret(parsed.data.context);
+    const hit = findBoardSecret(parsed.data.message) ?? findBoardSecret(parsed.data.context);
     if (hit) {
       return c.json(
         { error: `Feedback looks like it contains a ${hit}; leave secrets out of reports` },

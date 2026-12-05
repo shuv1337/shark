@@ -246,12 +246,45 @@ production is a separate reviewed change to both, with the URL stored in the app
 
 This release adds migration `0031_agent_feedback`, so a migrated database has 32 migrations. An
 earlier image expects exactly 31 and answers `/api/health` with 503 against it, so starting the
-previous image alone is not a rollback. To roll back across this release, restore the pre-deploy
-snapshot that `shark-deploy` took before the upgrade: its Restic snapshot ID is the `backup_id` in
-`/home/exedev/shark/provenance/<this-release-sha>.json` (and in `current` while this release is
-recorded), and its file is `hark.sqlite.pre-<this-release-sha>`. Every write after the upgrade,
-including feedback reports, is lost by that restore. A successful `compose up` is not proof of
-health: confirm `/api/health` returns 200 on the restored release before calling it done.
+previous image alone is not a rollback, and a successful `compose up` is not proof of health.
+Rolling back across this release means restoring the pre-deploy database copy that
+`shark-deploy` captured before the upgrade. Every write after the upgrade, including feedback
+reports, is lost by that restore.
+
+- **The deploy succeeded.** The Restic snapshot ID is the `backup_id` in
+  `/home/exedev/shark/provenance/<release-sha>.json` (and in `/home/exedev/shark/current` while
+  that release is recorded).
+- **0031 ran but the deploy failed its probes.** `shark-deploy` writes no provenance file for the
+  attempted SHA, `current` still names the previous deploy, and its rollback restarts the previous
+  image, which then reports 503. The copy is still in the `repos/shark-prod` Restic repository as
+  `hark.sqlite.pre-<attempted-sha>`, backed up from its staging directory
+  `/home/exedev/shark/backup.XXXXXXXX/`. With `RESTIC_REPOSITORY` and `RESTIC_PASSWORD` from the
+  `SHark Production Backup` vault item, and the pinned SSH files `shark-restic-backup` uses:
+
+  ```sh
+  R=(restic -o "sftp.args=-F /home/exedev/.ssh/config -o UserKnownHostsFile=/home/exedev/.ssh/known_hosts")
+  "${R[@]}" snapshots --host shark-prod --tag shark-prod
+  "${R[@]}" find --host shark-prod --tag shark-prod 'hark.sqlite.pre-<attempted-sha>'
+  "${R[@]}" dump <snapshot-id> '/home/exedev/shark/backup.XXXXXXXX/hark.sqlite.pre-<attempted-sha>' \
+    > <scratch-dir>/hark.sqlite.pre-<attempted-sha>
+  ```
+
+  `find` prints the snapshot ID and the full staging path to pass to `dump`.
+
+Before restoring either copy, run the same checkpoint validation `shark-deploy` runs (integrity
+check plus the known-migration-history contract) against a scratch copy, in the previous release's
+image:
+
+```sh
+docker run --rm --volume <scratch-dir>:/restore \
+  --env DATABASE_URL=/restore/hark.sqlite.pre-<sha> \
+  --env BACKUP_DATABASE_URL=/restore/verified.sqlite \
+  <previous-image> node dist/operator/backup-database.js
+```
+
+It prints `{"ok":true,...}` only for an intact database with a known migration history. Then stop
+the service, restore that file as `/data/hark.sqlite` in the `shark-data` volume, start the
+previous release, and confirm `/api/health` returns 200 before calling the rollback done.
 
 ### Watch message drafts: feature rollback
 
