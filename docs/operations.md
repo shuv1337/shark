@@ -261,7 +261,7 @@ reports, is lost by that restore.
   `/home/exedev/shark/backup.XXXXXXXX/`. With `RESTIC_REPOSITORY` and `RESTIC_PASSWORD` from the
   `SHark Production Backup` vault item, and the pinned SSH files `shark-restic-backup` uses:
 
-  ```sh
+  ```bash
   R=(restic -o "sftp.args=-F /home/exedev/.ssh/config -o UserKnownHostsFile=/home/exedev/.ssh/known_hosts")
   "${R[@]}" snapshots --host shark-prod --tag shark-prod
   "${R[@]}" find --host shark-prod --tag shark-prod 'hark.sqlite.pre-<attempted-sha>'
@@ -283,8 +283,16 @@ docker run --rm --volume <scratch-dir>:/restore \
 ```
 
 It prints `{"ok":true,...}` only for an intact database with a known migration history. Then stop
-the service, restore that file as `/data/hark.sqlite` in the `shark-data` volume, start the
-previous release, and confirm `/api/health` returns 200 before calling the rollback done.
+the service and restore the validated copy as `/data/hark.sqlite` in the `shark-data` volume,
+removing any leftover `/data/hark.sqlite-wal` and `/data/hark.sqlite-shm` so a failed
+container's WAL is not replayed onto the restored file:
+
+```sh
+docker run --rm --volume shark-data:/data --volume <scratch-dir>:/restore <previous-image> \
+  sh -c 'cp /restore/verified.sqlite /data/hark.sqlite && rm -f /data/hark.sqlite-wal /data/hark.sqlite-shm'
+```
+
+Start the previous release and confirm `/api/health` returns 200 before calling the rollback done.
 
 ### Watch message drafts: feature rollback
 
