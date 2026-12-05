@@ -120,3 +120,27 @@ it("defaults draft review on and only accepts explicit true or false", () => {
   );
   expect(() => parseEnv({ SHARK_MESSAGE_DRAFTS_ENABLED: "off" })).toThrow();
 });
+
+it("keeps OPS_WEBHOOK_URL optional, public, and https-only without echoing it", () => {
+  expect(parseEnv({}).OPS_WEBHOOK_URL).toBeUndefined();
+  expect(parseEnv({ OPS_WEBHOOK_URL: "  " }).OPS_WEBHOOK_URL).toBeUndefined();
+  const url = "https://ops.example.test/hooks/whk_synthetic_ops";
+  expect(parseEnv({ OPS_WEBHOOK_URL: url }).OPS_WEBHOOK_URL).toBe(url);
+  for (const value of [
+    "http://ops.example.test/hooks/whk_synthetic_ops",
+    "not a url whk_synthetic_ops",
+    "https://127.0.0.1/hooks/whk_synthetic_ops",
+    "https://localhost/hooks/whk_synthetic_ops",
+    "https://10.0.0.5/hooks/whk_synthetic_ops",
+    "https://user:pass@ops.example.test/hooks/whk_synthetic_ops",
+  ]) {
+    let message = "";
+    try {
+      parseEnv({ OPS_WEBHOOK_URL: value });
+    } catch (error) {
+      message = String(error);
+    }
+    expect(message).toContain("OPS_WEBHOOK_URL must be a public https URL without credentials");
+    expect(message).not.toContain("whk_synthetic_ops");
+  }
+});

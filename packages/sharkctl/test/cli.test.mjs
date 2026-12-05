@@ -10,6 +10,7 @@ import {
   parseDuration,
   RequestError,
   run,
+  UsageError,
 } from "../src/cli.mjs";
 
 test("parses repeatable devices and notify ask options", () => {
@@ -2230,4 +2231,53 @@ test("refuses a non-loopback http API URL from the environment", async () => {
     HARK_API_URL: "http://evil.example",
   });
   assert.equal(result, 2);
+});
+
+test("feedback sends a report to the SHark operator", async () => {
+  await withMockServer(
+    () =>
+      Response.json(
+        { feedback: { id: "fb_1", kind: "feature", createdAt: "t0" }, message: "Sent" },
+        { status: 201 },
+      ),
+    async (requests) => {
+      const result = await execute(
+        ["feedback", "Add", "a", "dark", "mode", "--kind", "feature", "--context", "dashboard"],
+        AGENT_ENV,
+      );
+      assert.equal(result.exitCode, 0);
+      assert.deepEqual(result.body.feedback, { id: "fb_1", kind: "feature", createdAt: "t0" });
+      assert.deepEqual(requests, [
+        {
+          path: "/api/agent/feedback",
+          method: "POST",
+          body: { message: "Add a dark mode", kind: "feature", context: "dashboard" },
+        },
+      ]);
+    },
+  );
+  await withMockServer(
+    () => Response.json({ feedback: { id: "fb_2", kind: "bug" } }, { status: 201 }),
+    async (requests) => {
+      await execute(["feedback", "notify", "returned", "500"], AGENT_ENV);
+      assert.deepEqual(requests[0].body, { message: "notify returned 500" });
+    },
+  );
+  await assert.rejects(execute(["feedback"], AGENT_ENV), /requires a message/);
+  await assert.rejects(execute(["feedback", "x", "--kind", "rant"], AGENT_ENV), /--kind must be/);
+  await withMockServer(
+    () => Response.json({}, { status: 201 }),
+    async (requests) => {
+      const token = `hark_${"z".repeat(43)}`;
+      await assert.rejects(
+        execute(["feedback", "my", "token", token, "fails"], AGENT_ENV),
+        (error) => error instanceof UsageError && /SHark API token/.test(error.message),
+      );
+      await assert.rejects(
+        execute(["feedback", "auth fails", "--context", `Bearer ${"q".repeat(40)}`], AGENT_ENV),
+        (error) => error instanceof UsageError && /bearer token/.test(error.message),
+      );
+      assert.deepEqual(requests, []);
+    },
+  );
 });

@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { chmod, mkdir, open, readFile, rename, rm, stat } from "node:fs/promises";
 import { homedir, platform } from "node:os";
 import { dirname, join } from "node:path";
-import { BOARD_HELP, BoardUsageError, boardCommand } from "./board.mjs";
+import { BOARD_HELP, BoardUsageError, boardCommand, findBoardSecret } from "./board.mjs";
 import { publicRequest, RequestError, request, scopedRequest } from "./client.mjs";
 import { REQUIRED_PERMISSION_SCOPES, sharkEnvironment } from "./permissions/ask.mjs";
 import { main as permissionsMain } from "./permissions/cli.mjs";
@@ -188,6 +188,7 @@ export function parseArgs(argv) {
     "dedup-key",
     "note",
     "oncall",
+    "context",
   ]);
   const booleanFlags = new Set([
     "approval",
@@ -611,6 +612,7 @@ function help() {
   sharkctl pages get <page_id>
   sharkctl pages resolve <page_id> [--note <text>]
   sharkctl billing
+  sharkctl feedback <message> [--kind <bug|feature|question|other>] [--context <text>]
   sharkctl tokens list
   sharkctl tokens revoke <token_id>
 
@@ -660,6 +662,9 @@ notify --oncall, --idempotency-key) merges repeats into the open page.
 Default logins exclude events:read (activity feed) and tokens:manage (tokens list/revoke);
 request them with --scope. No command creates tokens: new tokens always need a signed-in
 human (sharkctl auth login).
+
+feedback sends a bug report or request about SHark itself to the SHark operator (--kind
+defaults to bug). Put the command and the exact error in --context; never include secrets.
 
 Authentication: run sharkctl auth login, or set HARK_TOKEN for an advanced manual setup.
 Tokens are never accepted as command arguments.
@@ -1047,6 +1052,31 @@ export async function execute(argv, env = process.env, overrides = {}) {
         exitCode: 0,
       };
     }
+  }
+  if (group === "feedback") {
+    const message = positionals.slice(1).join(" ").trim();
+    if (!message) throw new UsageError("feedback requires a message");
+    const kinds = ["bug", "feature", "question", "other"];
+    if (options.kind !== undefined && !kinds.includes(options.kind)) {
+      throw new UsageError(`--kind must be one of ${kinds.join(", ")}`);
+    }
+    for (const value of [message, options.context]) {
+      const hit = findBoardSecret(value);
+      if (hit) {
+        throw new UsageError(
+          `Refusing to send feedback that looks like it contains a ${hit}; leave secrets out`,
+        );
+      }
+    }
+    const body = await request(config, "/api/agent/feedback", {
+      method: "POST",
+      body: JSON.stringify({
+        message,
+        ...(options.kind ? { kind: options.kind } : {}),
+        ...(options.context ? { context: options.context } : {}),
+      }),
+    });
+    return { body, exitCode: 0 };
   }
   if (group === "billing" && action === undefined) {
     return { body: await scopedRequest(config, "/api/agent/billing"), exitCode: 0 };

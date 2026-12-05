@@ -385,6 +385,35 @@ Deferred on purpose:
   it, a rejected token is cleared only while it is still the stored credential, and a late end
   replay only resends an end attempted on that delivery. Update-token registration routing is
   unchanged; its race fixes are tracked in [#175](https://github.com/shuv1337/shark/issues/175).
+- `7f48a0b` — ops alerts and agent feedback, selectively ported (S3):
+  - `lib/ops.ts` posts to the optional `OPS_WEBHOOK_URL` (https only; unset, empty, or under
+    tests it sends nothing). Unlike upstream's bare `fetch`, it goes through the pinned
+    `lib/outbound.ts` helper like every other server-side POST, with a 5-second limit, and logs
+    only a coarse failure reason. It never throws. `OPS_WEBHOOK_URL` must pass `publicHttpsHref`.
+    `app.onError` and the OAuth token endpoint (a thrown handler or a Better Auth 5xx, reported
+    once; 4xx stays quiet) and the on-call worker report errors: SHark's equivalents of upstream's
+    repeat-alert, escalation, and worker-tick paths are the undelivered-page retry, each
+    escalation, and a failed worker tick, which previously escaped as an unhandled rejection.
+    Overlapping ticks join the one in flight, so a slow failing tick reports once. Text is clipped
+    by whole code points within both the webhook schema's UTF-16 limits and the UTF-8 byte limit. The
+    first error alerts at once, then one per 10 minutes with the count held back. Alerts carry the
+    access-log-redacted path (`redactedRequestPath`, `/conversation/v1/` redaction kept) or job
+    name and only the fixed `errorClass` label, never the error message, because messages can
+    carry query parameters or credentials. Alerts are filed under the `SHark ops` project.
+  - `POST /api/agent/feedback` (`kind` `bug|feature|question|other`, `message`, optional
+    `context`), any agent token, 5 an hour and 20 a day per account in one immediate transaction
+    (429 `rate_limited`). Rows go to a new `feedback` table in additive migration
+    `0031_agent_feedback` (upstream's `0027` collides with SHark's numbering), generated with
+    `drizzle-kit generate`; the readiness and backup contracts expect it. Text that looks like a
+    credential (`findBoardSecret`, the board's screen) is refused with 422; `sharkctl feedback`
+    screens with the same check before sending. No feedback-specific link screening is added. Reports and the forward name the account ID and a neutral sender (`agent token tok_…`
+    or `OAuth client tok_…`), never the email or the token/client display name. Reports go to "the SHark operator", not the
+    Hark team; the `support@hark.fyi` and Hark-issue pointers are not imported.
+  - MCP `feedback_submit` (user's go-ahead, no secrets), one MCP server-instruction line, the
+    OpenAPI operation, docs, `sharkctl feedback <message> [--kind] [--context]`, the sharkctl
+    README, and the skill. No version bump: upstream's harkctl 0.8.2 and skill 1.10.0 bumps are
+    not adopted because SHark keeps one product version.
+  - Not ported: landing, Halloween, dashboard, and AWS changes from the same window.
 
 ## Upstream review
 

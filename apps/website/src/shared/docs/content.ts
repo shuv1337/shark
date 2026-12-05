@@ -1062,6 +1062,10 @@ else
   echo "Not approved" >&2
 fi`,
           },
+          {
+            kind: "note",
+            text: '`sharkctl feedback "<what happened>" --context "<command and exact error>"` (or `POST /api/agent/feedback`) reports a problem with SHark itself to the SHark operator. `--kind` is `bug` (default), `feature`, `question`, or `other`. Any login can send it, up to 5 an hour and 20 a day; never include tokens or webhook URLs.',
+          },
         ],
       },
     ],
@@ -1622,6 +1626,7 @@ sharkctl apps remove app_...`,
               "`services_*`, `devices_*`, `events_list`, `activity_feed`, `inbox_*`, `apps_*`, `billing_get`, and `tokens_*` manage the account. `board_*` raises asks, tracks work, and leaves notes on the board.",
               "`teams_*`, `oncall_*`, and `pages_*` manage teams, rotations, and pages.",
               "`auth_status` shows the connection's scopes; `auth_revoke` disconnects the client.",
+              "`feedback_submit` reports a problem with SHark itself to the SHark operator, only with your go-ahead.",
             ],
           },
           {

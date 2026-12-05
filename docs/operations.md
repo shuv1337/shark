@@ -155,8 +155,8 @@ been.
 
 ## Manual checks
 
-SHark v1 has no proactive monitoring or alerts. Check these manually after deployment and during
-operator review:
+SHark has no proactive monitoring beyond the optional ops webhook below. Check these manually
+after deployment and during operator review:
 
 - `https://shark.shuv.dev/api/health` returns 200 and only `{"ok":true}`.
 - Anonymous `/`, `/docs`, `/privacy`, `/terms`, `/board`, `/inbox`, `/teams`, `/settings`,
@@ -218,6 +218,81 @@ operator review:
 Never retain emails, tokens, webhook URLs, push identifiers, OAuth codes, callback credentials,
 private keys, or notification/reply content in Git, CI output, logs, screenshots, or verification
 records.
+
+### Optional ops alerts and agent feedback
+
+`OPS_WEBHOOK_URL` is optional and unset by default; production does not set it. When set, it must be
+a public `https` URL, normally a SHark webhook service on the operator's own account, and it is a
+secret like any webhook URL. The server posts to it through the pinned outbound helper
+(`lib/outbound.ts`: public addresses only, no redirects, 5-second limit) and never lets a failed
+alert break the request or worker that raised it. It receives:
+
+- Server errors from `app.onError`, the OAuth token endpoint (a thrown handler or a Better Auth
+  5xx; ordinary 4xx is not reported), and the on-call
+  worker (escalations, undelivered-page retries, and a failed worker tick). The first error alerts
+  at once, then at most one alert per 10 minutes, carrying the count of errors held back. An alert
+  holds only the access-log-redacted method and path (or the job name) and a fixed error class;
+  messages and stack traces stay in the container log.
+- Agent feedback from `POST /api/agent/feedback` (MCP `feedback_submit`, `sharkctl feedback`),
+  filed under the `SHark ops` project with the account ID, a neutral sender label (`agent token
+  tok_…` or `OAuth client tok_…`, never the token's display name), and the
+  report. Reports are also stored in the `feedback` table (migration `0031_agent_feedback`), so
+  nothing is lost while the webhook is unset. Each account may send 5 an hour and 20 a day.
+
+`compose.yaml` and `shark-materialize-secrets` do not pass `OPS_WEBHOOK_URL`. Enabling it in
+production is a separate reviewed change to both, with the URL stored in the application vault.
+
+#### Rolling back across migration 0031
+
+This release adds migration `0031_agent_feedback`, so a migrated database has 32 migrations. An
+earlier image expects exactly 31 and answers `/api/health` with 503 against it, so starting the
+previous image alone is not a rollback, and a successful `compose up` is not proof of health.
+Rolling back across this release means restoring the pre-deploy database copy that
+`shark-deploy` captured before the upgrade. Every write after the upgrade, including feedback
+reports, is lost by that restore.
+
+- **The deploy succeeded.** The Restic snapshot ID is the `backup_id` in
+  `/home/exedev/shark/provenance/<release-sha>.json` (and in `/home/exedev/shark/current` while
+  that release is recorded).
+- **0031 ran but the deploy failed its probes.** `shark-deploy` writes no provenance file for the
+  attempted SHA, `current` still names the previous deploy, and its rollback restarts the previous
+  image, which then reports 503. The copy is still in the `repos/shark-prod` Restic repository as
+  `hark.sqlite.pre-<attempted-sha>`, backed up from its staging directory
+  `/home/exedev/shark/backup.XXXXXXXX/`. With `RESTIC_REPOSITORY` and `RESTIC_PASSWORD` from the
+  `SHark Production Backup` vault item, and the pinned SSH files `shark-restic-backup` uses:
+
+  ```bash
+  R=(restic -o "sftp.args=-F /home/exedev/.ssh/config -o UserKnownHostsFile=/home/exedev/.ssh/known_hosts")
+  "${R[@]}" snapshots --host shark-prod --tag shark-prod
+  "${R[@]}" find --host shark-prod --tag shark-prod 'hark.sqlite.pre-<attempted-sha>'
+  "${R[@]}" dump <snapshot-id> '/home/exedev/shark/backup.XXXXXXXX/hark.sqlite.pre-<attempted-sha>' \
+    > <scratch-dir>/hark.sqlite.pre-<attempted-sha>
+  ```
+
+  `find` prints the snapshot ID and the full staging path to pass to `dump`.
+
+Before restoring either copy, run the same checkpoint validation `shark-deploy` runs (integrity
+check plus the known-migration-history contract) against a scratch copy, in the previous release's
+image:
+
+```sh
+docker run --rm --volume <scratch-dir>:/restore \
+  --env DATABASE_URL=/restore/hark.sqlite.pre-<sha> \
+  --env BACKUP_DATABASE_URL=/restore/verified.sqlite \
+  <previous-image> node dist/operator/backup-database.js
+```
+
+It prints `{"ok":true,...}` only for an intact database with a known migration history. Then stop
+the service and restore the validated copy as `/data/hark.sqlite` in the `shark-data` volume,
+removing any leftover `/data/hark.sqlite-wal` and `/data/hark.sqlite-shm` so a failed
+container's WAL is not replayed onto the restored file:
+
+```sh
+docker run --rm --volume shark-data:/data --volume <scratch-dir>:/restore <previous-image> \
+  sh -c 'cp /restore/verified.sqlite /data/hark.sqlite && rm -f /data/hark.sqlite-wal /data/hark.sqlite-shm'
+```
+
+Start the previous release and confirm `/api/health` returns 200 before calling the rollback done.
 
 ### Watch message drafts: feature rollback
 

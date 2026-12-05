@@ -5,6 +5,19 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
+/** Every reportServerError call, recorded before the ops throttle can hide a duplicate. */
+const reports = vi.hoisted(() => [] as Array<{ where: string; error: unknown }>);
+vi.mock("../lib/ops", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../lib/ops")>();
+  return {
+    ...actual,
+    reportServerError: (where: string, error: unknown) => {
+      reports.push({ where, error });
+      actual.reportServerError(where, error);
+    },
+  };
+});
+
 const ORIGIN = "http://localhost:5173";
 const USER = { id: "user_e2e", email: "e2e-operator@example.com" };
 
@@ -636,6 +649,76 @@ describe("MCP OAuth end to end", () => {
     // Neither failure spent the code.
     const exchanged = await exchange(clientId, code, verifier);
     expect(exchanged.status, String(exchanged.body.error_description)).toBe(200);
+  });
+
+  it("reports token endpoint server failures to the ops webhook once, and 4xx not at all", async () => {
+    const ops = await import("../lib/ops");
+    const realPost = ops.opsSink.post;
+    const post = vi.fn(async () => ({ ok: true as const }));
+    ops.opsSink.url = "https://ops.example.test/hooks/whk_synthetic_ops";
+    ops.opsSink.post = post as unknown as typeof ops.opsSink.post;
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
+    const alerts = () =>
+      post.mock.calls.map(
+        (call) => JSON.parse((call as unknown as [string, { body: string }])[1].body).body,
+      );
+    try {
+      // An ordinary client error stays quiet.
+      reports.length = 0;
+      ops.resetOpsThrottle();
+      const invalid = await rawToken([["grant_type", "authorization_code"]]);
+      expect(invalid.status).toBeGreaterThanOrEqual(400);
+      expect(invalid.status).toBeLessThan(500);
+      await settle();
+      expect(reports).toEqual([]);
+      expect(post).not.toHaveBeenCalled();
+
+      // The handler throwing is reported once, with the class only.
+      ops.resetOpsThrottle();
+      const crash = new TypeError("synthetic crash code=hark_mat_leak");
+      const thrown = vi.spyOn(auth, "handler").mockRejectedValueOnce(crash);
+      const failed = await rawToken([["grant_type", "authorization_code"]]);
+      thrown.mockRestore();
+      expect(failed.status).toBe(500);
+      expect(failed.body).toMatchObject({ error: "server_error" });
+      expectUncacheable(failed.headers, "thrown");
+      await settle();
+      expect(alerts()).toEqual([
+        expect.stringContaining("POST /api/auth/oauth2/token 500\nTypeError"),
+      ]);
+      expect(JSON.stringify(post.mock.calls)).not.toContain("hark_mat_leak");
+      expect(reports).toEqual([{ where: "POST /api/auth/oauth2/token 500", error: crash }]);
+
+      // Better Auth answering 5xx is reported once; its body and the cache headers survive.
+      post.mockClear();
+      reports.length = 0;
+      ops.resetOpsThrottle();
+      const upstream = vi
+        .spyOn(auth, "handler")
+        .mockResolvedValueOnce(
+          Response.json(
+            { error: "server_error", error_description: "storage down" },
+            { status: 503 },
+          ),
+        );
+      const unavailable = await rawToken([["grant_type", "authorization_code"]]);
+      upstream.mockRestore();
+      expect(unavailable.status).toBe(503);
+      expect(unavailable.body).toEqual({
+        error: "server_error",
+        error_description: "storage down",
+      });
+      expectUncacheable(unavailable.headers, "upstream 5xx");
+      await settle();
+      expect(alerts()).toEqual([expect.stringContaining("POST /api/auth/oauth2/token 503")]);
+      expect(reports.map((report) => report.where)).toEqual(["POST /api/auth/oauth2/token 503"]);
+    } finally {
+      logged.mockRestore();
+      ops.opsSink.url = undefined;
+      ops.opsSink.post = realPost;
+      ops.resetOpsThrottle();
+    }
   });
 
   it("denying consent sends access_denied and no code", async () => {

@@ -1,3 +1,4 @@
+import { publicHttpsHref } from "@hark/contracts";
 import { z } from "zod";
 
 const DEV_SECRET = "hark-insecure-dev-secret-change-me";
@@ -70,6 +71,20 @@ export const envSchema = z.object({
    * TRUSTED_CLIENT_IP_HEADER is set.
    */
   TRUSTED_FORWARDED_FOR_HOPS: z.coerce.number().int().min(0).max(5).default(0),
+  /**
+   * Optional SHark webhook URL (a service on the operator's own account) that
+   * receives server-error alerts and agent feedback (lib/ops.ts). Must be a
+   * public https URL; unset or empty sends nothing. Treat it as a secret.
+   */
+  OPS_WEBHOOK_URL: z.preprocess(
+    (value) => (typeof value === "string" && value.trim() === "" ? undefined : value),
+    z
+      .string()
+      .refine((value) => publicHttpsHref(value) !== null, {
+        error: "OPS_WEBHOOK_URL must be a public https URL without credentials",
+      })
+      .optional(),
+  ),
   /** Feature rollback that leaves the draft schema and data in place. */
   SHARK_MESSAGE_DRAFTS_ENABLED: z
     .enum(["true", "false"])
