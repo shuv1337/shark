@@ -34,8 +34,45 @@ export function hostOf(url: string): string {
   }
 }
 
+export type WebViewNavigationDecision = "allow-in-view" | "exit";
+
+/**
+ * Classifies a top-frame navigation or `window.open` target inside a web app.
+ *
+ * Allows in-view navigation ONLY for valid `http:` or `https:` URLs whose
+ * origin matches `appOrigin`. Non-HTTP(S) schemes (`blob:`, `about:`, `data:`,
+ * `javascript:`, `file:`, custom app schemes) and cross-origin HTTP(S) URLs
+ * never stay in-view — they return `"exit"` so callers route them through
+ * `openWebExitLink` (which blocks dangerous schemes/self-links and confirms
+ * external HTTP(S) and app schemes).
+ */
+export function classifyWebViewNavigation(
+  rawUrl: string,
+  appOrigin: string,
+): WebViewNavigationDecision {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || hasControlCharacter(trimmed)) return "exit";
+  let parsed: URL;
+  let expected: URL;
+  try {
+    parsed = new URL(trimmed);
+    expected = new URL(appOrigin);
+  } catch {
+    return "exit";
+  }
+  const protocol = parsed.protocol.toLowerCase();
+  const expectedProtocol = expected.protocol.toLowerCase();
+  if (
+    (protocol !== "http:" && protocol !== "https:") ||
+    (expectedProtocol !== "http:" && expectedProtocol !== "https:")
+  ) {
+    return "exit";
+  }
+  return parsed.origin === expected.origin ? "allow-in-view" : "exit";
+}
+
 export function isAppOrigin(url: string, origin: string): boolean {
-  return originOf(url) === origin;
+  return classifyWebViewNavigation(url, origin) === "allow-in-view";
 }
 
 /** Schemes that web-app content must never navigate the host device to. */

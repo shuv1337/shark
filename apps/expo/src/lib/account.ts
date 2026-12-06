@@ -3,7 +3,7 @@ import * as Device from "expo-device";
 import * as Notifications from "expo-notifications";
 import * as SecureStore from "expo-secure-store";
 import { Alert } from "react-native";
-import { ApiError, api } from "./api";
+import { api } from "./api";
 import { clearDirectoryForSignOut, getDirectoryGeneration } from "./app-directory";
 import { authClient } from "./auth";
 import { APNS_TOKEN_KEY, EXPO_TOKEN_KEY, readSecure } from "./device-storage";
@@ -28,22 +28,18 @@ import { clearAllWebsiteData } from "./website-data";
 export { APNS_TOKEN_KEY, EXPO_TOKEN_KEY };
 
 /**
- * Non-user-scoped SecureStore key holding a failed/timed-out sign-out or
- * torn-down registration unregister to retry on next registration or launch.
+ * Non-user-scoped SecureStore key persisted when `clearDevice()` has failed
+ * steps (or throws) during sign-out or account deletion, so the next launch
+ * reruns local cleanup before any signed-in consumers start.
  */
-export const PENDING_UNREGISTER_KEY = "hark.device.pendingUnregister.v1";
+export const CLEANUP_INCOMPLETE_KEY = "hark.device.cleanupIncomplete.v1";
 
-/** Upper bound on sign-out / teardown device unregistration before falling back to pending retry. */
+/** Upper bound on sign-out device unregistration before finishing sign-out. */
 export const UNREGISTER_TIMEOUT_MS = 5_000;
 
 /** User-facing guidance when Better Auth rejects `deleteUser()` with `SESSION_EXPIRED`. */
 export const DELETE_ACCOUNT_REAUTH_MESSAGE =
   "For security, sign out and sign in again, then delete your account.";
-
-export interface PendingUnregisterRecord {
-  deviceId: string | null;
-  expoPushToken: string;
-}
 
 export interface ClearDeviceResult {
   ok: boolean;
@@ -76,86 +72,55 @@ async function unregisterWithTimeout(
   await withTimeout(api.unregisterDevice({ expoPushToken }), timeoutMs);
 }
 
-async function savePendingUnregister(record: PendingUnregisterRecord): Promise<void> {
-  await SecureStore.setItemAsync(PENDING_UNREGISTER_KEY, JSON.stringify(record)).catch(() => {});
-}
-
-async function clearPendingUnregister(): Promise<void> {
-  await SecureStore.deleteItemAsync(PENDING_UNREGISTER_KEY).catch(() => {});
-}
-
-function parsePendingUnregister(raw: string | null): PendingUnregisterRecord | null {
-  if (!raw) return null;
-  try {
-    const parsed = JSON.parse(raw) as Partial<PendingUnregisterRecord> | null;
-    if (
-      !parsed ||
-      typeof parsed !== "object" ||
-      typeof parsed.expoPushToken !== "string" ||
-      parsed.expoPushToken.length === 0
-    ) {
-      return null;
-    }
-    return {
-      deviceId: typeof parsed.deviceId === "string" ? parsed.deviceId : null,
-      expoPushToken: parsed.expoPushToken,
-    };
-  } catch {
-    return null;
-  }
+async function markCleanupIncomplete(failedSteps: string[]): Promise<void> {
+  const payload = JSON.stringify({
+    failedSteps,
+    markedAt: Date.now(),
+  });
+  await SecureStore.setItemAsync(CLEANUP_INCOMPLETE_KEY, payload).catch(() => {});
 }
 
 /**
- * Best-effort retry of any device unregistration that failed or timed out on a
- * previous sign-out or torn-down registration. Clears the record on success or
- * HTTP 404; leaves it in place on transient errors for the next attempt.
+ * Reruns local device cleanup on launch when a previous sign-out or account
+ * deletion recorded incomplete local cleanup. Clears the marker ONLY when all
+ * `clearDevice()` steps succeed.
  */
-export async function flushPendingUnregister(timeoutMs = UNREGISTER_TIMEOUT_MS): Promise<boolean> {
+export async function runPendingLocalCleanup(): Promise<boolean> {
   let raw: string | null;
   try {
-    raw = await readSecure(PENDING_UNREGISTER_KEY);
-  } catch {
+    raw = await readSecure(CLEANUP_INCOMPLETE_KEY);
+  } catch (error) {
+    console.warn("Could not read cleanup-incomplete marker:", error);
     return false;
   }
   if (!raw) return true;
-  const record = parsePendingUnregister(raw);
-  if (!record) {
-    await clearPendingUnregister();
-    return true;
-  }
+
   try {
-    await unregisterWithTimeout(record.expoPushToken, timeoutMs);
-    await clearPendingUnregister();
+    const result = await clearDevice();
+    if (!result.ok) {
+      return false;
+    }
+    await SecureStore.deleteItemAsync(CLEANUP_INCOMPLETE_KEY);
     return true;
   } catch (error) {
-    if (error instanceof ApiError && error.status === 404) {
-      await clearPendingUnregister();
-      return true;
-    }
+    console.warn("Pending local device cleanup failed:", error);
     return false;
   }
 }
 
 /**
- * Registers this device for pushes (or refreshes its registration): retries any
- * pending unregistration first, fetches push tokens and registers notification
- * actions, then stores what the server returned. Captures the account
- * generation before the POST: if sign-out or an account switch happened while
- * registration was in flight, does not write Keychain or start Live Activity
- * sync and best-effort unregisters the just-created device.
+ * Registers this device for pushes (or refreshes its registration): fetches
+ * push tokens and registers notification actions, then stores what the server
+ * returned. Captures the account generation before the POST: if sign-out or an
+ * account switch happened while registration was in flight, skips Keychain
+ * writes and Live Activity sync without issuing a `DELETE`.
  */
-export async function registerThisDevice(
-  options: { unregisterTimeoutMs?: number } = {},
-): Promise<boolean> {
+export async function registerThisDevice(): Promise<boolean> {
   const generation = getDirectoryGeneration();
-  const unregisterTimeoutMs = options.unregisterTimeoutMs ?? UNREGISTER_TIMEOUT_MS;
 
   if (!Device.isDevice) {
     throw new Error(`Push notifications require a physical ${deviceNoun}.`);
   }
-
-  await flushPendingUnregister(unregisterTimeoutMs).catch(() => {});
-  if (generation !== getDirectoryGeneration()) return false;
 
   const projectId =
     (Constants.expoConfig?.extra?.eas as { projectId?: string } | undefined)?.projectId ??
@@ -185,17 +150,9 @@ export async function registerThisDevice(
   });
 
   // Account exited or switched while POST /api/devices was in flight: do not
-  // persist tokens or start Live Activity sync; best-effort unregister it.
-  if (generation !== getDirectoryGeneration()) {
-    try {
-      await unregisterWithTimeout(expoToken, unregisterTimeoutMs);
-    } catch (error) {
-      if (!(error instanceof ApiError && error.status === 404)) {
-        await savePendingUnregister({ deviceId: registered.device.id, expoPushToken: expoToken });
-      }
-    }
-    return false;
-  }
+  // persist tokens, start Live Activity sync, or send DELETE (a different
+  // session may already be active or no session may remain).
+  if (generation !== getDirectoryGeneration()) return false;
 
   await Promise.all([
     SecureStore.setItemAsync(EXPO_TOKEN_KEY, expoToken),
@@ -233,8 +190,9 @@ export async function isDeviceSetUp(): Promise<boolean> {
  * (through the single directory badge path), and web-app sessions.
  *
  * Uses `Promise.allSettled` across independent steps so one failure never
- * aborts the rest; always returns a structured result and is safe to retry.
- * Deliberately preserves `PENDING_UNREGISTER_KEY` (not user-scoped).
+ * aborts the rest; logs `failedSteps`, always returns a structured result, and
+ * is safe to retry. Deliberately preserves `CLEANUP_INCOMPLETE_KEY` (not
+ * user-scoped; cleared only by `runPendingLocalCleanup()` once all steps pass).
  */
 export async function clearDevice(): Promise<ClearDeviceResult> {
   const failedSteps: string[] = [];
@@ -274,6 +232,10 @@ export async function clearDevice(): Promise<ClearDeviceResult> {
     }
   });
 
+  if (failedSteps.length > 0) {
+    console.warn("Local device cleanup failed steps:", failedSteps);
+  }
+
   return { ok: failedSteps.length === 0, failedSteps };
 }
 
@@ -282,12 +244,20 @@ export async function clearDevice(): Promise<ClearDeviceResult> {
  * physical device, keeps the token intact and shows a retryable error rather
  * than skipping unregistration and deleting local state (issue #180).
  *
- * Races `unregisterDevice` with `UNREGISTER_TIMEOUT_MS`; if it fails or times
- * out, persists a non-user-scoped pending-unregister record for retry on the
- * next registration or launch and finishes sign-out.
+ * Performs a single best-effort `unregisterDevice` raced with
+ * `UNREGISTER_TIMEOUT_MS`, runs local cleanup (persisting
+ * `CLEANUP_INCOMPLETE_KEY` if any step fails or throws), then always attempts
+ * `authClient.signOut()` and surfaces an error if ending the session itself
+ * fails.
  */
-export async function signOut(options: { unregisterTimeoutMs?: number } = {}): Promise<boolean> {
+export async function signOut(
+  options: {
+    unregisterTimeoutMs?: number;
+    clearLocalDevice?: () => Promise<ClearDeviceResult>;
+  } = {},
+): Promise<boolean> {
   const unregisterTimeoutMs = options.unregisterTimeoutMs ?? UNREGISTER_TIMEOUT_MS;
+  const clearLocal = options.clearLocalDevice ?? clearDevice;
   let expoPushToken: string | null;
   try {
     expoPushToken = await readSecure(EXPO_TOKEN_KEY);
@@ -296,23 +266,44 @@ export async function signOut(options: { unregisterTimeoutMs?: number } = {}): P
     return false;
   }
 
-  const deviceId = await readSecure(DEVICE_ID_KEY).catch(() => null);
-
   if (expoPushToken) {
     try {
       await unregisterWithTimeout(expoPushToken, unregisterTimeoutMs);
-      await clearPendingUnregister();
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 404) {
-        await clearPendingUnregister();
-      } else {
-        await savePendingUnregister({ deviceId, expoPushToken });
-      }
+    } catch {
+      // Best-effort single attempt; do not replay under a later session.
     }
   }
 
-  await clearDevice();
-  await authClient.signOut().catch(() => {});
+  try {
+    const cleanup = await clearLocal();
+    if (!cleanup.ok) {
+      await markCleanupIncomplete(cleanup.failedSteps);
+    }
+  } catch (error) {
+    console.warn("Local device cleanup threw during sign-out:", error);
+    await markCleanupIncomplete(["clearDevice"]);
+  }
+
+  let signOutError: unknown = null;
+  try {
+    const result = await authClient.signOut();
+    if (result && typeof result === "object" && "error" in result && result.error) {
+      const err = result.error as { message?: unknown };
+      signOutError = new Error(
+        typeof err.message === "string" && err.message
+          ? err.message
+          : "Could not end your session.",
+      );
+    }
+  } catch (error) {
+    signOutError = error;
+  }
+
+  if (signOutError) {
+    alertFailure("Couldn’t Sign Out", signOutError);
+    return false;
+  }
+
   leaveAppTo("/");
   return true;
 }
@@ -356,10 +347,13 @@ export async function deleteAccount(): Promise<boolean> {
   }
 
   try {
-    await clearDevice();
-    await clearPendingUnregister();
-  } catch {
-    // Cleanup is best-effort once the server has deleted the user.
+    const cleanup = await clearDevice();
+    if (!cleanup.ok) {
+      await markCleanupIncomplete(cleanup.failedSteps);
+    }
+  } catch (error) {
+    console.warn("Local device cleanup threw during account deletion:", error);
+    await markCleanupIncomplete(["clearDevice"]);
   } finally {
     leaveAppTo("/");
   }

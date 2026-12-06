@@ -8,15 +8,21 @@ import * as Notifications from "expo-notifications";
 import { Stack, ThemeProvider, usePathname, useRootNavigationState } from "expo-router";
 import * as SecureStore from "expo-secure-store";
 import * as SplashScreen from "expo-splash-screen";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Alert, AppState, Platform, Settings, useColorScheme } from "react-native";
-import { flushPendingUnregister } from "../src/lib/account";
+import { runPendingLocalCleanup } from "../src/lib/account";
 import {
   flushDirectoryNotifications,
   getDirectoryGeneration,
   setDirectoryUser,
 } from "../src/lib/app-directory";
-import { useAppleSignInInProgress } from "../src/lib/apple-auth";
+import {
+  clearAppleExchangeRolledBack,
+  reconcilePendingAppleExchange,
+  useAppleExchangeCheckPending,
+  useAppleExchangeRolledBack,
+  useAppleSignInInProgress,
+} from "../src/lib/apple-auth";
 import { useSession } from "../src/lib/auth";
 import { setHourCycle } from "../src/lib/dates";
 import { readSecure } from "../src/lib/device-storage";
@@ -51,6 +57,7 @@ import {
 import {
   createNotificationTapGate,
   handleQueueFullActionError,
+  isNotificationTapGateReady,
   type NotificationTapGate,
   registerNotificationTapGateReset,
   shouldOpenNotificationDestination,
@@ -110,10 +117,46 @@ Notifications.setNotificationHandler({
 
 export default function RootLayout() {
   const { data: session, isPending } = useSession();
+  const [cleanupPending, setCleanupPending] = useState(!isSimulatorPreview);
   const appleSignInInProgress = useAppleSignInInProgress();
-  // Hold back a provisional Apple session until `/api/apple-auth/native-token`
-  // completes so signed-in effects and stack remounts never run prematurely.
-  const effectiveSession = appleSignInInProgress ? null : session;
+  const appleExchangeCheckPending = useAppleExchangeCheckPending();
+  const appleExchangeRolledBack = useAppleExchangeRolledBack();
+
+  // Rerun any incomplete local cleanup from a prior sign-out/delete BEFORE any
+  // signed-in consumers (queues, directory, registration, Live Activities) start.
+  useEffect(() => {
+    if (isSimulatorPreview) return;
+    let active = true;
+    void runPendingLocalCleanup()
+      .catch(() => false)
+      .finally(() => {
+        if (active) setCleanupPending(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Reconcile any persisted Apple exchange marker once cleanup and session load settle.
+  useEffect(() => {
+    if (isSimulatorPreview || cleanupPending || isPending) return;
+    void reconcilePendingAppleExchange(Boolean(session));
+  }, [cleanupPending, isPending, session]);
+
+  useEffect(() => {
+    if (!session && appleExchangeRolledBack) {
+      clearAppleExchangeRolledBack();
+    }
+  }, [appleExchangeRolledBack, session]);
+
+  const exchangePending =
+    appleSignInInProgress ||
+    (!isSimulatorPreview &&
+      (appleExchangeCheckPending || (appleExchangeRolledBack && Boolean(session))));
+
+  // Hold back a provisional or unchecked session until cleanup finishes and
+  // Apple's native-token exchange (or launch marker recovery) settles.
+  const effectiveSession = cleanupPending || exchangePending ? null : session;
   const sessionRef = useRef(effectiveSession);
   sessionRef.current = effectiveSession;
   const pathname = usePathname();
@@ -125,7 +168,11 @@ export default function RootLayout() {
   // when screens mount and their first loads are never dropped by a later reset.
   const resolvedUserId: string | null | undefined =
     effectiveSession?.user.id ??
-    (isSimulatorPreview ? previewViewer.userId : isPending ? undefined : null);
+    (isSimulatorPreview
+      ? previewViewer.userId
+      : cleanupPending || isPending || exchangePending
+        ? undefined
+        : null);
   if (resolvedUserId !== undefined) {
     setDirectoryUser(resolvedUserId, { notify: false });
   }
@@ -261,16 +308,23 @@ export default function RootLayout() {
   useNavigationForLinks();
 
   useEffect(() => {
-    if (navigatorReady) void SplashScreen.hideAsync();
-  }, [navigatorReady]);
+    if (navigatorReady && !cleanupPending) void SplashScreen.hideAsync();
+  }, [cleanupPending, navigatorReady]);
 
   useEffect(() => {
-    void flushInteractionResponses().catch(() => {});
-    void flushPageAcknowledgements().catch(() => {});
-
     const subscription = Notifications.addNotificationResponseReceivedListener((response) => {
       tapGate.current?.receiveLive(response);
     });
+    return () => {
+      subscription.remove();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (cleanupPending) return;
+    void flushInteractionResponses().catch(() => {});
+    void flushPageAcknowledgements().catch(() => {});
+
     const appState = AppState.addEventListener("change", (state) => {
       if (state === "active") {
         void flushInteractionResponses().catch(() => {});
@@ -282,11 +336,10 @@ export default function RootLayout() {
       void flushPageAcknowledgements().catch(() => {});
     }, 30_000);
     return () => {
-      subscription.remove();
       appState.remove();
       clearInterval(retryTimer);
     };
-  }, []);
+  }, [cleanupPending]);
 
   useEffect(() => {
     setCurrentPath(pathname);
@@ -294,11 +347,10 @@ export default function RootLayout() {
 
   useEffect(() => {
     if (!effectiveSession) return;
-    void flushPendingUnregister().catch(() => {});
     return startLiveActivityTokenSync();
   }, [effectiveSession]);
 
-  if (!navigatorReady) return null;
+  if (!navigatorReady || cleanupPending) return null;
 
   const navigationTheme = navigationThemeForScheme(colorScheme);
   const stackOptions = stackScreenOptionsForScheme(colorScheme);
@@ -309,7 +361,12 @@ export default function RootLayout() {
 
   return (
     <ThemeProvider value={navigationTheme}>
-      <LaunchNotificationResponse gate={tapGate.current} navigatorReady={navigatorReady} />
+      <LaunchNotificationResponse
+        cleanupPending={cleanupPending}
+        exchangePending={exchangePending}
+        gate={tapGate.current}
+        navigatorReady={navigatorReady}
+      />
       <Stack
         key={stackKey}
         screenListeners={{
@@ -359,15 +416,18 @@ function rootReady(stack: StackState): boolean {
  * replays pending invites once signed in with tabs mounted.
  */
 function LaunchNotificationResponse({
+  cleanupPending,
+  exchangePending,
   gate,
   navigatorReady,
 }: {
+  cleanupPending: boolean;
+  exchangePending: boolean;
   gate: NotificationTapGate;
   navigatorReady: boolean;
 }) {
   const { data: session, isPending } = useSession();
-  const appleSignInInProgress = useAppleSignInInProgress();
-  const effectiveSession = appleSignInInProgress ? null : session;
+  const effectiveSession = cleanupPending || exchangePending ? null : session;
   const pathname = usePathname();
   const stack = useRootNavigationState()?.routes?.[0]?.state as StackState;
   const launchRead = useRef(false);
@@ -377,9 +437,16 @@ function LaunchNotificationResponse({
     if (initial) gate.receiveLaunch(initial);
   }
 
-  const signedOut = !isSimulatorPreview && !isPending && !effectiveSession;
   const inAppReady = navigatorReady && pathname !== "/" && pathname !== "/home" && rootReady(stack);
-  const ready = navigatorReady && (signedOut || inAppReady);
+  const ready = isNotificationTapGateReady({
+    navigatorReady,
+    cleanupPending,
+    sessionPending: isPending,
+    exchangePending,
+    hasEffectiveSession: Boolean(effectiveSession),
+    isSimulatorPreview,
+    inAppReady,
+  });
 
   useEffect(() => {
     gate.setReady(ready, () => setCurrentPath(pathname));
@@ -387,7 +454,8 @@ function LaunchNotificationResponse({
   }, [gate, pathname, ready]);
 
   // Resume pending invites once sign-in completes and tabs are mounted.
-  const signedInReady = Boolean(effectiveSession) && inAppReady;
+  const signedInReady =
+    !cleanupPending && !exchangePending && Boolean(effectiveSession) && inAppReady;
   useEffect(() => {
     if (!signedInReady) return;
     void readSecure(PENDING_JOIN_CODE_KEY)

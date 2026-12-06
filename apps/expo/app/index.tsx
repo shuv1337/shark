@@ -16,6 +16,8 @@ import {
   clearAppleSignInError,
   formatAppleSignInError,
   signInWithApple,
+  useAppleExchangeCheckPending,
+  useAppleExchangeRolledBack,
   useAppleSignInError,
   useAppleSignInInProgress,
 } from "../src/lib/apple-auth";
@@ -81,6 +83,8 @@ function useSignedInRoute(signedIn: boolean): "/inbox" | "/home" | undefined {
 export default function SignInScreen() {
   const { data: session, isPending } = useSession();
   const appleSignInInProgress = useAppleSignInInProgress();
+  const appleExchangeCheckPending = useAppleExchangeCheckPending();
+  const appleExchangeRolledBack = useAppleExchangeRolledBack();
   const storedSignInError = useAppleSignInError();
   const params = useLocalSearchParams<{ preview?: string }>();
   const insets = useSafeAreaInsets();
@@ -107,10 +111,14 @@ export default function SignInScreen() {
 
   const previewingSignIn = isSimulatorPreview && params.preview === "1";
   // Never start device registration or signed-in routing while Apple's
-  // native-token exchange is still provisional.
+  // native-token exchange or launch marker reconciliation is still unresolved.
   const isBusy = busy === "apple" || appleSignInInProgress;
+  const exchangeCheckActive =
+    !isSimulatorPreview &&
+    (appleExchangeCheckPending || (appleExchangeRolledBack && Boolean(session)));
   const effectiveSignedIn =
-    (Boolean(session) && !isBusy) || (isSimulatorPreview && !previewingSignIn);
+    (Boolean(session) && !isBusy && !exchangeCheckActive) ||
+    (isSimulatorPreview && !previewingSignIn);
   const signedInRoute = useSignedInRoute(effectiveSignedIn);
 
   if (effectiveSignedIn) {
@@ -192,7 +200,7 @@ export default function SignInScreen() {
             {error}
           </Text>
         ) : null}
-        {isPending ? (
+        {isPending || exchangeCheckActive ? (
           <View style={styles.pending}>
             <ActivityIndicator accessibilityLabel="Loading" />
           </View>

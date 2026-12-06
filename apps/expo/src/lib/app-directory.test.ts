@@ -215,4 +215,39 @@ describe("app-directory user scoping", () => {
     const publishedApps = reloaded?.apps.map((a) => a.id);
     expect(publishedApps).toEqual(["app_kept"]);
   });
+
+  it("prevents directory loads started before a 404 eviction from re-adding the evicted id, while allowing loads started after eviction to restore it", async () => {
+    const appEvicted = makeApp("app_evicted", "Evicted App");
+    const appKept = makeApp("app_kept", "Kept App");
+
+    let resolvePreEvictionLoad!: (value: { apps: AppDto[] }) => void;
+    const preEvictionLoadPromise = new Promise<{ apps: AppDto[] }>((resolve) => {
+      resolvePreEvictionLoad = resolve;
+    });
+
+    state.listApps
+      .mockReturnValueOnce(preEvictionLoadPromise)
+      .mockResolvedValueOnce({ apps: [appEvicted, appKept] });
+
+    setDirectoryUser("user_a");
+    const genA = getDirectoryGeneration();
+
+    // Start directory load #1 BEFORE the authoritative 404 eviction occurs.
+    const loadBeforeEviction = refreshDirectory();
+
+    // Authoritative 404 evicts app_evicted while load #1 is still in flight.
+    evictAppFromDirectory("app_evicted", genA);
+
+    // Load #1 resolves with stale list containing app_evicted -> must NOT re-add it.
+    resolvePreEvictionLoad({ apps: [appEvicted, appKept] });
+    const firstResult = await loadBeforeEviction;
+    expect(firstResult?.apps.map((a) => a.id)).toEqual(["app_kept"]);
+    expect(cachedApp("app_evicted")).toBeUndefined();
+    expect(cachedApp("app_kept")?.name).toBe("Kept App");
+
+    // Load #2 starts AFTER the eviction and returns app_evicted -> may restore it.
+    const secondResult = await refreshDirectory();
+    expect(secondResult?.apps.map((a) => a.id)).toEqual(["app_evicted", "app_kept"]);
+    expect(cachedApp("app_evicted")?.name).toBe("Evicted App");
+  });
 });

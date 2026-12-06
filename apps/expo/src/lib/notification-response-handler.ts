@@ -55,6 +55,33 @@ export function shouldOpenNotificationDestination(path: string, signedIn: boolea
   return signedIn || path.startsWith("/join/");
 }
 
+export interface NotificationTapGateReadinessInput {
+  navigatorReady: boolean;
+  cleanupPending: boolean;
+  sessionPending: boolean;
+  exchangePending: boolean;
+  hasEffectiveSession: boolean;
+  isSimulatorPreview: boolean;
+  inAppReady: boolean;
+}
+
+/**
+ * Determines whether the notification tap gate may drain queued navigating taps.
+ *
+ * Must stay `false` while startup local cleanup is running or while an Apple
+ * sign-in exchange (live `inProgress` or launch marker reconciliation/rollback)
+ * is unresolved — so taps arriving during exchange are held, then delivered on
+ * confirmed sign-in or dropped by the signed-out policy after rollback.
+ */
+export function isNotificationTapGateReady(input: NotificationTapGateReadinessInput): boolean {
+  if (!input.navigatorReady || input.cleanupPending || input.exchangePending) {
+    return false;
+  }
+  const signedOut =
+    !input.isSimulatorPreview && !input.sessionPending && !input.hasEffectiveSession;
+  return signedOut || input.inAppReady;
+}
+
 // Cold-launch retrieval and the live listener can report the same navigating
 // tap/action. Coalesce those deliveries by notification id + date + action,
 // while allowing a later intentional tap to open it again.

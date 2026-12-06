@@ -6,6 +6,7 @@ import {
   cacheApps,
   cachedApp,
   classifyWebExitUrl,
+  classifyWebViewNavigation,
   clearCachedApps,
   evictCachedApp,
   fallbackTint,
@@ -290,7 +291,65 @@ describe("per-user generation-scoped web-apps cache (issue #180)", () => {
   });
 });
 
-describe("web-view exit link policy and Stop Signing In", () => {
+describe("web-view in-view navigation classifier, exit link policy, and Stop Signing In", () => {
+  it("allows in-view navigation ONLY for same-origin http(s) URLs and routes blob:/about:/data:/external through exit policy", async () => {
+    const firstPartyOrigin = "https://shark.example.test";
+    const localHttpOrigin = "http://localhost:3000";
+
+    // Same-origin http(s) stays in-view (used by both onShouldStartLoad and onOpenWindow).
+    expect(classifyWebViewNavigation("https://shark.example.test/board", firstPartyOrigin)).toBe(
+      "allow-in-view",
+    );
+    expect(
+      classifyWebViewNavigation("https://shark.example.test:443/board/ask/1", firstPartyOrigin),
+    ).toBe("allow-in-view");
+    expect(classifyWebViewNavigation("http://localhost:3000/app", localHttpOrigin)).toBe(
+      "allow-in-view",
+    );
+
+    // Same-origin blob:, about:, data:, javascript:, file:, and scheme downgrades NEVER stay in-view.
+    const blockedNonHttp = [
+      "blob:https://shark.example.test/550e8400-e29b-41d4-a716-446655440000",
+      "about:blank",
+      "about:srcdoc",
+      "data:text/html,<h1>x</h1>",
+      "javascript:alert(1)",
+      "file:///etc/passwd",
+    ];
+    for (const url of blockedNonHttp) {
+      expect(classifyWebViewNavigation(url, firstPartyOrigin)).toBe("exit");
+      expect(isAppOrigin(url, firstPartyOrigin)).toBe(false);
+      // Routing through openWebExitLink blocks all of them without prompting or opening.
+      const confirm = vi.fn(async () => true);
+      const openUrl = vi.fn(async () => {});
+      await expect(openWebExitLink(url, { confirm, openUrl })).resolves.toBe(false);
+      expect(confirm).not.toHaveBeenCalled();
+      expect(openUrl).not.toHaveBeenCalled();
+    }
+
+    // Scheme mismatch and cross-origin https exit and confirm before opening in Safari.
+    expect(classifyWebViewNavigation("http://shark.example.test/board", firstPartyOrigin)).toBe(
+      "exit",
+    );
+    expect(classifyWebViewNavigation("https://external.example.test/docs", firstPartyOrigin)).toBe(
+      "exit",
+    );
+    const confirmExternal = vi.fn(async () => true);
+    const openExternal = vi.fn(async () => {});
+    await expect(
+      openWebExitLink("https://external.example.test/docs", {
+        confirm: confirmExternal,
+        openUrl: openExternal,
+      }),
+    ).resolves.toBe(true);
+    expect(confirmExternal).toHaveBeenCalledWith({
+      url: "https://external.example.test/docs",
+      isHttp: true,
+      label: "external.example.test",
+    });
+    expect(openExternal).toHaveBeenCalledWith("https://external.example.test/docs");
+  });
+
   it("always confirms SSHuv links from web content (no SSHuv exemption)", async () => {
     const confirm = vi.fn(async () => false);
     const openUrl = vi.fn(async () => {});

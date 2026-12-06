@@ -33,6 +33,7 @@ import {
   buildResolveScript,
   cacheApps,
   cachedApp,
+  classifyWebViewNavigation,
   getCachedStripColor,
   hostOf,
   isAppOrigin,
@@ -471,8 +472,7 @@ export default function WebAppScreen() {
   const onShouldStartLoad = (request: ShouldStartLoadRequest): boolean => {
     if (!app) return false;
     if (!request.isTopFrame) return true;
-    if (request.url.startsWith("about:")) return true;
-    if (isAppOrigin(request.url, app.origin)) return true;
+    if (classifyWebViewNavigation(request.url, app.origin) === "allow-in-view") return true;
     openOutside(request.url);
     return false;
   };
@@ -590,7 +590,7 @@ export default function WebAppScreen() {
           }}
           onOpenWindow={(event) => {
             const target = event.nativeEvent.targetUrl;
-            if (isAppOrigin(target, app.origin)) {
+            if (classifyWebViewNavigation(target, app.origin) === "allow-in-view") {
               webView.current?.injectJavaScript(
                 `window.location.assign(${JSON.stringify(target)}); true;`,
               );

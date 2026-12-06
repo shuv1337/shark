@@ -1,21 +1,47 @@
 import * as AppleAuthentication from "expo-apple-authentication";
 import * as Crypto from "expo-crypto";
+import * as SecureStore from "expo-secure-store";
 import { useSyncExternalStore } from "react";
 import { API_URL, authClient, getCookie } from "./auth";
+import { readSecure } from "./device-storage";
+
+/**
+ * Non-secret SecureStore marker persisted before `authClient.signIn.social`
+ * and cleared only after `/api/apple-auth/native-token` succeeds or rollback
+ * `authClient.signOut()` finishes. If the app crashes mid-exchange, the next
+ * launch detects marker + session and rolls back the provisional session.
+ */
+export const APPLE_EXCHANGE_PENDING_KEY = "hark.auth.appleExchangePending.v1";
+
+/** User-facing error shown when launch detects and rolls back an unfinished Apple sign-in. */
+export const APPLE_EXCHANGE_UNFINISHED_ERROR = "Sign-in didn't finish. Try again.";
+
+export type AppleExchangeReconcileResult = "clean" | "cleared-stale-marker" | "rolled-back";
 
 /**
  * Reactive module-level Apple sign-in state.
  *
  * - `inProgress` stays `true` from the start of `signInWithApple()` until AFTER
  *   `/api/apple-auth/native-token` succeeds (or rollback `authClient.signOut()`
- *   finishes), so root layout and SignInScreen never trigger signed-in routing,
- *   device registration, or Live Activity sync on a provisional session.
+ *   finishes), so root layout, SignInScreen, and the notification tap gate
+ *   never treat a provisional session as ready or trigger device registration.
+ * - `exchangeCheckPending` stays `true` on launch until
+ *   `reconcilePendingAppleExchange()` inspects `APPLE_EXCHANGE_PENDING_KEY` and
+ *   completes any rollback.
+ * - `exchangeRolledBack` stays `true` after a rollback until `useSession()`
+ *   observes `null` (or a new `signInWithApple()` starts), preventing a brief
+ *   render frame where a stale session hook value could trigger registration.
  * - `lastError` is persisted before rollback `authClient.signOut()` so any
  *   remount caused by session rollback still renders the failure message on
  *   `SignInScreen`.
  */
 let inProgress = false;
+let exchangeCheckPending = true;
+let exchangeRolledBack = false;
 let lastError: string | null = null;
+let reconciled = false;
+let lastReconcileResult: AppleExchangeReconcileResult = "clean";
+let reconcilePromise: Promise<AppleExchangeReconcileResult> | null = null;
 const listeners = new Set<() => void>();
 
 function notify(): void {
@@ -29,8 +55,47 @@ function subscribe(listener: () => void): () => void {
   };
 }
 
+async function setPendingExchangeMarker(): Promise<void> {
+  await SecureStore.setItemAsync(APPLE_EXCHANGE_PENDING_KEY, "1");
+}
+
+async function clearPendingExchangeMarker(): Promise<void> {
+  await SecureStore.deleteItemAsync(APPLE_EXCHANGE_PENDING_KEY).catch(() => {});
+}
+
+async function signOutProvisionalSession(): Promise<boolean> {
+  try {
+    const result = await authClient.signOut();
+    return !(result && typeof result === "object" && "error" in result && result.error);
+  } catch {
+    return false;
+  }
+}
+
 export function isAppleSignInInProgress(): boolean {
   return inProgress;
+}
+
+export function isAppleExchangeCheckPending(): boolean {
+  return exchangeCheckPending;
+}
+
+export function isAppleExchangeRolledBack(): boolean {
+  return exchangeRolledBack;
+}
+
+/**
+ * True whenever an Apple sign-in exchange (live or persisted launch marker) is
+ * unresolved or its rollback has not yet cleared the session hook.
+ */
+export function isAppleExchangePending(hasSession = false): boolean {
+  return inProgress || exchangeCheckPending || (exchangeRolledBack && hasSession);
+}
+
+export function clearAppleExchangeRolledBack(): void {
+  if (!exchangeRolledBack) return;
+  exchangeRolledBack = false;
+  notify();
 }
 
 export function getAppleSignInError(): string | null {
@@ -43,12 +108,98 @@ export function clearAppleSignInError(): void {
   notify();
 }
 
+/** Resets launch reconciliation state between unit tests. */
+export function resetAppleExchangeStateForTest(): void {
+  inProgress = false;
+  exchangeCheckPending = true;
+  exchangeRolledBack = false;
+  lastError = null;
+  reconciled = false;
+  lastReconcileResult = "clean";
+  reconcilePromise = null;
+  notify();
+}
+
 export function useAppleSignInInProgress(): boolean {
   return useSyncExternalStore(subscribe, () => inProgress);
 }
 
+export function useAppleExchangeCheckPending(): boolean {
+  return useSyncExternalStore(subscribe, () => exchangeCheckPending);
+}
+
+export function useAppleExchangeRolledBack(): boolean {
+  return useSyncExternalStore(subscribe, () => exchangeRolledBack);
+}
+
 export function useAppleSignInError(): string | null {
   return useSyncExternalStore(subscribe, () => lastError);
+}
+
+/**
+ * Runs once on launch after the auth session resolves:
+ * - Marker + session -> unfinished sign-in: sets `APPLE_EXCHANGE_UNFINISHED_ERROR`,
+ *   rolls back via `authClient.signOut()`, clears the marker, and suppresses the
+ *   session so registration never runs.
+ * - Marker without session -> clears the stale marker without error.
+ * - No marker -> no-op; established sessions are unaffected.
+ */
+export function reconcilePendingAppleExchange(
+  hasSession: boolean,
+): Promise<AppleExchangeReconcileResult> {
+  if (reconciled) return Promise.resolve(lastReconcileResult);
+  if (reconcilePromise) return reconcilePromise;
+
+  const task = (async (): Promise<AppleExchangeReconcileResult> => {
+    let marker: string | null = null;
+    try {
+      marker = await readSecure(APPLE_EXCHANGE_PENDING_KEY);
+    } catch (error) {
+      console.warn("Could not read Apple exchange marker:", error);
+      reconciled = true;
+      lastReconcileResult = "clean";
+      exchangeCheckPending = false;
+      notify();
+      return "clean";
+    }
+
+    if (!marker) {
+      reconciled = true;
+      lastReconcileResult = "clean";
+      exchangeCheckPending = false;
+      notify();
+      return "clean";
+    }
+
+    if (!hasSession) {
+      await clearPendingExchangeMarker();
+      reconciled = true;
+      lastReconcileResult = "cleared-stale-marker";
+      exchangeCheckPending = false;
+      notify();
+      return "cleared-stale-marker";
+    }
+
+    lastError = APPLE_EXCHANGE_UNFINISHED_ERROR;
+    exchangeRolledBack = true;
+    notify();
+
+    const rolledBack = await signOutProvisionalSession();
+    if (rolledBack) {
+      await clearPendingExchangeMarker();
+    }
+
+    reconciled = true;
+    lastReconcileResult = "rolled-back";
+    exchangeCheckPending = false;
+    notify();
+    return "rolled-back";
+  })();
+
+  reconcilePromise = task.finally(() => {
+    if (reconcilePromise === task) reconcilePromise = null;
+  });
+  return reconcilePromise;
 }
 
 /**
@@ -83,6 +234,7 @@ export function isAppleSignInCancellation(error: unknown): boolean {
 
 export async function signInWithApple(): Promise<"signed-in" | "cancelled"> {
   inProgress = true;
+  exchangeRolledBack = false;
   lastError = null;
   notify();
 
@@ -117,24 +269,37 @@ export async function signInWithApple(): Promise<"signed-in" | "cancelled"> {
 
     const firstName = credential.fullName?.givenName ?? undefined;
     const lastName = credential.fullName?.familyName ?? undefined;
-    const result = await authClient.signIn.social({
-      provider: "apple",
-      callbackURL: "/home",
-      idToken: {
-        token: credential.identityToken,
-        nonce,
-        user:
-          firstName || lastName || credential.email
-            ? {
-                name: { firstName, lastName },
-                email: credential.email ?? undefined,
-              }
-            : undefined,
-      },
-    });
-    if (result.error) {
-      const error = new Error(result.error.message ?? "Apple sign-in failed");
-      lastError = formatAppleSignInError(error);
+    await setPendingExchangeMarker();
+
+    let socialSucceeded = false;
+    try {
+      const result = await authClient.signIn.social({
+        provider: "apple",
+        callbackURL: "/home",
+        idToken: {
+          token: credential.identityToken,
+          nonce,
+          user:
+            firstName || lastName || credential.email
+              ? {
+                  name: { firstName, lastName },
+                  email: credential.email ?? undefined,
+                }
+              : undefined,
+        },
+      });
+      if (result.error) {
+        const error = new Error(result.error.message ?? "Apple sign-in failed");
+        lastError = formatAppleSignInError(error);
+        await clearPendingExchangeMarker();
+        throw error;
+      }
+      socialSucceeded = true;
+    } catch (error) {
+      if (!socialSucceeded) {
+        if (lastError === null) lastError = formatAppleSignInError(error);
+        await clearPendingExchangeMarker();
+      }
       throw error;
     }
 
@@ -155,12 +320,17 @@ export async function signInWithApple(): Promise<"signed-in" | "cancelled"> {
         const body = (await response.json().catch(() => null)) as { error?: string } | null;
         throw new Error(body?.error ?? "Could not secure Apple account deletion access");
       }
+      await clearPendingExchangeMarker();
     } catch (error) {
       // Persist the error BEFORE rolling back the provisional session so
       // SignInScreen still displays it even if the root stack remounts.
       lastError = formatAppleSignInError(error);
+      exchangeRolledBack = true;
       notify();
-      await authClient.signOut().catch(() => undefined);
+      const rolledBack = await signOutProvisionalSession();
+      if (rolledBack) {
+        await clearPendingExchangeMarker();
+      }
       throw error;
     }
 

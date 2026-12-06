@@ -6,6 +6,7 @@ import {
   createNotificationResponseHandler,
   createNotificationTapGate,
   handleQueueFullActionError,
+  isNotificationTapGateReady,
   QUEUE_FULL_NOTIFICATION_BODY,
   registerNotificationTapGateReset,
   shouldOpenNotificationDestination,
@@ -297,5 +298,106 @@ describe("cold-launch notification tap gate", () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(navigated).toEqual([]);
+  });
+
+  it("holds taps during Apple exchange and delivers them on confirmed sign-in, or drops them by policy after rollback", async () => {
+    // Success path: tap arrives while Apple exchange is in progress (effectiveSession is still null).
+    let signedIn = false;
+    const openedOnSuccess: string[] = [];
+    const successGate = createNotificationTapGate({
+      handle: async () => {
+        if (shouldOpenNotificationDestination("/inbox-detail?id=ibox%3Aevent%3A42", signedIn)) {
+          openedOnSuccess.push("/inbox-detail?id=ibox%3Aevent%3A42");
+        }
+      },
+    });
+
+    const readyDuringExchange = isNotificationTapGateReady({
+      navigatorReady: true,
+      cleanupPending: false,
+      sessionPending: false,
+      exchangePending: true,
+      hasEffectiveSession: false,
+      isSimulatorPreview: false,
+      inAppReady: false,
+    });
+    expect(readyDuringExchange).toBe(false);
+    successGate.setReady(readyDuringExchange);
+
+    successGate.receiveLive(response("expo.modules.notifications.actions.DEFAULT", "tap-exchange"));
+    await Promise.resolve();
+    expect(openedOnSuccess).toEqual([]);
+
+    // Confirmed sign-in: exchange completes and tabs mount -> gate opens and drains held tap.
+    signedIn = true;
+    const readyAfterSignIn = isNotificationTapGateReady({
+      navigatorReady: true,
+      cleanupPending: false,
+      sessionPending: false,
+      exchangePending: false,
+      hasEffectiveSession: true,
+      isSimulatorPreview: false,
+      inAppReady: true,
+    });
+    expect(readyAfterSignIn).toBe(true);
+    successGate.setReady(readyAfterSignIn);
+    await vi.waitFor(() => expect(openedOnSuccess).toEqual(["/inbox-detail?id=ibox%3Aevent%3A42"]));
+
+    // Rollback path: tap arrives during exchange, then exchange fails and rolls back to signed-out.
+    let signedInRollback = false;
+    const openedAfterRollback: string[] = [];
+    const rollbackHandled = vi.fn(async () => {
+      if (shouldOpenNotificationDestination("/web/app_1", signedInRollback)) {
+        openedAfterRollback.push("/web/app_1");
+      }
+    });
+    const rollbackGate = createNotificationTapGate({ handle: rollbackHandled });
+
+    rollbackGate.setReady(
+      isNotificationTapGateReady({
+        navigatorReady: true,
+        cleanupPending: false,
+        sessionPending: false,
+        exchangePending: true,
+        hasEffectiveSession: false,
+        isSimulatorPreview: false,
+        inAppReady: false,
+      }),
+    );
+    rollbackGate.receiveLive(
+      response("expo.modules.notifications.actions.DEFAULT", "tap-rollback"),
+    );
+    await Promise.resolve();
+    expect(rollbackHandled).not.toHaveBeenCalled();
+
+    // Rollback finishes: exchangePending becomes false while signed out -> ready becomes true,
+    // tap drains through signed-out policy and is dropped without navigating.
+    signedInRollback = false;
+    const readyAfterRollback = isNotificationTapGateReady({
+      navigatorReady: true,
+      cleanupPending: false,
+      sessionPending: false,
+      exchangePending: false,
+      hasEffectiveSession: false,
+      isSimulatorPreview: false,
+      inAppReady: false,
+    });
+    expect(readyAfterRollback).toBe(true);
+    rollbackGate.setReady(readyAfterRollback);
+    await vi.waitFor(() => expect(rollbackHandled).toHaveBeenCalledTimes(1));
+    expect(openedAfterRollback).toEqual([]);
+
+    // Also verify cleanupPending keeps gate unready.
+    expect(
+      isNotificationTapGateReady({
+        navigatorReady: true,
+        cleanupPending: true,
+        sessionPending: false,
+        exchangePending: false,
+        hasEffectiveSession: false,
+        isSimulatorPreview: false,
+        inAppReady: false,
+      }),
+    ).toBe(false);
   });
 });

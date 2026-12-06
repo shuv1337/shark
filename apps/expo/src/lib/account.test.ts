@@ -17,6 +17,11 @@ const state = vi.hoisted(() => ({
     error: { code?: string; message?: string } | null;
   },
   deleteUserThrows: null as Error | null,
+  signOutResult: { data: { success: true }, error: null } as {
+    data?: unknown;
+    error: { code?: string; message?: string } | null;
+  },
+  signOutThrows: null as Error | null,
   registerDeviceHandler: null as ((input: unknown) => Promise<{ device: { id: string } }>) | null,
   unregisterDeviceHandler: null as ((input: unknown) => Promise<{ ok: true }>) | null,
   unregisterError: null as Error | null,
@@ -134,7 +139,8 @@ vi.mock("./auth", () => ({
   authClient: {
     signOut: async () => {
       state.calls.push("authClient.signOut");
-      return { data: { success: true }, error: null };
+      if (state.signOutThrows) throw state.signOutThrows;
+      return state.signOutResult;
     },
     deleteUser: async () => {
       state.calls.push("authClient.deleteUser");
@@ -230,16 +236,16 @@ vi.mock("./website-data", () => ({
 
 import {
   APNS_TOKEN_KEY,
+  CLEANUP_INCOMPLETE_KEY,
   clearDevice,
   confirmDeleteAccount,
   confirmSignOut,
   DELETE_ACCOUNT_REAUTH_MESSAGE,
   deleteAccount,
   EXPO_TOKEN_KEY,
-  flushPendingUnregister,
   isDeviceSetUp,
-  PENDING_UNREGISTER_KEY,
   registerThisDevice,
+  runPendingLocalCleanup,
   signOut,
 } from "./account";
 
@@ -257,6 +263,8 @@ afterEach(() => {
   state.permissionGranted = true;
   state.deleteUserResult = { data: { success: true }, error: null };
   state.deleteUserThrows = null;
+  state.signOutResult = { data: { success: true }, error: null };
+  state.signOutThrows = null;
   state.registerDeviceHandler = null;
   state.unregisterDeviceHandler = null;
   state.unregisterError = null;
@@ -321,7 +329,8 @@ describe("account Delete Account ordering (upstream 0450441) and SESSION_EXPIRED
     expect(leaveIdx).toBe(state.calls.length - 1);
   });
 
-  it("still runs leaveAppTo('/') when deleteUser succeeds even if a cleanup step rejects", async () => {
+  it("still runs leaveAppTo('/') and persists cleanup-incomplete marker when deleteUser succeeds even if a cleanup step rejects", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     state.secureStore.set(EXPO_TOKEN_KEY, "ExponentPushToken[existing]");
     state.secureDeleteErrorKeys.add(EXPO_TOKEN_KEY);
     state.clearInteractionResponsesError = new Error("queue lock failed");
@@ -332,6 +341,13 @@ describe("account Delete Account ordering (upstream 0450441) and SESSION_EXPIRED
     expect(state.calls).toContain("clearDirectoryForSignOut");
     expect(state.calls).toContain("dismissAllNotificationsAsync");
     expect(state.calls).toContain("leaveAppTo:/");
+    expect(state.secureStore.has(CLEANUP_INCOMPLETE_KEY)).toBe(true);
+    expect(warn).toHaveBeenCalledWith("Local device cleanup failed steps:", [
+      "deleteExpoToken",
+      "clearInteractionResponses",
+      "dismissAllNotifications",
+    ]);
+    warn.mockRestore();
   });
 
   it("maps Better Auth SESSION_EXPIRED on deleteUser to re-authentication guidance without clearing local state", async () => {
@@ -369,8 +385,9 @@ describe("account Delete Account ordering (upstream 0450441) and SESSION_EXPIRED
   });
 });
 
-describe("clearDevice resilience and idempotency", () => {
-  it("uses Promise.allSettled so one failing step never aborts the rest, returns structured result, and is retryable", async () => {
+describe("clearDevice resilience, logging, and launch cleanup recovery", () => {
+  it("uses Promise.allSettled so one failing step never aborts the rest, logs failedSteps, and is retryable", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     state.secureStore.set(EXPO_TOKEN_KEY, "ExponentPushToken[a]");
     state.secureStore.set(DEVICE_ID_KEY, "dev_a");
     state.secureStore.set(PENDING_JOIN_CODE_KEY, "JOIN1");
@@ -380,6 +397,10 @@ describe("clearDevice resilience and idempotency", () => {
     const first = await clearDevice();
     expect(first.ok).toBe(false);
     expect(first.failedSteps).toEqual(["deleteExpoToken", "dismissAllNotifications"]);
+    expect(warn).toHaveBeenCalledWith("Local device cleanup failed steps:", [
+      "deleteExpoToken",
+      "dismissAllNotifications",
+    ]);
     // Independent steps still completed despite the two failures.
     expect(state.secureStore.has(DEVICE_ID_KEY)).toBe(false);
     expect(state.secureStore.has(PENDING_JOIN_CODE_KEY)).toBe(false);
@@ -392,10 +413,45 @@ describe("clearDevice resilience and idempotency", () => {
     const retry = await clearDevice();
     expect(retry).toEqual({ ok: true, failedSteps: [] });
     expect(state.secureStore.has(EXPO_TOKEN_KEY)).toBe(false);
+    warn.mockRestore();
+  });
+
+  it("persists cleanup-incomplete marker on sign-out partial failure and clears it on launch only when all steps succeed", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    state.secureStore.set(EXPO_TOKEN_KEY, "ExponentPushToken[partial]");
+    state.secureStore.set(DEVICE_ID_KEY, "dev_partial");
+    state.dismissAllError = new Error("notification center busy");
+
+    // Sign-out finishes and ends session, but persists cleanup-incomplete marker.
+    const signedOut = await signOut();
+    expect(signedOut).toBe(true);
+    expect(state.calls).toContain("authClient.signOut");
+    expect(state.calls).toContain("leaveAppTo:/");
+    expect(state.secureStore.has(CLEANUP_INCOMPLETE_KEY)).toBe(true);
+
+    // Next launch reruns clearDevice; while dismissAllNotifications still fails, marker stays.
+    state.calls.length = 0;
+    await expect(runPendingLocalCleanup()).resolves.toBe(false);
+    expect(state.calls).toContain("clearDirectoryForSignOut");
+    expect(state.calls).toContain("dismissAllNotificationsAsync");
+    expect(state.secureStore.has(CLEANUP_INCOMPLETE_KEY)).toBe(true);
+
+    // Subsequent launch succeeds on all steps -> marker is cleared.
+    state.dismissAllError = null;
+    state.calls.length = 0;
+    await expect(runPendingLocalCleanup()).resolves.toBe(true);
+    expect(state.calls).toContain("clearDirectoryForSignOut");
+    expect(state.secureStore.has(CLEANUP_INCOMPLETE_KEY)).toBe(false);
+
+    // Next launch with no marker is a no-op.
+    state.calls.length = 0;
+    await expect(runPendingLocalCleanup()).resolves.toBe(true);
+    expect(state.calls).not.toContain("clearDirectoryForSignOut");
+    warn.mockRestore();
   });
 });
 
-describe("account Sign Out (issue #180 + pending unregister retry)", () => {
+describe("account Sign Out (issue #180 + single best-effort unregister + logout error handling)", () => {
   it("keeps local token and surfaces a retryable error when Keychain read fails on a physical device", async () => {
     state.isDevice = true;
     state.secureStore.set(EXPO_TOKEN_KEY, "ExponentPushToken[locked]");
@@ -415,55 +471,69 @@ describe("account Sign Out (issue #180 + pending unregister retry)", () => {
     expect(state.alertFailures[0]?.title).toBe("Couldn’t Sign Out");
   });
 
-  it("persists a pending-unregister record when unregisterDevice rejects during sign-out and retries it on next registerThisDevice", async () => {
+  it("finishes sign-out after a single best-effort unregister error or timeout without replaying DELETE on next registration", async () => {
     state.secureStore.set(EXPO_TOKEN_KEY, "ExponentPushToken[stale-a]");
     state.secureStore.set(DEVICE_ID_KEY, "dev_user_a");
-    state.unregisterError = new Error("offline");
-
-    const signedOut = await signOut();
-    expect(signedOut).toBe(true);
-    // Sign-out finished and cleared user keys while retaining the non-user-scoped pending record.
-    expect(state.secureStore.has(EXPO_TOKEN_KEY)).toBe(false);
-    expect(state.secureStore.has(DEVICE_ID_KEY)).toBe(false);
-    expect(state.calls).toContain("leaveAppTo:/");
-    expect(JSON.parse(state.secureStore.get(PENDING_UNREGISTER_KEY) ?? "null")).toEqual({
-      deviceId: "dev_user_a",
-      expoPushToken: "ExponentPushToken[stale-a]",
-    });
-
-    // Next registration retries the pending unregister BEFORE registering the new device,
-    // and clears the pending record once it succeeds.
-    state.unregisterError = null;
-    state.calls.length = 0;
-    state.unregisterDeviceCalls.length = 0;
-    const registered = await registerThisDevice();
-    expect(registered).toBe(true);
-    expect(state.unregisterDeviceCalls).toEqual([{ expoPushToken: "ExponentPushToken[stale-a]" }]);
-    expect(state.calls.indexOf("api.unregisterDevice")).toBeLessThan(
-      state.calls.indexOf("api.registerDevice"),
-    );
-    expect(state.secureStore.has(PENDING_UNREGISTER_KEY)).toBe(false);
-  });
-
-  it("times out a hung unregisterDevice during sign-out, persists pending record, and clears it on 404 retry", async () => {
-    state.secureStore.set(EXPO_TOKEN_KEY, "ExponentPushToken[hung]");
-    state.secureStore.set(DEVICE_ID_KEY, "dev_hung");
     state.unregisterDeviceHandler = () => new Promise<{ ok: true }>(() => {});
 
     const signedOut = await signOut({ unregisterTimeoutMs: 25 });
     expect(signedOut).toBe(true);
+    expect(state.unregisterDeviceCalls).toEqual([{ expoPushToken: "ExponentPushToken[stale-a]" }]);
+    expect(state.secureStore.has(EXPO_TOKEN_KEY)).toBe(false);
+    expect(state.secureStore.has(DEVICE_ID_KEY)).toBe(false);
+    expect(state.calls).toContain("authClient.signOut");
     expect(state.calls).toContain("leaveAppTo:/");
-    expect(JSON.parse(state.secureStore.get(PENDING_UNREGISTER_KEY) ?? "null")).toEqual({
-      deviceId: "dev_hung",
-      expoPushToken: "ExponentPushToken[hung]",
-    });
+    // No pending-unregister key is stored or replayed under a later session.
+    expect(state.secureStore.size).toBe(0);
 
-    // Retrying and receiving 404 clears the pending record cleanly.
-    state.unregisterDeviceHandler = async () => {
-      throw new ApiError("Not found", 404);
-    };
-    await expect(flushPendingUnregister(50)).resolves.toBe(true);
-    expect(state.secureStore.has(PENDING_UNREGISTER_KEY)).toBe(false);
+    state.unregisterDeviceHandler = null;
+    state.unregisterDeviceCalls.length = 0;
+    const registered = await registerThisDevice();
+    expect(registered).toBe(true);
+    expect(state.unregisterDeviceCalls).toEqual([]);
+  });
+
+  it("still attempts authClient.signOut() and persists cleanup-incomplete marker if local cleanup throws", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    state.secureStore.set(EXPO_TOKEN_KEY, "ExponentPushToken[ok]");
+
+    const ok = await signOut({
+      clearLocalDevice: async () => {
+        throw new Error("unexpected cleanup crash");
+      },
+    });
+    expect(ok).toBe(true);
+    expect(state.secureStore.has(CLEANUP_INCOMPLETE_KEY)).toBe(true);
+    expect(state.calls).toContain("authClient.signOut");
+    expect(state.calls).toContain("leaveAppTo:/");
+    warn.mockRestore();
+  });
+
+  it("surfaces an error and returns false if authClient.signOut() itself fails or rejects", async () => {
+    state.secureStore.set(EXPO_TOKEN_KEY, "ExponentPushToken[ok]");
+    state.signOutResult = { error: { message: "Logout endpoint failed" } };
+
+    await expect(signOut()).resolves.toBe(false);
+    expect(state.calls).toContain("authClient.signOut");
+    expect(state.calls).not.toContain("leaveAppTo:/");
+    expect(state.alertFailures).toHaveLength(1);
+    expect(state.alertFailures[0]?.title).toBe("Couldn’t Sign Out");
+    expect((state.alertFailures[0]?.error as Error | undefined)?.message).toBe(
+      "Logout endpoint failed",
+    );
+
+    // Also covers thrown rejections from authClient.signOut().
+    state.alertFailures.length = 0;
+    state.calls.length = 0;
+    state.signOutResult = { data: { success: true }, error: null };
+    state.signOutThrows = new Error("session network timeout");
+
+    await expect(signOut()).resolves.toBe(false);
+    expect(state.calls).not.toContain("leaveAppTo:/");
+    expect(state.alertFailures).toHaveLength(1);
+    expect((state.alertFailures[0]?.error as Error | undefined)?.message).toBe(
+      "session network timeout",
+    );
   });
 
   it("uses deviceNoun in Sign Out alert and invokes onFailed when Keychain fails so user can retry", async () => {
@@ -534,7 +604,7 @@ describe("account registration vs teardown and setup check", () => {
     expect(state.liveActivityRefreshes).toEqual(["dev_synthetic_1"]);
   });
 
-  it("drops Keychain writes and Live Activity sync and best-effort unregisters when sign-out happens while POST /api/devices is pending", async () => {
+  it("writes nothing to Keychain, skips Live Activity sync, and sends no DELETE when sign-out happens while POST /api/devices is pending", async () => {
     let resolveRegister!: (value: { device: { id: string } }) => void;
     state.registerDeviceHandler = () =>
       new Promise((resolve) => {
@@ -552,14 +622,14 @@ describe("account registration vs teardown and setup check", () => {
     const committed = await pendingReg;
 
     expect(committed).toBe(false);
-    // Must NOT write Keychain keys or start Live Activity sync or flush responses.
+    // Must NOT write Keychain keys, start Live Activity sync, flush responses, or send DELETE.
     expect(state.secureStore.has(EXPO_TOKEN_KEY)).toBe(false);
     expect(state.secureStore.has(DEVICE_ID_KEY)).toBe(false);
     expect(state.secureStore.has(APNS_TOKEN_KEY)).toBe(false);
     expect(state.liveActivityRefreshes).toEqual([]);
     expect(state.calls).not.toContain("flushInteractionResponses");
-    // Must best-effort unregister the orphaned device token.
-    expect(state.unregisterDeviceCalls).toEqual([{ expoPushToken: state.expoPushToken }]);
+    expect(state.unregisterDeviceCalls).toEqual([]);
+    expect(state.calls).not.toContain("api.unregisterDevice");
   });
 
   it("isDeviceSetUp rethrows Keychain read errors on a physical device instead of reporting unregistered", async () => {
