@@ -1,486 +1,409 @@
 import type { InboxNotificationDetailDto } from "@hark/contracts";
-import * as Device from "expo-device";
-import { Redirect, Stack, useLocalSearchParams, useRouter } from "expo-router";
-import { StatusBar } from "expo-status-bar";
-import { SymbolView } from "expo-symbols";
-import { useCallback, useEffect, useState } from "react";
 import {
-  ActivityIndicator,
-  Alert,
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  Text,
-  View,
-} from "react-native";
+  Redirect,
+  Stack,
+  useIsFocused,
+  useIsPreview,
+  useLocalSearchParams,
+  useRouter,
+} from "expo-router";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { StyleSheet, View } from "react-native";
 import { AppIcon } from "../../../../src/components/app-icon";
+import { BodyText } from "../../../../src/components/inbox/body-text";
 import { api, classifyNotificationDetailFailure } from "../../../../src/lib/api";
+import { changeUnreadCount } from "../../../../src/lib/app-directory";
 import { useSession } from "../../../../src/lib/auth";
-import { linkifyBody, openBodyLink, openTopLevelDestination } from "../../../../src/lib/inbox-body";
-import { previewNotificationDetail } from "../../../../src/lib/project-preview";
-import { colors, fonts, tightTracking } from "../../../../src/lib/theme";
+import { formatDateTime } from "../../../../src/lib/dates";
+import { alertFailure } from "../../../../src/lib/haptics";
+import { openTopLevelDestination } from "../../../../src/lib/inbox-body";
+import { getInboxCacheGeneration } from "../../../../src/lib/inbox-cache";
+import { isSimulatorPreview, previewNotificationDetail } from "../../../../src/lib/inbox-preview";
+import {
+  createRefreshSequence,
+  runGenerationAwareRefresh,
+} from "../../../../src/lib/inbox-refresh";
+import { openWebApp } from "../../../../src/lib/navigation";
+import {
+  appDestinationLabel,
+  distinctProjectName,
+  notificationStatusLabel,
+  openLinkLabel,
+} from "../../../../src/lib/notification-format";
+import {
+  enqueueNotificationReadWrite,
+  recordConfirmedNotificationReadAt,
+} from "../../../../src/lib/notification-read-queue";
+import { spoken } from "../../../../src/ui/a11y";
+import { SourceAvatar } from "../../../../src/ui/avatar";
+import { Button } from "../../../../src/ui/button";
+import {
+  EmptyState,
+  ErrorState,
+  isNetworkError,
+  LoadingState,
+} from "../../../../src/ui/empty-state";
+import {
+  ActionRow,
+  Cell,
+  LabeledRow,
+  List,
+  Section,
+  useStackedRows,
+} from "../../../../src/ui/list";
+import { Text } from "../../../../src/ui/text";
+import { metrics, space } from "../../../../src/ui/tokens";
 
+const NO_TITLE = { title: "" };
+
+type Failure = "not_found" | "network" | "other";
+
+/**
+ * One notification, read like a message: who sent it and when, the title, the
+ * body with tappable links, then what it opens (its web app or link) and the
+ * delivery details. Opening it marks it read (except while previewed), and all
+ * read/unread writes run through the app-level serializer so Mark as Unread +
+ * immediate Back still reaches the server and failures roll back to the last
+ * confirmed server value.
+ */
 export default function NotificationDetailScreen() {
   const { data: session, isPending: sessionPending } = useSession();
+  const signedIn = Boolean(session || isSimulatorPreview);
   const router = useRouter();
+  const previewed = useIsPreview();
+  // A touch-and-hold preview also prefetches this screen as a hidden,
+  // unfocused route; only the screen people actually opened marks read.
+  const focused = useIsFocused();
+  // At accessibility sizes the 680-pt column leaves about 30 characters a
+  // line on iPad, so the text uses the full width (as the Inbox does).
+  const wide = useStackedRows();
   const params = useLocalSearchParams<{ id: string }>();
   const compositeId = typeof params.id === "string" ? params.id : "";
-  const simulatorPreview = __DEV__ && !Device.isDevice;
 
   const [notification, setNotification] = useState<InboxNotificationDetailDto | null>(null);
   const [loading, setLoading] = useState(true);
-  const [notFound, setNotFound] = useState(false);
-  const [loadError, setLoadError] = useState(false);
-  const [togglingRead, setTogglingRead] = useState(false);
+  const [failure, setFailure] = useState<Failure | null>(null);
+
+  // Opening marks read once per notification & generation; toggling it back to
+  // unread here must stick. Keyed by generation + ID: a deep link can reuse
+  // this screen for another notification.
+  const markedOnOpen = useRef<string | null>(null);
+  // A copy prefetched by a touch-and-hold preview loads while hidden and is
+  // the screen a later tap opens; by then its read state may have changed
+  // (the row's own Mark as Unread), so it reloads when it comes into view.
+  const focusedRef = useRef(focused);
+  focusedRef.current = focused;
+  const loadedHidden = useRef(false);
+  const mounted = useRef(true);
+  const readyRef = useRef(signedIn);
+  readyRef.current = signedIn;
+  const refreshSequence = useRef(createRefreshSequence()).current;
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   const load = useCallback(async () => {
-    if (simulatorPreview) {
-      setNotification(previewNotificationDetail(compositeId));
+    if (!compositeId) {
+      setNotification(null);
+      setFailure("not_found");
       setLoading(false);
       return;
     }
     setLoading(true);
-    setLoadError(false);
+    setFailure(null);
     try {
-      const result = await api.getInboxNotification(compositeId);
-      setNotification(result.notification);
-      // Mark read only after the full content actually loaded.
-      if (result.notification.readAt === null) {
-        try {
-          const marked = await api.markNotificationRead(compositeId);
-          setNotification({ ...result.notification, readAt: marked.readAt });
-        } catch {
-          // Unread state stays; the next open retries.
-        }
+      const outcome = await runGenerationAwareRefresh({
+        sequence: refreshSequence,
+        getGeneration: getInboxCacheGeneration,
+        isActive: () => mounted.current && readyRef.current,
+        fetch: async () => {
+          if (isSimulatorPreview) {
+            return previewNotificationDetail(compositeId);
+          }
+          const result = await api.getInboxNotification(compositeId);
+          return result.notification;
+        },
+        apply: (next, _generation, checkStatus) => {
+          if (checkStatus() !== "apply" || !mounted.current) return false;
+          loadedHidden.current = !focusedRef.current;
+          recordConfirmedNotificationReadAt(next.id, next.readAt);
+          setNotification(next);
+          setFailure(null);
+          return true;
+        },
+      });
+      if (mounted.current && outcome === "applied") {
+        setLoading(false);
       }
     } catch (error) {
-      const failure = classifyNotificationDetailFailure(error);
-      if (failure === "not_found") {
+      if (!mounted.current || !readyRef.current) return;
+      const kind = classifyNotificationDetailFailure(error);
+      if (kind === "not_found") {
         // A modern server confirmed the notification is gone.
-        setNotFound(true);
-      } else if (failure === "unsupported_server") {
+        setFailure("not_found");
+      } else if (kind === "unsupported_server") {
         // Old or self-hosted servers have no detail route; a push tap lands
-        // here anyway, so return to the legacy inbox instead of a dead end.
+        // here anyway, so return to the Inbox instead of a dead end.
         router.replace("/inbox");
         return;
       } else {
-        setLoadError(true);
+        setFailure(isNetworkError(error) ? "network" : "other");
       }
-    } finally {
       setLoading(false);
     }
-  }, [compositeId, router, simulatorPreview]);
+  }, [compositeId, refreshSequence, router]);
 
   useEffect(() => {
-    if (!session && !simulatorPreview) return;
+    if (!signedIn) return;
+    // Never show the previous notification while another one loads.
+    setNotification((current) => (current && current.id !== compositeId ? null : current));
     void load();
-  }, [load, session, simulatorPreview]);
+  }, [compositeId, load, signedIn]);
 
-  const toggleRead = async () => {
-    if (!notification || togglingRead) return;
-    setTogglingRead(true);
-    try {
-      if (notification.readAt === null) {
-        const marked = simulatorPreview
-          ? { readAt: new Date().toISOString() }
-          : await api.markNotificationRead(notification.id);
-        setNotification({ ...notification, readAt: marked.readAt });
-      } else {
-        if (!simulatorPreview) await api.markNotificationUnread(notification.id);
-        setNotification({ ...notification, readAt: null });
-      }
-    } catch (error) {
-      Alert.alert("Could not update", error instanceof Error ? error.message : "Please try again.");
-    } finally {
-      setTogglingRead(false);
-    }
+  useEffect(() => {
+    if (!signedIn || !focused || previewed || !loadedHidden.current) return;
+    loadedHidden.current = false;
+    void load();
+  }, [focused, load, previewed, signedIn]);
+
+  // Mark read only after the full content loaded, and never while the screen
+  // is a touch-and-hold preview or its prefetched copy (it may never be
+  // opened). Serialized through the app-level read queue so an explicit
+  // "Mark as Unread" + immediate Back still runs on the server and wins.
+  const unreadOnArrival = notification?.id === compositeId && notification.readAt === null;
+  useLayoutEffect(() => {
+    const generation = getInboxCacheGeneration();
+    const openKey = `${generation}:${compositeId}`;
+    if (previewed || !focused || !unreadOnArrival || markedOnOpen.current === openKey) return;
+    if (isSimulatorPreview) return;
+    markedOnOpen.current = openKey;
+    const targetId = compositeId;
+    const sameNotification = (current: InboxNotificationDetailDto | null) =>
+      current !== null && current.id === targetId;
+    setNotification((current) =>
+      sameNotification(current) && current
+        ? { ...current, readAt: new Date().toISOString() }
+        : current,
+    );
+    void enqueueNotificationReadWrite(targetId, {
+      initialConfirmedReadAt: null,
+      isMounted: () => mounted.current && readyRef.current,
+      write: async () => (await changeUnreadCount(-1, api.markNotificationRead(targetId))).readAt,
+      onLatestSuccess: (settledReadAt) => {
+        setNotification((current) =>
+          sameNotification(current) && current ? { ...current, readAt: settledReadAt } : current,
+        );
+      },
+      onLatestError: (_error, lastConfirmedReadAt) => {
+        // Roll back to the last confirmed server value (never a loop retry).
+        setNotification((current) =>
+          sameNotification(current) && current
+            ? { ...current, readAt: lastConfirmedReadAt }
+            : current,
+        );
+      },
+    });
+  }, [compositeId, focused, previewed, unreadOnArrival]);
+
+  const toggleRead = () => {
+    if (!notification) return;
+    const generation = getInboxCacheGeneration();
+    const targetId = notification.id;
+    const markRead = notification.readAt === null;
+    // Whatever happens next is the person's choice, not the automatic mark.
+    markedOnOpen.current = `${generation}:${targetId}`;
+    const optimisticReadAt = markRead ? new Date().toISOString() : null;
+    setNotification((current) =>
+      current && current.id === targetId ? { ...current, readAt: optimisticReadAt } : current,
+    );
+    void enqueueNotificationReadWrite(targetId, {
+      initialConfirmedReadAt: notification.readAt,
+      isMounted: () => mounted.current && readyRef.current,
+      write: async () => {
+        if (markRead) {
+          const marked = isSimulatorPreview
+            ? { readAt: optimisticReadAt ?? new Date().toISOString() }
+            : await changeUnreadCount(-1, api.markNotificationRead(targetId));
+          return marked.readAt;
+        }
+        if (!isSimulatorPreview) {
+          await changeUnreadCount(1, api.markNotificationUnread(targetId));
+        }
+        return null;
+      },
+      onLatestSuccess: (settledReadAt) => {
+        setNotification((current) =>
+          current && current.id === targetId ? { ...current, readAt: settledReadAt } : current,
+        );
+      },
+      onLatestError: (error, lastConfirmedReadAt) => {
+        setNotification((current) =>
+          current && current.id === targetId
+            ? { ...current, readAt: lastConfirmedReadAt }
+            : current,
+        );
+        alertFailure("Couldn’t Update Notification", error);
+      },
+    });
   };
 
-  if (!sessionPending && !session && !simulatorPreview) return <Redirect href="/" />;
+  if (!sessionPending && !signedIn) return <Redirect href="/" />;
+
+  const read = notification?.readAt != null;
 
   return (
-    <View style={styles.container}>
-      <StatusBar style="auto" />
-      {notification ? (
+    <>
+      {/* A preview has no header; its navigation object must not be touched. */}
+      {previewed ? null : <Stack.Screen options={NO_TITLE} />}
+      {/*
+        Present and enabled from the first frame, so it slides in with the
+        push instead of changing after it. While loading it reads "Mark as
+        Unread" (opening a notification marks it read) and a tap does nothing.
+      */}
+      {previewed ? null : (
         <Stack.Toolbar placement="right">
-          <Stack.Toolbar.Button
-            accessibilityLabel={notification.readAt ? "Mark unread" : "Mark read"}
-            disabled={togglingRead}
-            icon={notification.readAt ? "envelope.badge" : "envelope.open"}
-            onPress={() => void toggleRead()}
-          />
+          <Stack.Toolbar.Button hidden={!notification && !loading} onPress={() => toggleRead()}>
+            {notification && !read ? "Mark as Read" : "Mark as Unread"}
+          </Stack.Toolbar.Button>
         </Stack.Toolbar>
-      ) : null}
+      )}
+      <List reading={!wide}>
+        {notification ? (
+          <NotificationContent notification={notification} />
+        ) : loading ? (
+          <LoadingState />
+        ) : failure === "not_found" ? (
+          <EmptyState
+            message="It was removed or it expired."
+            symbol="tray"
+            title="Notification Unavailable"
+          />
+        ) : (
+          <ErrorState
+            network={failure === "network"}
+            onRetry={() => void load()}
+            title="Couldn’t Load Notification"
+          />
+        )}
+      </List>
+    </>
+  );
+}
 
-      {loading ? (
-        <ActivityIndicator color={colors.accent} style={styles.loading} />
-      ) : notFound ? (
-        <ScrollView contentInsetAdjustmentBehavior="automatic">
-          <Text style={styles.missing}>This notification is no longer available.</Text>
-        </ScrollView>
-      ) : loadError || !notification ? (
-        <ScrollView contentInsetAdjustmentBehavior="automatic">
-          <View style={styles.errorGroup}>
-            <Text style={styles.missing}>Couldn’t load this notification.</Text>
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => void load()}
-              style={({ pressed }) => [styles.retryButton, pressed && styles.iconButtonPressed]}
-            >
-              <Text style={styles.retryText}>Try again</Text>
-            </Pressable>
-          </View>
-        </ScrollView>
-      ) : (
-        <ScrollView
-          contentContainerStyle={styles.scroll}
-          contentInsetAdjustmentBehavior="automatic"
-          showsVerticalScrollIndicator={false}
-        >
-          <Text selectable style={styles.title}>
-            {notification.title}
+function NotificationContent({ notification }: { notification: InboxNotificationDetailDto }) {
+  const { app, url } = notification;
+  const received = formatDateTime(notification.createdAt);
+  const projectName = distinctProjectName(notification.projectName, notification.sourceName);
+  return (
+    <>
+      <View
+        accessibilityLabel={spoken(
+          projectName ? `${notification.sourceName}, ${projectName}` : notification.sourceName,
+          received,
+        )}
+        accessible
+        style={styles.source}
+      >
+        <SourceAvatar name={notification.sourceName} size={32} url={notification.sourceImageUrl} />
+        <View style={styles.sourceCopy}>
+          <Text color="secondaryLabel" variant="subheadline">
+            <Text variant="subheadline" weight="600">
+              {notification.sourceName}
+            </Text>
+            {/* A no-break space: a wrapped line never starts with the "·". */}
+            {projectName ? `\u00A0· ${projectName}` : ""}
           </Text>
-          <View style={styles.metaBlock}>
-            <MetaRow label="From" value={notification.sourceName} />
-            {notification.projectName ? (
-              <MetaRow label="Project" value={notification.projectName} />
-            ) : null}
-            <MetaRow label="Received" value={formatFullTime(notification.createdAt)} />
-            {notification.status ? (
-              <MetaRow label="Status" value={statusLabel(notification.status)} />
-            ) : null}
-            <MetaRow label="State" value={notification.readAt ? "Read" : "Unread"} />
-          </View>
+          <Text color="tertiaryLabel" variant="footnote">
+            {received}
+          </Text>
+        </View>
+      </View>
+      <Text accessibilityRole="header" selectable style={styles.title} variant="title2">
+        {notification.title}
+      </Text>
+      {notification.body ? <BodyText body={notification.body} /> : null}
 
-          <BodyText body={notification.body} />
-
-          {notification.app ? (
-            <View style={styles.appCard}>
-              <View style={styles.appIdentity}>
-                <AppIcon
-                  iconUrl={notification.app.iconUrl}
-                  name={notification.app.name}
-                  size={44}
-                />
-                <View style={styles.appCopy}>
-                  <Text style={styles.appName}>{notification.app.name}</Text>
-                  <Text numberOfLines={1} style={styles.appHost}>
-                    {appDestinationLabel(notification.app.origin, notification.url)}
-                  </Text>
-                </View>
-              </View>
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => {
-                  if (!notification.app) return;
-                  router.push({
-                    pathname: "/web/[id]",
-                    params: {
-                      id: notification.app.id,
-                      ...(notification.url ? { url: notification.url } : {}),
-                    },
-                  });
-                }}
-                style={({ pressed }) => [styles.appButton, pressed && styles.openButtonPressed]}
-              >
-                <Text style={styles.openButtonText}>Open app</Text>
-              </Pressable>
-              <View style={styles.appNote}>
-                <View style={styles.appNoteDot} />
-                <Text style={styles.appNoteText}>Signs you in with SHark. No password needed.</Text>
+      {app ? (
+        <Section footer="Signs you in with SHark. No password needed.">
+          <Cell style={styles.appCell}>
+            <View
+              accessibilityLabel={spoken(app.name, appDestinationLabel(app.origin, url))}
+              accessible
+              style={styles.appIdentity}
+            >
+              <AppIcon iconUrl={app.iconUrl} name={app.name} size={44} />
+              <View style={styles.appCopy}>
+                <Text variant="headline">{app.name}</Text>
+                <Text color="secondaryLabel" variant="footnote">
+                  {appDestinationLabel(app.origin, url)}
+                </Text>
               </View>
             </View>
-          ) : notification.url ? (
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => {
-                if (notification.url) void openTopLevelDestination(notification.url);
-              }}
-              style={({ pressed }) => [styles.openButton, pressed && styles.openButtonPressed]}
-            >
-              <SymbolView
-                name="arrow.up.right"
-                size={14}
-                tintColor={colors.accentForeground}
-                weight="semibold"
-              />
-              <Text style={styles.openButtonText}>Open link</Text>
-            </Pressable>
-          ) : null}
-        </ScrollView>
-      )}
-    </View>
+            <Button
+              accessibilityHint="Opens the app signed in with SHark"
+              onPress={() => openWebApp(app.id, url ?? undefined)}
+              size="large"
+              title={`Open ${app.name}`}
+              variant="prominent"
+            />
+          </Cell>
+        </Section>
+      ) : url ? (
+        // A row, not a bordered button: the button's fill disappears on the
+        // grouped background.
+        <Section>
+          <ActionRow
+            accessibilityHint="Opens in Safari or the app it belongs to"
+            onPress={() => void openTopLevelDestination(url)}
+            symbol="arrow.up.right.square"
+            title={openLinkLabel(url)}
+          />
+        </Section>
+      ) : null}
+
+      <Section title="Details">
+        <LabeledRow label="Received" selectable value={received} />
+        {notification.status ? (
+          <LabeledRow label="Delivery" value={notificationStatusLabel(notification.status)} />
+        ) : null}
+        <LabeledRow label="State" value={notification.readAt ? "Read" : "Unread"} />
+      </Section>
+    </>
   );
-}
-
-/** Host plus path of the page an app notification opens, e.g. `app.example.com/builds/185`. */
-function appDestinationLabel(origin: string, url: string | null): string {
-  try {
-    const target = new URL(url && new URL(url).origin === origin ? url : origin);
-    const path = target.pathname === "/" ? "" : target.pathname;
-    return `${target.host}${path}`;
-  } catch {
-    return origin;
-  }
-}
-
-/**
- * Selectable plaintext body with safe URL linkification. No HTML, no
- * WebView, no remote previews; links are revalidated again on tap.
- */
-function BodyText({ body }: { body: string }) {
-  const segments = linkifyBody(body);
-  // Character offsets make stable keys even when segment text repeats.
-  let offset = 0;
-  const keyed = segments.map((segment) => {
-    const key = `at-${offset}`;
-    offset += segment.text.length;
-    return { ...segment, key };
-  });
-  return (
-    <Text selectable style={styles.body}>
-      {keyed.map((segment) =>
-        segment.url ? (
-          <Text
-            key={segment.key}
-            onPress={() => {
-              if (segment.url) void openBodyLink(segment.url);
-            }}
-            style={styles.bodyLink}
-          >
-            {segment.text}
-          </Text>
-        ) : (
-          <Text key={segment.key}>{segment.text}</Text>
-        ),
-      )}
-    </Text>
-  );
-}
-
-function MetaRow({ label, value }: { label: string; value: string }) {
-  return (
-    <View style={styles.metaRow}>
-      <Text style={styles.metaLabel}>{label}</Text>
-      <Text selectable style={styles.metaValue}>
-        {value}
-      </Text>
-    </View>
-  );
-}
-
-function statusLabel(status: string): string {
-  switch (status) {
-    case "accepted":
-      return "Delivered";
-    case "partial":
-      return "Partially delivered";
-    case "no_devices":
-      return "No devices";
-    case "failed":
-      return "Failed";
-    case "withdrawn":
-    case "withdraw_partial":
-      return "Withdrawn";
-    default:
-      return status;
-  }
-}
-
-function formatFullTime(value: string): string {
-  const date = new Date(value);
-  return date.toLocaleString([], {
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-  });
 }
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: colors.paper,
-  },
-  header: {
-    minHeight: 56,
+  source: {
     flexDirection: "row",
     alignItems: "center",
-    paddingHorizontal: 12,
+    gap: space.s,
+    marginTop: space.xs,
   },
-  headerSpacer: {
+  sourceCopy: {
+    minWidth: 0,
     flex: 1,
-  },
-  iconButton: {
-    width: 44,
-    height: 44,
-    alignItems: "center",
-    justifyContent: "center",
-    borderRadius: 22,
-  },
-  iconButtonPressed: {
-    backgroundColor: colors.surface,
-    transform: [{ scale: 0.96 }],
-  },
-  loading: {
-    paddingVertical: 40,
-  },
-  missing: {
-    paddingHorizontal: 24,
-    paddingVertical: 24,
-    color: colors.soft,
-    fontFamily: fonts.regular,
-    fontSize: 14,
-    letterSpacing: tightTracking(14),
-  },
-  errorGroup: {
-    alignItems: "flex-start",
-  },
-  retryButton: {
-    minHeight: 40,
-    alignItems: "center",
-    justifyContent: "center",
-    marginLeft: 24,
-    paddingHorizontal: 16,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.line,
-    borderRadius: 20,
-    backgroundColor: colors.surface,
-  },
-  retryText: {
-    color: colors.accent,
-    fontFamily: fonts.medium,
-    fontSize: 13,
-    letterSpacing: tightTracking(13),
-  },
-  scroll: {
-    paddingHorizontal: 24,
-    paddingBottom: 64,
   },
   title: {
-    color: colors.ink,
-    fontFamily: fonts.semibold,
-    fontSize: 20,
-    lineHeight: 26,
-    letterSpacing: tightTracking(20),
+    marginTop: space.l,
   },
-  metaBlock: {
-    gap: 6,
-    marginTop: 14,
-    paddingVertical: 12,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: colors.line,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: colors.line,
-  },
-  metaRow: {
-    flexDirection: "row",
-    gap: 12,
-  },
-  metaLabel: {
-    width: 72,
-    color: colors.soft,
-    fontFamily: fonts.regular,
-    fontSize: 13,
-    lineHeight: 18,
-    letterSpacing: tightTracking(13),
-  },
-  metaValue: {
-    flex: 1,
-    color: colors.muted,
-    fontFamily: fonts.medium,
-    fontSize: 13,
-    lineHeight: 18,
-    letterSpacing: tightTracking(13),
-  },
-  body: {
-    marginTop: 16,
-    color: colors.ink,
-    fontFamily: fonts.regular,
-    fontSize: 15,
-    lineHeight: 23,
-    letterSpacing: tightTracking(15),
-  },
-  bodyLink: {
-    color: colors.accent,
-    textDecorationLine: "underline",
-  },
-  openButton: {
-    minHeight: 44,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 7,
-    marginTop: 24,
-    borderRadius: 22,
-    backgroundColor: colors.accent,
-  },
-  openButtonPressed: {
-    backgroundColor: colors.accentPressed,
-    transform: [{ scale: 0.98 }],
-  },
-  appCard: {
-    gap: 14,
-    marginTop: 24,
-    padding: 14,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.line,
-    borderRadius: 18,
-    backgroundColor: colors.surface,
+  appCell: {
+    flexDirection: "column",
+    alignItems: "stretch",
+    gap: space.m,
+    paddingVertical: space.m,
   },
   appIdentity: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 12,
+    gap: metrics.rowAccessoryGap,
   },
   appCopy: {
     minWidth: 0,
     flex: 1,
     gap: 2,
-  },
-  appName: {
-    color: colors.ink,
-    fontFamily: fonts.semibold,
-    fontSize: 15,
-    lineHeight: 20,
-    letterSpacing: tightTracking(15),
-  },
-  appHost: {
-    color: colors.muted,
-    fontFamily: fonts.regular,
-    fontSize: 12,
-    lineHeight: 16,
-    letterSpacing: tightTracking(12),
-  },
-  appButton: {
-    minHeight: 44,
-    alignItems: "center",
-    justifyContent: "center",
-    borderRadius: 22,
-    backgroundColor: colors.accent,
-  },
-  appNote: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 6,
-  },
-  appNoteDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
-    backgroundColor: colors.accent,
-  },
-  appNoteText: {
-    color: colors.muted,
-    fontFamily: fonts.regular,
-    fontSize: 12,
-    letterSpacing: tightTracking(12),
-  },
-  openButtonText: {
-    color: colors.accentForeground,
-    fontFamily: fonts.medium,
-    fontSize: 14,
-    letterSpacing: tightTracking(14),
   },
 });

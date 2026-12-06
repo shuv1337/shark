@@ -96,6 +96,8 @@ describe("Liquid Glass design tokens", () => {
       expect(contrastRatio(active.tertiaryLabel, active.background)).toBeGreaterThanOrEqual(4.5);
       expect(contrastRatio(active.accent, active.cell)).toBeGreaterThanOrEqual(4.5);
       expect(contrastRatio(active.accent, active.background)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(active.danger, active.cell)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(active.danger, active.background)).toBeGreaterThanOrEqual(4.5);
       expect(contrastRatio(active.onAccent, active.accent)).toBeGreaterThanOrEqual(4.5);
     }
   });

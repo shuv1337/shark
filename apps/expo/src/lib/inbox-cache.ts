@@ -16,6 +16,10 @@ import {
   saveAnswerBeforeSending,
   visitQueuedAnswers,
 } from "./interactions";
+import {
+  bindNotificationReadQueueGeneration,
+  resetNotificationReadQueue,
+} from "./notification-read-queue";
 
 /**
  * Per-user in-memory inbox cache: hands a request from the Inbox to the Reply
@@ -98,6 +102,8 @@ let activeUserId: string | null = null;
 let cacheGeneration = 0;
 let pendingNotify = false;
 
+bindNotificationReadQueueGeneration(() => cacheGeneration);
+
 function notify() {
   pendingNotify = false;
   for (const listener of listeners) listener();
@@ -131,6 +137,7 @@ export function getInboxCacheGeneration(): number {
  */
 export function resetInboxCache(options?: { notify?: boolean }): void {
   cacheGeneration += 1;
+  resetNotificationReadQueue();
   interactions.clear();
   queuedAnswers.clear();
   attemptMeta.clear();

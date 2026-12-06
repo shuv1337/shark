@@ -1,151 +1,107 @@
-import { StatusBar } from "expo-status-bar";
-import { useEffect } from "react";
-import { Image, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Redirect, Stack } from "expo-router";
+import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
+import { StyleSheet, View } from "react-native";
+import { BodyText } from "../../../src/components/inbox/body-text";
+import { useSession } from "../../../src/lib/auth";
+import { formatDateTime } from "../../../src/lib/dates";
+import { getInboxCacheGeneration } from "../../../src/lib/inbox-cache";
+import { isSimulatorPreview, previewViewer } from "../../../src/lib/inbox-preview";
 import {
   clearNotificationDetail,
   getNotificationDetail,
+  type NotificationDetail,
+  subscribeNotificationDetail,
 } from "../../../src/lib/notification-detail";
-import { colors, fonts, tightTracking } from "../../../src/lib/theme";
+import { spoken } from "../../../src/ui/a11y";
+import { SourceAvatar } from "../../../src/ui/avatar";
+import { EmptyState } from "../../../src/ui/empty-state";
+import { LabeledRow, List, Section, useStackedRows } from "../../../src/ui/list";
+import { Text } from "../../../src/ui/text";
+import { space } from "../../../src/ui/tokens";
 
+/**
+ * Fallback notification-tap landing when a tapped push carries no durable
+ * `inboxId`. Subscribes to the user/generation-scoped detail store so warm
+ * taps update in place without leaking across accounts.
+ */
 export default function NotificationDetailScreen() {
-  const detail = getNotificationDetail();
+  const { data: session, isPending: sessionPending } = useSession();
+  const activeUserId = session?.user.id ?? (isSimulatorPreview ? previewViewer.userId : null);
+  const signedIn = Boolean(activeUserId);
+  const wide = useStackedRows();
+  const getScopedDetail = useCallback(
+    () =>
+      getNotificationDetail({
+        userId: activeUserId,
+        generation: getInboxCacheGeneration(),
+      }),
+    [activeUserId],
+  );
+  const detail = useSyncExternalStore(subscribeNotificationDetail, getScopedDetail);
+  const shownDetailRef = useRef<NotificationDetail | null>(null);
+  shownDetailRef.current = detail;
 
-  useEffect(() => () => clearNotificationDetail(), []);
+  useEffect(() => () => clearNotificationDetail(shownDetailRef.current), []);
+
+  if (!sessionPending && !signedIn) return <Redirect href="/" />;
+
+  const sourceName = detail?.sourceName ?? "SHark";
+  const received = detail ? formatDateTime(detail.receivedAt) : "";
 
   return (
-    <View style={styles.screen}>
-      <StatusBar style="auto" />
-      {detail ? (
-        <ScrollView
-          contentContainerStyle={styles.content}
-          contentInsetAdjustmentBehavior="automatic"
-        >
-          <View style={styles.sourceRow}>
-            {detail.avatarUrl ? (
-              <Image source={{ uri: detail.avatarUrl }} style={styles.avatar} />
-            ) : (
-              <View style={styles.avatarFallback}>
-                <Text style={styles.avatarFallbackText}>
-                  {(detail.sourceName ?? detail.title).slice(0, 1).toUpperCase()}
+    <>
+      <Stack.Screen options={{ title: "Notification" }} />
+      <List reading={!wide}>
+        {detail ? (
+          <>
+            <View
+              accessibilityLabel={spoken(sourceName, received)}
+              accessible
+              style={styles.source}
+            >
+              <SourceAvatar name={sourceName} size={32} url={detail.avatarUrl} />
+              <View style={styles.sourceCopy}>
+                <Text variant="subheadline" weight="600">
+                  {sourceName}
+                </Text>
+                <Text color="tertiaryLabel" variant="footnote">
+                  {received}
                 </Text>
               </View>
-            )}
-            <View style={styles.sourceCopy}>
-              <Text style={styles.source}>{detail.sourceName ?? "SHark"}</Text>
-              <Text style={styles.time}>
-                {new Date(detail.receivedAt).toLocaleString([], {
-                  hour: "numeric",
-                  minute: "2-digit",
-                  month: "short",
-                  day: "numeric",
-                })}
-              </Text>
             </View>
-          </View>
-          <Text selectable style={styles.title}>
-            {detail.title}
-          </Text>
-          <Text selectable style={styles.body}>
-            {detail.body}
-          </Text>
-        </ScrollView>
-      ) : (
-        <View style={styles.missing}>
-          <Text style={styles.missingTitle}>Notification unavailable</Text>
-          <Text style={styles.missingBody}>
-            Return to Recent Activity to view delivered events.
-          </Text>
-        </View>
-      )}
-    </View>
+            <Text accessibilityRole="header" selectable style={styles.title} variant="title2">
+              {detail.title}
+            </Text>
+            {detail.body ? <BodyText body={detail.body} /> : null}
+            <Section title="Details">
+              <LabeledRow label="From" value={sourceName} />
+              <LabeledRow label="Received" selectable value={received} />
+            </Section>
+          </>
+        ) : (
+          <EmptyState
+            message="Return to All Activity to view delivered events."
+            symbol="tray"
+            title="Notification Unavailable"
+          />
+        )}
+      </List>
+    </>
   );
 }
 
 const styles = StyleSheet.create({
-  screen: { flex: 1, backgroundColor: colors.paper },
-  header: {
-    minHeight: 58,
+  source: {
     flexDirection: "row",
     alignItems: "center",
-    justifyContent: "space-between",
-    paddingHorizontal: 18,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: colors.line,
+    gap: space.s,
+    marginTop: space.xs,
   },
-  back: {
-    width: 36,
-    height: 36,
-    alignItems: "center",
-    justifyContent: "center",
-    borderRadius: 18,
-    backgroundColor: colors.surface,
-  },
-  pressed: { opacity: 0.65 },
-  headerTitle: {
-    color: colors.ink,
-    fontFamily: fonts.semibold,
-    fontSize: 16,
-    letterSpacing: tightTracking(16),
-  },
-  headerSpacer: { width: 36 },
-  content: { paddingHorizontal: 24, paddingTop: 28, paddingBottom: 56 },
-  sourceRow: { flexDirection: "row", alignItems: "center", gap: 11 },
-  avatar: { width: 38, height: 38, borderRadius: 19 },
-  avatarFallback: {
-    width: 38,
-    height: 38,
-    alignItems: "center",
-    justifyContent: "center",
-    borderRadius: 19,
-    backgroundColor: colors.accentSoft,
-  },
-  avatarFallbackText: {
-    color: colors.accent,
-    fontFamily: fonts.semibold,
-    fontSize: 14,
-  },
-  sourceCopy: { gap: 2 },
-  source: {
-    color: colors.ink,
-    fontFamily: fonts.medium,
-    fontSize: 14,
-    letterSpacing: tightTracking(14),
-  },
-  time: {
-    color: colors.soft,
-    fontFamily: fonts.regular,
-    fontSize: 12,
-    letterSpacing: tightTracking(12),
+  sourceCopy: {
+    minWidth: 0,
+    flex: 1,
   },
   title: {
-    marginTop: 28,
-    color: colors.ink,
-    fontFamily: fonts.semibold,
-    fontSize: 26,
-    lineHeight: 32,
-    letterSpacing: tightTracking(26),
-  },
-  body: {
-    marginTop: 16,
-    color: colors.muted,
-    fontFamily: fonts.regular,
-    fontSize: 17,
-    lineHeight: 27,
-    letterSpacing: tightTracking(17),
-  },
-  missing: { flex: 1, justifyContent: "center", paddingHorizontal: 32 },
-  missingTitle: {
-    color: colors.ink,
-    fontFamily: fonts.semibold,
-    fontSize: 20,
-    textAlign: "center",
-  },
-  missingBody: {
-    marginTop: 8,
-    color: colors.muted,
-    fontFamily: fonts.regular,
-    fontSize: 14,
-    lineHeight: 20,
-    textAlign: "center",
+    marginTop: space.l,
   },
 });

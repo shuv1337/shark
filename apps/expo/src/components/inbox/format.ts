@@ -1,4 +1,4 @@
-import type { InboxActivityKind, InboxProjectSummaryDto } from "@hark/contracts";
+import type { InboxActivityKind, InboxItemDto, InboxProjectSummaryDto } from "@hark/contracts";
 import type { SFSymbol } from "expo-symbols";
 import type { RequestOutcome } from "../../lib/inbox-cache";
 
@@ -77,9 +77,10 @@ export function outcomeLine(outcome: RequestOutcome): {
   }
 }
 
-export function activityKindLabel(kind: InboxActivityKind): string {
+export function activityKindLabel(kind: InboxActivityKind | InboxItemDto["kind"]): string {
   if (kind === "live_activity") return "Live Activity";
   if (kind === "response") return "Response";
+  if (kind === "interaction") return "Interaction";
   return "Notification";
 }
 

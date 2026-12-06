@@ -15,7 +15,8 @@ import { useSession } from "../src/lib/auth";
 import { setHourCycle } from "../src/lib/dates";
 import { readSecure } from "../src/lib/device-storage";
 import { inboxIdFromNotificationData } from "../src/lib/inbox";
-import { flushInboxCacheNotifications } from "../src/lib/inbox-cache";
+import { flushInboxCacheNotifications, getInboxCacheGeneration } from "../src/lib/inbox-cache";
+import { notifyInboxDetailTap } from "../src/lib/inbox-detail-state";
 import { isSimulatorPreview, previewViewer } from "../src/lib/inbox-preview";
 import {
   flushInteractionResponses,
@@ -35,7 +36,11 @@ import {
   setCurrentPath,
   useNavigationForLinks,
 } from "../src/lib/navigation";
-import { setNotificationDetail } from "../src/lib/notification-detail";
+import {
+  clearNotificationDetail,
+  pruneNotificationDetailForScope,
+  setNotificationDetail,
+} from "../src/lib/notification-detail";
 import {
   createNotificationTapGate,
   handleQueueFullActionError,
@@ -164,13 +169,28 @@ export default function RootLayout() {
             return;
           }
           if (inboxId) {
+            const signedIn = Boolean(sessionRef.current) || isSimulatorPreview;
+            if (shouldOpenNotificationDestination("/inbox-detail", signedIn)) {
+              notifyInboxDetailTap(inboxId);
+            }
             openNotificationDestination.current({
               pathname: "/inbox-detail",
               params: { id: inboxId },
             });
             return;
           }
-          setNotificationDetail(detail);
+          const activeUserId =
+            sessionRef.current?.user.id ?? (isSimulatorPreview ? previewViewer.userId : null);
+          if (
+            !activeUserId ||
+            !shouldOpenNotificationDestination("/notification-detail", Boolean(activeUserId))
+          ) {
+            return;
+          }
+          setNotificationDetail(detail, {
+            userId: activeUserId,
+            generation: getInboxCacheGeneration(),
+          });
           openNotificationDestination.current("/notification-detail");
         });
       },
@@ -182,12 +202,17 @@ export default function RootLayout() {
     if (resolvedUserId === undefined) return;
     flushDirectoryNotifications();
     flushInboxCacheNotifications();
+    pruneNotificationDetailForScope({
+      userId: resolvedUserId,
+      generation: getInboxCacheGeneration(),
+    });
     const previous = prevUserId.current;
     prevUserId.current = resolvedUserId;
     // Switching away from a signed-in account (sign-out or direct A->B): close
     // the notification tap gate first so taps during the transition wait instead
     // of being wiped by `leaveAppTo("/")`, then clear user-A routes.
     if (previous && previous !== resolvedUserId) {
+      clearNotificationDetail();
       tapGate.current?.setReady(false);
       leaveAppTo("/");
     }
