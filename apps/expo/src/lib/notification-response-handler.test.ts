@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   createNotificationResponseHandler,
   createNotificationTapGate,
-  sanitizePendingTapDestination,
+  shouldOpenNotificationDestination,
 } from "./notification-response-handler";
 
 function response(actionIdentifier = "expo.modules.notifications.actions.DEFAULT") {
@@ -33,6 +33,19 @@ describe("notification response dispatch", () => {
     expect(handle).toHaveBeenCalledTimes(1);
   });
 
+  it("dedupes navigating actions by notification id + date + actionIdentifier", async () => {
+    const handle = vi.fn(async () => {});
+    const dispatch = createNotificationResponseHandler(handle);
+
+    await dispatch(response("HARK_ESCALATE"));
+    await dispatch(response("HARK_ESCALATE"));
+    expect(handle).toHaveBeenCalledTimes(1);
+
+    // A different navigating action on the same notification is not coalesced with HARK_ESCALATE.
+    await dispatch(response("expo.modules.notifications.actions.DEFAULT"));
+    expect(handle).toHaveBeenCalledTimes(2);
+  });
+
   it("allows a later intentional tap on the same notification", async () => {
     let clock = 0;
     const handle = vi.fn(async () => {});
@@ -46,9 +59,11 @@ describe("notification response dispatch", () => {
   it("leaves inline responses to the durable reply queue", async () => {
     const handle = vi.fn(async () => {});
     const dispatch = createNotificationResponseHandler(handle);
-    await dispatch(response("HARK_REPLY"));
-    await dispatch(response("HARK_REPLY"));
-    expect(handle).toHaveBeenCalledTimes(2);
+    for (const action of ["HARK_REPLY", "HARK_APPROVE", "HARK_DENY"]) {
+      await dispatch(response(action));
+      await dispatch(response(action));
+    }
+    expect(handle).toHaveBeenCalledTimes(6);
   });
 
   it("does not suppress retry after failed local handling", async () => {
@@ -121,33 +136,55 @@ describe("cold-launch notification tap gate", () => {
     expect(clearLast).toHaveBeenCalledTimes(1);
   });
 
+  it("dedupes HARK_ESCALATE in both live-first and launch-first delivery orders", async () => {
+    // Live-first, then launch replay while unready.
+    const clearLiveFirst = vi.fn(async () => {});
+    const handleLiveFirst = vi.fn(async () => {});
+    const liveFirstGate = createNotificationTapGate({
+      handle: handleLiveFirst,
+      clearLastNotificationResponse: clearLiveFirst,
+    });
+    liveFirstGate.receiveLive(response("HARK_ESCALATE"));
+    liveFirstGate.receiveLaunch(response("HARK_ESCALATE"));
+    await Promise.resolve();
+    expect(handleLiveFirst).not.toHaveBeenCalled();
+    liveFirstGate.setReady(true);
+    await vi.waitFor(() => expect(clearLiveFirst).toHaveBeenCalledTimes(1));
+    expect(handleLiveFirst).toHaveBeenCalledTimes(1);
+
+    // Launch-first, then duplicate live delivery after ready.
+    const clearLaunchFirst = vi.fn(async () => {});
+    const handleLaunchFirst = vi.fn(async () => {});
+    const launchFirstGate = createNotificationTapGate({
+      handle: handleLaunchFirst,
+      clearLastNotificationResponse: clearLaunchFirst,
+    });
+    launchFirstGate.receiveLaunch(response("HARK_ESCALATE"));
+    await Promise.resolve();
+    expect(handleLaunchFirst).not.toHaveBeenCalled();
+    launchFirstGate.setReady(true);
+    await vi.waitFor(() => expect(clearLaunchFirst).toHaveBeenCalledTimes(1));
+    launchFirstGate.receiveLive(response("HARK_ESCALATE"));
+    await Promise.resolve();
+    expect(handleLaunchFirst).toHaveBeenCalledTimes(1);
+  });
+
   it("executes non-navigating inline actions immediately without waiting for UI readiness", async () => {
     const handle = vi.fn(async () => {});
     const gate = createNotificationTapGate({ handle });
     gate.receiveLive(response("HARK_REPLY"));
-    await vi.waitFor(() => expect(handle).toHaveBeenCalledTimes(1));
+    gate.receiveLive(response("HARK_APPROVE"));
+    gate.receiveLive(response("HARK_DENY"));
+    await vi.waitFor(() => expect(handle).toHaveBeenCalledTimes(3));
   });
-});
 
-describe("signed-out cold tap destination sanitization", () => {
-  it("accepts safe in-app destinations and rejects unsafe or external paths", () => {
-    expect(sanitizePendingTapDestination("/inbox-detail?id=ibox%3Aevent%3A1")).toBe(
-      "/inbox-detail?id=ibox%3Aevent%3A1",
+  it("drops signed-out notification taps without navigating (while still allowing team invites)", () => {
+    expect(shouldOpenNotificationDestination("/inbox-detail?id=ibox%3Aevent%3A1", false)).toBe(
+      false,
     );
-    expect(sanitizePendingTapDestination("/web/app_1?url=https%3A%2F%2Fapp.test")).toBe(
-      "/web/app_1?url=https%3A%2F%2Fapp.test",
-    );
-    expect(sanitizePendingTapDestination("/pages/page_1?intent=escalate")).toBe(
-      "/pages/page_1?intent=escalate",
-    );
-    expect(sanitizePendingTapDestination("/oncall?team=team_1")).toBe("/oncall?team=team_1");
-
-    expect(sanitizePendingTapDestination("https://evil.test/phish")).toBeNull();
-    expect(sanitizePendingTapDestination("//evil.test/phish")).toBeNull();
-    expect(sanitizePendingTapDestination("/web/../settings")).toBeNull();
-    expect(sanitizePendingTapDestination("/settings")).toBeNull();
-    expect(sanitizePendingTapDestination("/home")).toBeNull();
-    expect(sanitizePendingTapDestination("/")).toBeNull();
-    expect(sanitizePendingTapDestination(null)).toBeNull();
+    expect(shouldOpenNotificationDestination("/pages/page_1?intent=escalate", false)).toBe(false);
+    expect(shouldOpenNotificationDestination("/web/app_1", false)).toBe(false);
+    expect(shouldOpenNotificationDestination("/join/abc123", false)).toBe(true);
+    expect(shouldOpenNotificationDestination("/inbox-detail?id=ibox%3Aevent%3A1", true)).toBe(true);
   });
 });

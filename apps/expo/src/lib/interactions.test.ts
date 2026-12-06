@@ -99,6 +99,10 @@ import {
   registerInteractionCategories,
   setNotificationNavigation,
 } from "./interactions";
+import {
+  createNotificationTapGate,
+  shouldOpenNotificationDestination,
+} from "./notification-response-handler";
 
 function defaultResponse(url: string) {
   return {
@@ -510,5 +514,99 @@ describe("on-call pages", () => {
       handleNotificationResponse(pageResponse("expo.modules.notifications.actions.DEFAULT")),
     ).resolves.toBeUndefined();
     expect(open).toHaveBeenCalledTimes(1);
+  });
+
+  it("dedupes HARK_ESCALATE across launch and live delivery into one /pages/[id]?intent=escalate push in both orders", async () => {
+    const escalateResponse = {
+      actionIdentifier: "HARK_ESCALATE",
+      notification: {
+        date: 1_000,
+        request: { identifier: "page-escalate-1", content: { data: page } },
+      },
+    } as never;
+
+    // Order 1: live-first while unready, then launch replay.
+    const openLiveFirst = vi.fn();
+    const clearLiveFirst = vi.fn(async () => {});
+    setNotificationNavigation({ open: openLiveFirst });
+    const liveFirstGate = createNotificationTapGate({
+      handle: (resp) => handleNotificationResponse(resp),
+      clearLastNotificationResponse: clearLiveFirst,
+    });
+    liveFirstGate.receiveLive(escalateResponse);
+    liveFirstGate.receiveLaunch(escalateResponse);
+    await Promise.resolve();
+    expect(openLiveFirst).not.toHaveBeenCalled();
+
+    liveFirstGate.setReady(true);
+    await vi.waitFor(() => expect(clearLiveFirst).toHaveBeenCalledTimes(1));
+    expect(openLiveFirst).toHaveBeenCalledTimes(1);
+    expect(openLiveFirst).toHaveBeenCalledWith({
+      pathname: "/pages/[id]",
+      params: { id: "page_1", intent: "escalate" },
+    });
+
+    // Order 2: launch-first while unready, then duplicate live delivery after ready.
+    const openLaunchFirst = vi.fn();
+    const clearLaunchFirst = vi.fn(async () => {});
+    setNotificationNavigation({ open: openLaunchFirst });
+    const launchFirstGate = createNotificationTapGate({
+      handle: (resp) => handleNotificationResponse(resp),
+      clearLastNotificationResponse: clearLaunchFirst,
+    });
+    launchFirstGate.receiveLaunch(escalateResponse);
+    await Promise.resolve();
+    expect(openLaunchFirst).not.toHaveBeenCalled();
+
+    launchFirstGate.setReady(true);
+    await vi.waitFor(() => expect(clearLaunchFirst).toHaveBeenCalledTimes(1));
+    launchFirstGate.receiveLive(escalateResponse);
+    await Promise.resolve();
+    expect(openLaunchFirst).toHaveBeenCalledTimes(1);
+    expect(openLaunchFirst).toHaveBeenCalledWith({
+      pathname: "/pages/[id]",
+      params: { id: "page_1", intent: "escalate" },
+    });
+  });
+
+  it("drops a signed-out cold tap without navigating or storing anything", async () => {
+    const navigated = vi.fn();
+    const clearLast = vi.fn(async () => {});
+    setNotificationNavigation({
+      open: (dest) => {
+        const path = typeof dest === "string" ? dest : dest.pathname;
+        if (shouldOpenNotificationDestination(path, false)) navigated(dest);
+      },
+    });
+    const gate = createNotificationTapGate({
+      handle: (resp) =>
+        handleNotificationResponse(resp, () => {
+          if (shouldOpenNotificationDestination("/inbox-detail?id=evt_1", false)) {
+            navigated("/inbox-detail?id=evt_1");
+          }
+        }),
+      clearLastNotificationResponse: clearLast,
+    });
+
+    gate.receiveLaunch({
+      actionIdentifier: "expo.modules.notifications.actions.DEFAULT",
+      notification: {
+        date: 1_000,
+        request: {
+          identifier: "signed-out-tap",
+          content: {
+            title: "Build finished",
+            body: "Done",
+            data: { eventId: "evt_1", pageId: "page_1", v: 1, teamId: "team_1" },
+          },
+        },
+      },
+    } as never);
+    gate.setReady(true);
+    await vi.waitFor(() => expect(clearLast).toHaveBeenCalledTimes(1));
+
+    expect(navigated).not.toHaveBeenCalled();
+    expect(router.push).not.toHaveBeenCalled();
+    expect(state.store.size).toBe(0);
   });
 });

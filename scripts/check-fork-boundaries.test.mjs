@@ -31,8 +31,9 @@ test("clean fixture passes and allows sharkctl", () => {
     {
       "apps/expo/src/example.ts": 'export const cli = "sharkctl";\n',
       "apps/expo/modules/shark-key-commands/ios/SharkKeyCommands.swift": "// clean native code\n",
-      // Generated top-level apps/expo/ios is skipped.
+      // Generated top-level apps/expo/ios and apps/expo/.expo are skipped.
       "apps/expo/ios/Generated.swift": "// ignored generated marker: ryan.ceo\n",
+      "apps/expo/.expo/types/router.d.ts": "// ignored generated marker: hark.fyi\n",
     },
     ({ violations }) => {
       assert.deepEqual(violations, []);
@@ -48,6 +49,18 @@ test("scans apps/expo/modules/*/ios and catches markers there", () => {
     ({ violations }) => {
       assert.equal(violations.length, 1);
       assert.match(violations[0], /apps\/expo\/modules\/x\/ios\/Leaky\.swift.*ceo\.ryan/);
+    },
+  );
+});
+
+test("scans nested .expo directories under apps/expo and catches markers there", () => {
+  withFixture(
+    {
+      "apps/expo/src/.expo/leaky.ts": 'export const host = "https://hark.fyi";\n',
+    },
+    ({ violations }) => {
+      assert.equal(violations.length, 1);
+      assert.match(violations[0], /apps\/expo\/src\/\.expo\/leaky\.ts.*hark\.fyi/);
     },
   );
 });

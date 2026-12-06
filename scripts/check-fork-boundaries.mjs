@@ -13,8 +13,8 @@ const SKIP_RELATIVE_DIRS = new Set([
   "apps/expo/build",
 ]);
 
-/** Dependency/cache directory names skipped anywhere under `apps/expo`. */
-const SKIP_ANYWHERE_DIRS = new Set(["node_modules", ".expo"]);
+/** Dependency directory names skipped anywhere under `apps/expo`. */
+const SKIP_ANYWHERE_DIRS = new Set(["node_modules"]);
 
 const BINARY_EXTENSIONS = new Set([
   ".png",

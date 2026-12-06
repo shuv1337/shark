@@ -35,8 +35,7 @@ import { setNotificationDetail } from "../src/lib/notification-detail";
 import {
   createNotificationTapGate,
   type NotificationTapGate,
-  PENDING_TAP_DESTINATION_KEY,
-  sanitizePendingTapDestination,
+  shouldOpenNotificationDestination,
 } from "../src/lib/notification-response-handler";
 import {
   dismissNotificationsForEvent,
@@ -89,11 +88,9 @@ export default function RootLayout() {
 
   const openNotificationDestination = useRef<(destination: Destination) => void>((destination) => {
     const path = destinationPath(destination);
-    if (!sessionRef.current && !isSimulatorPreview && !path.startsWith("/join/")) {
-      const safe = sanitizePendingTapDestination(path);
-      if (safe) {
-        void SecureStore.setItemAsync(PENDING_TAP_DESTINATION_KEY, safe).catch(() => {});
-      }
+    if (
+      !shouldOpenNotificationDestination(path, Boolean(sessionRef.current) || isSimulatorPreview)
+    ) {
       return;
     }
     goTo(destination);
@@ -227,7 +224,7 @@ function rootReady(stack: StackState): boolean {
 
 /**
  * Feeds cold-launch notification responses into the shared readiness gate and
- * replays pending invites / notification taps once signed in with tabs mounted.
+ * replays pending invites once signed in with tabs mounted.
  */
 function LaunchNotificationResponse({
   gate,
@@ -259,25 +256,16 @@ function LaunchNotificationResponse({
     return () => gate.setReady(false);
   }, [gate, pathname, ready]);
 
-  // Resume pending invites and signed-out cold taps once sign-in completes and tabs are mounted.
+  // Resume pending invites once sign-in completes and tabs are mounted.
   const signedInReady = Boolean(session) && inAppReady;
   useEffect(() => {
     if (!signedInReady) return;
     void readSecure(PENDING_JOIN_CODE_KEY)
       .then(async (code) => {
-        if (code) {
-          await SecureStore.deleteItemAsync(PENDING_JOIN_CODE_KEY).catch(() => {});
-          setCurrentPath(pathname);
-          goTo({ pathname: "/join/[code]", params: { code } });
-          return;
-        }
-        const pendingTap = sanitizePendingTapDestination(
-          await readSecure(PENDING_TAP_DESTINATION_KEY),
-        );
-        if (!pendingTap) return;
-        await SecureStore.deleteItemAsync(PENDING_TAP_DESTINATION_KEY).catch(() => {});
+        if (!code) return;
+        await SecureStore.deleteItemAsync(PENDING_JOIN_CODE_KEY).catch(() => {});
         setCurrentPath(pathname);
-        goTo(pendingTap);
+        goTo({ pathname: "/join/[code]", params: { code } });
       })
       .catch(() => {});
   }, [pathname, signedInReady]);

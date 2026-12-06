@@ -4,27 +4,26 @@ const DEFAULT_ACTION = "expo.modules.notifications.actions.DEFAULT";
 const ESCALATE_ACTION = "HARK_ESCALATE";
 const DUPLICATE_WINDOW_MS = 5_000;
 
-function requiresNavigationReadiness(response: Notifications.NotificationResponse): boolean {
-  return (
-    response.actionIdentifier === DEFAULT_ACTION || response.actionIdentifier === ESCALATE_ACTION
-  );
+/** Notification actions that navigate UI and must wait for readiness and be deduplicated. */
+const NAVIGATING_ACTIONS: ReadonlySet<string> = new Set([DEFAULT_ACTION, ESCALATE_ACTION]);
+
+export function requiresNavigationReadiness(response: Notifications.NotificationResponse): boolean {
+  return NAVIGATING_ACTIONS.has(response.actionIdentifier);
 }
 
-/** SecureStore key holding a safe in-app tap destination opened while signed out. */
-export const PENDING_TAP_DESTINATION_KEY = "hark.notification.pendingTapDestination";
-
-const SAFE_PENDING_TAP_PATTERN = /^\/(?:inbox-detail|web|pages|oncall)(?:\/|\?|$)/;
-
-/** Accepts only safe internal route paths for post-sign-in replay. */
-export function sanitizePendingTapDestination(path: unknown): string | null {
-  if (typeof path !== "string") return null;
-  if (!SAFE_PENDING_TAP_PATTERN.test(path)) return null;
-  if (path.startsWith("//") || path.includes("..")) return null;
-  return path;
+/**
+ * Returns whether a notification-triggered in-app destination should open.
+ * Signed-out taps are intentionally dropped (no navigation, no persistence) to
+ * match upstream, except team invites (`/join/…`) which own their own
+ * `PENDING_JOIN_CODE_KEY` resume flow.
+ */
+export function shouldOpenNotificationDestination(path: string, signedIn: boolean): boolean {
+  return signedIn || path.startsWith("/join/");
 }
 
-// Cold-launch retrieval and the live listener can report the same tap. Coalesce
-// those deliveries, while allowing a later intentional tap to open it again.
+// Cold-launch retrieval and the live listener can report the same navigating
+// tap/action. Coalesce those deliveries by notification id + date + action,
+// while allowing a later intentional tap to open it again.
 export function createNotificationResponseHandler(
   handle: (response: Notifications.NotificationResponse) => Promise<void>,
   now = Date.now,
@@ -32,8 +31,8 @@ export function createNotificationResponseHandler(
   const recent = new Map<string, { task: Promise<void>; finishedAt: number | null }>();
   return (response) => {
     const id = response.notification.request.identifier;
-    if (response.actionIdentifier !== DEFAULT_ACTION || !id) return handle(response);
-    const key = `${id}:${response.notification.date}`;
+    if (!requiresNavigationReadiness(response) || !id) return handle(response);
+    const key = `${id}:${response.notification.date}:${response.actionIdentifier}`;
     const previous = recent.get(key);
     if (
       previous &&
@@ -81,8 +80,8 @@ export interface NotificationTapGate {
 /**
  * Shares one readiness gate and one coalescing `createNotificationResponseHandler`
  * across both the live notification listener and the cold-launch response.
- * Responses arriving before fonts, session, and tabs are ready stay queued in
- * the launch slot instead of being dropped while `currentPath` is `"/"`.
+ * Navigating actions arriving before fonts, session, and tabs are ready stay
+ * queued in the launch slot instead of being dropped while `currentPath` is `"/"`.
  */
 export function createNotificationTapGate(options: {
   handle: (response: Notifications.NotificationResponse) => Promise<void>;
