@@ -30,9 +30,15 @@ export { APNS_TOKEN_KEY, EXPO_TOKEN_KEY };
 /**
  * Non-user-scoped SecureStore key persisted when `clearDevice()` has failed
  * steps (or throws) during sign-out or account deletion, so the next launch
- * reruns local cleanup before any signed-in consumers start.
+ * or pre-sign-in check reruns local cleanup before any signed-in consumers start.
  */
 export const CLEANUP_INCOMPLETE_KEY = "hark.device.cleanupIncomplete.v1";
+
+/** Maximum failed retry attempts for `CLEANUP_INCOMPLETE_KEY` before giving up and clearing the marker. */
+export const MAX_CLEANUP_RETRY_ATTEMPTS = 3;
+
+/** Upper bound on launch/pre-sign-in `clearDevice()` retry before keeping the marker and proceeding. */
+export const CLEANUP_TIMEOUT_MS = 5_000;
 
 /** Upper bound on sign-out device unregistration before finishing sign-out. */
 export const UNREGISTER_TIMEOUT_MS = 5_000;
@@ -41,22 +47,28 @@ export const UNREGISTER_TIMEOUT_MS = 5_000;
 export const DELETE_ACCOUNT_REAUTH_MESSAGE =
   "For security, sign out and sign in again, then delete your account.";
 
+export interface CleanupIncompleteRecord {
+  failedSteps: string[];
+  attempts: number;
+  markedAt: number;
+}
+
 export interface ClearDeviceResult {
   ok: boolean;
   failedSteps: string[];
 }
 
-class UnregisterTimeoutError extends Error {
-  constructor() {
-    super("Device unregistration timed out");
-    this.name = "UnregisterTimeoutError";
+class OperationTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "OperationTimeoutError";
   }
 }
 
-async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(() => reject(new UnregisterTimeoutError()), timeoutMs);
+    timer = setTimeout(() => reject(new OperationTimeoutError(message)), timeoutMs);
   });
   try {
     return await Promise.race([promise, timeout]);
@@ -69,23 +81,71 @@ async function unregisterWithTimeout(
   expoPushToken: string,
   timeoutMs = UNREGISTER_TIMEOUT_MS,
 ): Promise<void> {
-  await withTimeout(api.unregisterDevice({ expoPushToken }), timeoutMs);
+  await withTimeout(
+    api.unregisterDevice({ expoPushToken }),
+    timeoutMs,
+    "Device unregistration timed out",
+  );
 }
 
-async function markCleanupIncomplete(failedSteps: string[]): Promise<void> {
-  const payload = JSON.stringify({
+async function markCleanupIncomplete(failedSteps: string[], attempts = 0): Promise<void> {
+  const payload: CleanupIncompleteRecord = {
     failedSteps,
+    attempts,
     markedAt: Date.now(),
-  });
-  await SecureStore.setItemAsync(CLEANUP_INCOMPLETE_KEY, payload).catch(() => {});
+  };
+  await SecureStore.setItemAsync(CLEANUP_INCOMPLETE_KEY, JSON.stringify(payload)).catch(() => {});
+}
+
+function parseCleanupIncomplete(raw: string): CleanupIncompleteRecord {
+  try {
+    const parsed = JSON.parse(raw) as Partial<CleanupIncompleteRecord> | null;
+    if (parsed && typeof parsed === "object") {
+      const failedSteps = Array.isArray(parsed.failedSteps)
+        ? parsed.failedSteps.filter((step): step is string => typeof step === "string")
+        : [];
+      const attempts =
+        typeof parsed.attempts === "number" &&
+        Number.isFinite(parsed.attempts) &&
+        parsed.attempts >= 0
+          ? Math.floor(parsed.attempts)
+          : 0;
+      const markedAt =
+        typeof parsed.markedAt === "number" && Number.isFinite(parsed.markedAt)
+          ? parsed.markedAt
+          : 0;
+      return { failedSteps, attempts, markedAt };
+    }
+  } catch {
+    // Fall through to default record so a corrupted marker still triggers cleanup.
+  }
+  return { failedSteps: ["unknown"], attempts: 0, markedAt: 0 };
 }
 
 /**
- * Reruns local device cleanup on launch when a previous sign-out or account
- * deletion recorded incomplete local cleanup. Clears the marker ONLY when all
- * `clearDevice()` steps succeed.
+ * Unconditionally removes `CLEANUP_INCOMPLETE_KEY` (e.g. once a new sign-in
+ * is confirmed so a later launch never runs cleanup against the newer session).
  */
-export async function runPendingLocalCleanup(): Promise<boolean> {
+export async function clearCleanupIncompleteMarker(): Promise<void> {
+  await SecureStore.deleteItemAsync(CLEANUP_INCOMPLETE_KEY).catch(() => {});
+}
+
+/**
+ * Reruns local device cleanup on launch or before a new sign-in when a previous
+ * sign-out or account deletion recorded incomplete local cleanup.
+ *
+ * - Races `clearDevice()` against `timeoutMs` (default 5 s) so a hung native
+ *   step never blocks launch indefinitely.
+ * - Tracks failed attempts in the marker payload; after `MAX_CLEANUP_RETRY_ATTEMPTS`
+ *   (3) failed attempts, logs and deletes the marker.
+ * - Clears the marker immediately when all `clearDevice()` steps succeed.
+ */
+export async function runPendingLocalCleanup(
+  options: { timeoutMs?: number; clearLocalDevice?: () => Promise<ClearDeviceResult> } = {},
+): Promise<boolean> {
+  const timeoutMs = options.timeoutMs ?? CLEANUP_TIMEOUT_MS;
+  const clearLocal = options.clearLocalDevice ?? clearDevice;
+
   let raw: string | null;
   try {
     raw = await readSecure(CLEANUP_INCOMPLETE_KEY);
@@ -95,17 +155,43 @@ export async function runPendingLocalCleanup(): Promise<boolean> {
   }
   if (!raw) return true;
 
-  try {
-    const result = await clearDevice();
-    if (!result.ok) {
-      return false;
-    }
-    await SecureStore.deleteItemAsync(CLEANUP_INCOMPLETE_KEY);
-    return true;
-  } catch (error) {
-    console.warn("Pending local device cleanup failed:", error);
+  const record = parseCleanupIncomplete(raw);
+  if (record.attempts >= MAX_CLEANUP_RETRY_ATTEMPTS) {
+    console.warn("Giving up on incomplete local device cleanup after failed attempts:", record);
+    await clearCleanupIncompleteMarker();
     return false;
   }
+
+  let failedSteps: string[] | null = null;
+  try {
+    const result = await withTimeout(clearLocal(), timeoutMs, "Local device cleanup timed out");
+    if (result.ok) {
+      await SecureStore.deleteItemAsync(CLEANUP_INCOMPLETE_KEY);
+      return true;
+    }
+    failedSteps = result.failedSteps.length > 0 ? result.failedSteps : ["clearDevice"];
+  } catch (error) {
+    if (error instanceof OperationTimeoutError) {
+      console.warn("Pending local device cleanup timed out:", error.message);
+      failedSteps = ["timeout"];
+    } else {
+      console.warn("Pending local device cleanup failed:", error);
+      failedSteps = ["clearDevice"];
+    }
+  }
+
+  const nextAttempts = record.attempts + 1;
+  if (nextAttempts >= MAX_CLEANUP_RETRY_ATTEMPTS) {
+    console.warn("Giving up on incomplete local device cleanup after 3 failed attempts:", {
+      attempts: nextAttempts,
+      failedSteps,
+    });
+    await clearCleanupIncompleteMarker();
+    return false;
+  }
+
+  await markCleanupIncomplete(failedSteps, nextAttempts);
+  return false;
 }
 
 /**

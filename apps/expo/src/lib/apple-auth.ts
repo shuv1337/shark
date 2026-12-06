@@ -2,7 +2,8 @@ import * as AppleAuthentication from "expo-apple-authentication";
 import * as Crypto from "expo-crypto";
 import * as SecureStore from "expo-secure-store";
 import { useSyncExternalStore } from "react";
-import { API_URL, authClient, getCookie } from "./auth";
+import { clearCleanupIncompleteMarker, runPendingLocalCleanup } from "./account";
+import { API_URL, authClient, clearLocalAuthSession, getCookie } from "./auth";
 import { readSecure } from "./device-storage";
 
 /**
@@ -42,6 +43,12 @@ let lastError: string | null = null;
 let reconciled = false;
 let lastReconcileResult: AppleExchangeReconcileResult = "clean";
 let reconcilePromise: Promise<AppleExchangeReconcileResult> | null = null;
+/**
+ * In-memory cookie captured from a provisional session whose rollback
+ * `authClient.signOut()` failed on the network, retried best-effort on the
+ * next app-active event without touching any newer local session.
+ */
+let pendingServerSignOutCookie: string | null = null;
 const listeners = new Set<() => void>();
 
 function notify(): void {
@@ -67,6 +74,62 @@ async function signOutProvisionalSession(): Promise<boolean> {
   try {
     const result = await authClient.signOut();
     return !(result && typeof result === "object" && "error" in result && result.error);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Rolls back a provisional Apple session. If server sign-out fails, captures
+ * the provisional cookie for a best-effort server sign-out retry on the next
+ * app-active event, force-clears Better Auth's local SecureStore entries and
+ * session atom so the session becomes `null` locally, then clears the pending
+ * exchange marker and `exchangeRolledBack`.
+ */
+async function rollbackProvisionalSession(): Promise<void> {
+  const provisionalCookie = getCookie();
+  const rolledBack = await signOutProvisionalSession();
+  if (rolledBack) {
+    await clearPendingExchangeMarker();
+    return;
+  }
+
+  if (provisionalCookie) {
+    pendingServerSignOutCookie = provisionalCookie;
+  }
+  // Keep `exchangeRolledBack` true until the local Better Auth session atom is
+  // cleared to `null`, then clear both the marker and `exchangeRolledBack`.
+  await clearLocalAuthSession();
+  await clearPendingExchangeMarker();
+  exchangeRolledBack = false;
+  notify();
+}
+
+export function hasPendingServerSignOut(): boolean {
+  return pendingServerSignOutCookie !== null;
+}
+
+/**
+ * Best-effort retry of a server sign-out for a provisional session whose
+ * rollback `authClient.signOut()` failed. Uses the captured cookie directly so
+ * it never touches a newer signed-in user's local session.
+ */
+export async function retryPendingServerSignOut(): Promise<boolean> {
+  const cookie = pendingServerSignOutCookie;
+  if (!cookie) return false;
+  pendingServerSignOutCookie = null;
+  try {
+    const response = await fetch(`${API_URL}/api/auth/sign-out`, {
+      method: "POST",
+      credentials: "omit",
+      headers: {
+        "content-type": "application/json",
+        cookie,
+        "expo-origin": "shark://",
+      },
+      body: "{}",
+    });
+    return response.ok;
   } catch {
     return false;
   }
@@ -117,6 +180,7 @@ export function resetAppleExchangeStateForTest(): void {
   reconciled = false;
   lastReconcileResult = "clean";
   reconcilePromise = null;
+  pendingServerSignOutCookie = null;
   notify();
 }
 
@@ -152,15 +216,35 @@ export function reconcilePendingAppleExchange(
 
   const task = (async (): Promise<AppleExchangeReconcileResult> => {
     let marker: string | null = null;
+    let markerReadFailed = false;
     try {
       marker = await readSecure(APPLE_EXCHANGE_PENDING_KEY);
     } catch (error) {
       console.warn("Could not read Apple exchange marker:", error);
+      markerReadFailed = true;
+    }
+
+    if (markerReadFailed) {
+      if (!hasSession) {
+        reconciled = true;
+        lastReconcileResult = "clean";
+        exchangeCheckPending = false;
+        notify();
+        return "clean";
+      }
+      // Fail closed: if we cannot verify the exchange marker while a session
+      // exists, treat the session as unfinished and roll it back.
+      lastError = APPLE_EXCHANGE_UNFINISHED_ERROR;
+      exchangeRolledBack = true;
+      notify();
+
+      await rollbackProvisionalSession();
+
       reconciled = true;
-      lastReconcileResult = "clean";
+      lastReconcileResult = "rolled-back";
       exchangeCheckPending = false;
       notify();
-      return "clean";
+      return "rolled-back";
     }
 
     if (!marker) {
@@ -184,10 +268,7 @@ export function reconcilePendingAppleExchange(
     exchangeRolledBack = true;
     notify();
 
-    const rolledBack = await signOutProvisionalSession();
-    if (rolledBack) {
-      await clearPendingExchangeMarker();
-    }
+    await rollbackProvisionalSession();
 
     reconciled = true;
     lastReconcileResult = "rolled-back";
@@ -269,6 +350,9 @@ export async function signInWithApple(): Promise<"signed-in" | "cancelled"> {
 
     const firstName = credential.fullName?.givenName ?? undefined;
     const lastName = credential.fullName?.familyName ?? undefined;
+    // Finish any pending local cleanup from a prior sign-out BEFORE creating a
+    // new session so we never run old cleanup against a confirmed newer session.
+    await runPendingLocalCleanup().catch(() => false);
     await setPendingExchangeMarker();
 
     let socialSucceeded = false;
@@ -321,16 +405,16 @@ export async function signInWithApple(): Promise<"signed-in" | "cancelled"> {
         throw new Error(body?.error ?? "Could not secure Apple account deletion access");
       }
       await clearPendingExchangeMarker();
+      // New sign-in is confirmed: clear any leftover cleanup-incomplete marker
+      // so the next launch never wipes this newer account.
+      await clearCleanupIncompleteMarker();
     } catch (error) {
       // Persist the error BEFORE rolling back the provisional session so
       // SignInScreen still displays it even if the root stack remounts.
       lastError = formatAppleSignInError(error);
       exchangeRolledBack = true;
       notify();
-      const rolledBack = await signOutProvisionalSession();
-      if (rolledBack) {
-        await clearPendingExchangeMarker();
-      }
+      await rollbackProvisionalSession();
       throw error;
     }
 

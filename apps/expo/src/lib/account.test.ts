@@ -40,6 +40,21 @@ const state = vi.hoisted(() => ({
   liveActivityRefreshes: [] as string[],
 }));
 
+vi.mock("expo-apple-authentication", () => ({
+  AppleAuthenticationScope: { FULL_NAME: 0, EMAIL: 1 },
+  signInAsync: async ({ state: oauthState }: { state: string }) => ({
+    state: oauthState,
+    identityToken: "synthetic.identity.jwt",
+    authorizationCode: "synthetic.auth.code",
+    fullName: { givenName: "User", familyName: "B" },
+    email: "user-b@example.test",
+  }),
+}));
+
+vi.mock("expo-crypto", () => ({
+  getRandomBytesAsync: async (length: number) => new Uint8Array(length).fill(0xcd),
+}));
+
 vi.mock("expo-constants", () => ({
   default: { expoConfig: { extra: { eas: { projectId: "synthetic-eas-id" } } } },
 }));
@@ -136,7 +151,18 @@ vi.mock("./app-directory", () => ({
 }));
 
 vi.mock("./auth", () => ({
+  API_URL: "https://shark.example.test",
+  getCookie: () => "better-auth.session=synthetic",
+  clearLocalAuthSession: async () => {
+    state.calls.push("clearLocalAuthSession");
+  },
   authClient: {
+    signIn: {
+      social: async () => {
+        state.calls.push("authClient.signIn.social");
+        return { data: { user: { id: "user_b" } }, error: null };
+      },
+    },
     signOut: async () => {
       state.calls.push("authClient.signOut");
       if (state.signOutThrows) throw state.signOutThrows;
@@ -244,15 +270,21 @@ import {
   deleteAccount,
   EXPO_TOKEN_KEY,
   isDeviceSetUp,
+  MAX_CLEANUP_RETRY_ATTEMPTS,
   registerThisDevice,
   runPendingLocalCleanup,
   signOut,
 } from "./account";
+import { resetAppleExchangeStateForTest, signInWithApple } from "./apple-auth";
+
+const originalFetch = globalThis.fetch;
 
 const DEVICE_ID_KEY = "hark.device.serverId";
 const PENDING_JOIN_CODE_KEY = "hark.team.pendingJoinCode";
 
 afterEach(() => {
+  globalThis.fetch = originalFetch;
+  resetAppleExchangeStateForTest();
   state.calls.length = 0;
   state.secureStore.clear();
   state.secureReadErrorKeys.clear();
@@ -261,6 +293,7 @@ afterEach(() => {
   state.isDevice = true;
   state.isPad = false;
   state.permissionGranted = true;
+  state.expoPushToken = "ExponentPushToken[synthetic-123]";
   state.deleteUserResult = { data: { success: true }, error: null };
   state.deleteUserThrows = null;
   state.signOutResult = { data: { success: true }, error: null };
@@ -447,6 +480,109 @@ describe("clearDevice resilience, logging, and launch cleanup recovery", () => {
     state.calls.length = 0;
     await expect(runPendingLocalCleanup()).resolves.toBe(true);
     expect(state.calls).not.toContain("clearDirectoryForSignOut");
+    warn.mockRestore();
+  });
+
+  it("A signs out with incomplete-cleanup marker -> B signs in without relaunch -> next launch does NOT wipe B", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    state.secureStore.set(EXPO_TOKEN_KEY, "ExponentPushToken[user-a]");
+    state.secureStore.set(DEVICE_ID_KEY, "dev_user_a");
+    state.dismissAllError = new Error("notification center unavailable");
+
+    // 1. User A signs out with a failing local step -> cleanup-incomplete marker persisted.
+    await expect(signOut()).resolves.toBe(true);
+    expect(state.secureStore.has(CLEANUP_INCOMPLETE_KEY)).toBe(true);
+
+    // 2. Without relaunching, User B signs in with Apple while dismissAllNotifications still fails.
+    state.calls.length = 0;
+    globalThis.fetch = vi.fn(
+      async () =>
+        ({
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true }),
+        }) as Response,
+    ) as typeof fetch;
+
+    await expect(signInWithApple()).resolves.toBe("signed-in");
+    // Pending cleanup ran BEFORE authClient.signIn.social.
+    expect(state.calls.indexOf("clearDirectoryForSignOut")).toBeGreaterThanOrEqual(0);
+    expect(state.calls.indexOf("clearDirectoryForSignOut")).toBeLessThan(
+      state.calls.indexOf("authClient.signIn.social"),
+    );
+    // Once User B's sign-in is confirmed, cleanup-incomplete marker is cleared.
+    expect(state.secureStore.has(CLEANUP_INCOMPLETE_KEY)).toBe(false);
+
+    // 3. User B registers this device.
+    state.expoPushToken = "ExponentPushToken[user-b]";
+    state.registerDeviceHandler = async () => ({ device: { id: "dev_user_b" } });
+    await expect(registerThisDevice()).resolves.toBe(true);
+    expect(state.secureStore.get(EXPO_TOKEN_KEY)).toBe("ExponentPushToken[user-b]");
+    expect(state.secureStore.get(DEVICE_ID_KEY)).toBe("dev_user_b");
+
+    // 4. Next launch runs runPendingLocalCleanup -> no marker -> does NOT wipe User B.
+    state.dismissAllError = null;
+    state.calls.length = 0;
+    await expect(runPendingLocalCleanup()).resolves.toBe(true);
+    expect(state.calls).not.toContain("clearDirectoryForSignOut");
+    expect(state.secureStore.get(EXPO_TOKEN_KEY)).toBe("ExponentPushToken[user-b]");
+    expect(state.secureStore.get(DEVICE_ID_KEY)).toBe("dev_user_b");
+    warn.mockRestore();
+  });
+
+  it("tracks attempt count in cleanup-incomplete marker and gives up (deletes marker + logs) after 3 failed attempts", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    state.dismissAllError = new Error("persistent failure");
+
+    await expect(signOut()).resolves.toBe(true);
+    expect(JSON.parse(state.secureStore.get(CLEANUP_INCOMPLETE_KEY) ?? "null")?.attempts).toBe(0);
+
+    // Attempt 1 fails -> marker kept with attempts: 1.
+    await expect(runPendingLocalCleanup()).resolves.toBe(false);
+    expect(JSON.parse(state.secureStore.get(CLEANUP_INCOMPLETE_KEY) ?? "null")?.attempts).toBe(1);
+
+    // Attempt 2 fails -> marker kept with attempts: 2.
+    await expect(runPendingLocalCleanup()).resolves.toBe(false);
+    expect(JSON.parse(state.secureStore.get(CLEANUP_INCOMPLETE_KEY) ?? "null")?.attempts).toBe(2);
+
+    // Attempt 3 fails -> gives up, logs, and deletes the marker.
+    await expect(runPendingLocalCleanup()).resolves.toBe(false);
+    expect(state.secureStore.has(CLEANUP_INCOMPLETE_KEY)).toBe(false);
+    expect(warn).toHaveBeenCalledWith(
+      "Giving up on incomplete local device cleanup after 3 failed attempts:",
+      expect.objectContaining({ attempts: MAX_CLEANUP_RETRY_ATTEMPTS }),
+    );
+
+    // Subsequent launch sees no marker and does not run cleanup again.
+    state.calls.length = 0;
+    await expect(runPendingLocalCleanup()).resolves.toBe(true);
+    expect(state.calls).not.toContain("clearDirectoryForSignOut");
+    warn.mockRestore();
+  });
+
+  it("races launch cleanup against timeout: hung step keeps marker, counts attempt, and lets launch proceed", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    state.secureStore.set(
+      CLEANUP_INCOMPLETE_KEY,
+      JSON.stringify({ failedSteps: ["deleteExpoToken"], attempts: 0, markedAt: 1 }),
+    );
+
+    const settled = await runPendingLocalCleanup({
+      timeoutMs: 25,
+      clearLocalDevice: () => new Promise(() => {}),
+    });
+
+    expect(settled).toBe(false);
+    const updated = JSON.parse(state.secureStore.get(CLEANUP_INCOMPLETE_KEY) ?? "null") as {
+      attempts: number;
+      failedSteps: string[];
+    } | null;
+    expect(updated?.attempts).toBe(1);
+    expect(updated?.failedSteps).toEqual(["timeout"]);
+    expect(warn).toHaveBeenCalledWith(
+      "Pending local device cleanup timed out:",
+      "Local device cleanup timed out",
+    );
     warn.mockRestore();
   });
 });

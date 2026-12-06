@@ -19,6 +19,7 @@ import {
 import {
   clearAppleExchangeRolledBack,
   reconcilePendingAppleExchange,
+  retryPendingServerSignOut,
   useAppleExchangeCheckPending,
   useAppleExchangeRolledBack,
   useAppleSignInInProgress,
@@ -315,8 +316,14 @@ export default function RootLayout() {
     const subscription = Notifications.addNotificationResponseReceivedListener((response) => {
       tapGate.current?.receiveLive(response);
     });
+    const appState = AppState.addEventListener("change", (state) => {
+      if (state === "active") {
+        void retryPendingServerSignOut().catch(() => {});
+      }
+    });
     return () => {
       subscription.remove();
+      appState.remove();
     };
   }, []);
 
