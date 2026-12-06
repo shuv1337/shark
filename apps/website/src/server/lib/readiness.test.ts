@@ -1,10 +1,11 @@
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
-import {
-  databaseIsReady,
-  EXPECTED_MIGRATION_COUNT,
-  EXPECTED_MIGRATION_CREATED_AT,
-} from "./readiness";
+
+process.env.DATABASE_URL = ":memory:";
+
+const { databaseIsReady, EXPECTED_MIGRATION_COUNT, EXPECTED_MIGRATION_CREATED_AT } = await import(
+  "./readiness"
+);
 
 const databases: Database.Database[] = [];
 
