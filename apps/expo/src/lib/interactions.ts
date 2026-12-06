@@ -18,6 +18,7 @@ import * as SecureStore from "expo-secure-store";
 import { Linking } from "react-native";
 import { ApiError, api } from "./api";
 import { getCookie } from "./auth";
+import { readSecure } from "./device-storage";
 import { detailFromNotification, type NotificationDetail } from "./notification-detail";
 import { parseSshuvDestination } from "./sshuv-destination";
 import { joinCodeFromUrl, oncallTeamFromUrl, pagePushData } from "./teams";
@@ -114,7 +115,7 @@ export async function flushInteractionResponses(): Promise<void> {
   const task = (async () => {
     while (true) {
       flushRequested = false;
-      const deviceId = await SecureStore.getItemAsync(DEVICE_ID_KEY).catch(() => null);
+      const deviceId = await readSecure(DEVICE_ID_KEY);
       if (!deviceId) return;
       const queue = await withQueueLock(readQueue);
       if (queue.length === 0) {
@@ -325,7 +326,7 @@ export type NotificationDestination =
  * this and call `Linking.openURL` directly.
  */
 export interface NotificationNavigation {
-  open(destination: NotificationDestination): void;
+  open(destination: NotificationDestination): void | Promise<void>;
 }
 
 const defaultNotificationNavigation: NotificationNavigation = {
@@ -338,38 +339,27 @@ export function setNotificationNavigation(navigation?: NotificationNavigation): 
   notificationNavigation = navigation ?? defaultNotificationNavigation;
 }
 
-/** Best-effort push navigation that tolerates a not-yet-mounted router on cold start. */
-function navigateSoon(navigate: () => void): void {
+function openDestination(destination: NotificationDestination): void {
   try {
-    navigate();
+    void Promise.resolve(notificationNavigation.open(destination)).catch(() => {});
   } catch {
-    setTimeout(() => {
-      try {
-        navigate();
-      } catch {
-        // The destination stays reachable from the home screen.
-      }
-    }, 500);
+    // Best-effort navigation; destination remains reachable from the app.
   }
 }
 
 function openPage(pageId: string, intent?: "escalate"): void {
-  navigateSoon(() =>
-    notificationNavigation.open({
-      pathname: "/pages/[id]",
-      params: { id: pageId, ...(intent ? { intent } : {}) },
-    }),
-  );
+  openDestination({
+    pathname: "/pages/[id]",
+    params: { id: pageId, ...(intent ? { intent } : {}) },
+  });
 }
 
 function openJoin(code: string): void {
-  navigateSoon(() => notificationNavigation.open({ pathname: "/join/[code]", params: { code } }));
+  openDestination({ pathname: "/join/[code]", params: { code } });
 }
 
 function openOncall(teamId: string): void {
-  navigateSoon(() =>
-    notificationNavigation.open({ pathname: "/oncall", params: teamId ? { team: teamId } : {} }),
-  );
+  openDestination({ pathname: "/oncall", params: teamId ? { team: teamId } : {} });
 }
 
 /** Handles taps and actions on on-call pages; returns false for other pushes. */
@@ -424,8 +414,7 @@ export async function handleNotificationResponse(
       onOpenDetail(detail);
       return;
     }
-    // Configured SSHuv routing must fail closed even without a detail fallback.
-    if (data?.url && !sshuvLinkPrefix) await Linking.openURL(data.url).catch(() => {});
+    // Only the validated SSHuv branch above may open external URLs.
     return;
   }
   if (!data?.interactionId || !data.actionDigest) return;

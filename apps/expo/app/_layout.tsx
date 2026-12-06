@@ -8,10 +8,13 @@ import * as Notifications from "expo-notifications";
 import { Stack, ThemeProvider, usePathname, useRootNavigationState } from "expo-router";
 import * as SecureStore from "expo-secure-store";
 import * as SplashScreen from "expo-splash-screen";
-import { useCallback, useEffect, useRef } from "react";
+import { useEffect, useRef } from "react";
 import { AppState, useColorScheme } from "react-native";
+import { setDirectoryUser } from "../src/lib/app-directory";
 import { useSession } from "../src/lib/auth";
+import { readSecure } from "../src/lib/device-storage";
 import { inboxIdFromNotificationData } from "../src/lib/inbox";
+import { isSimulatorPreview } from "../src/lib/inbox-preview";
 import {
   flushInteractionResponses,
   flushPageAcknowledgements,
@@ -21,13 +24,20 @@ import {
 } from "../src/lib/interactions";
 import { startLiveActivityTokenSync } from "../src/lib/live-activities";
 import {
+  type Destination,
+  destinationPath,
   goTo,
   rootTransitionEnded,
   setCurrentPath,
   useNavigationForLinks,
 } from "../src/lib/navigation";
 import { setNotificationDetail } from "../src/lib/notification-detail";
-import { createNotificationResponseHandler } from "../src/lib/notification-response-handler";
+import {
+  createNotificationTapGate,
+  type NotificationTapGate,
+  PENDING_TAP_DESTINATION_KEY,
+  sanitizePendingTapDestination,
+} from "../src/lib/notification-response-handler";
 import {
   dismissNotificationsForEvent,
   withdrawalEventId,
@@ -72,37 +82,59 @@ Notifications.setNotificationHandler({
 
 export default function RootLayout() {
   const { data: session } = useSession();
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
   const pathname = usePathname();
   const colorScheme = useColorScheme();
-  const responseHandler = useRef<ReturnType<typeof createNotificationResponseHandler> | null>(null);
-  if (!responseHandler.current) {
-    responseHandler.current = createNotificationResponseHandler(async (response) => {
-      const data = response.notification.request.content.data;
-      const inboxId = inboxIdFromNotificationData(data);
-      const webApp = webAppFromNotificationData(data);
-      await handleNotificationResponse(response, (detail) => {
-        // App notifications open inside SHark, signed in; the web view only
-        // honors `url` when it belongs to the app origin.
-        if (webApp) {
-          goTo({
-            pathname: "/web/[id]",
-            params: { id: webApp.appId, ...(webApp.url ? { url: webApp.url } : {}) },
-          });
-          return;
-        }
-        if (inboxId) {
-          goTo({ pathname: "/inbox-detail", params: { id: inboxId } });
-          return;
-        }
-        setNotificationDetail(detail);
-        goTo("/notification-detail");
-      });
+
+  const openNotificationDestination = useRef<(destination: Destination) => void>((destination) => {
+    const path = destinationPath(destination);
+    if (!sessionRef.current && !isSimulatorPreview && !path.startsWith("/join/")) {
+      const safe = sanitizePendingTapDestination(path);
+      if (safe) {
+        void SecureStore.setItemAsync(PENDING_TAP_DESTINATION_KEY, safe).catch(() => {});
+      }
+      return;
+    }
+    goTo(destination);
+  });
+
+  useEffect(() => {
+    setNotificationNavigation({ open: (dest) => openNotificationDestination.current(dest) });
+    return () => setNotificationNavigation({ open: goTo });
+  }, []);
+
+  const tapGate = useRef<NotificationTapGate | null>(null);
+  if (!tapGate.current) {
+    tapGate.current = createNotificationTapGate({
+      clearLastNotificationResponse: () => Notifications.clearLastNotificationResponseAsync(),
+      handle: async (response) => {
+        const data = response.notification.request.content.data;
+        const inboxId = inboxIdFromNotificationData(data);
+        const webApp = webAppFromNotificationData(data);
+        await handleNotificationResponse(response, (detail) => {
+          // App notifications open inside SHark, signed in; the web view only
+          // honors `url` when it belongs to the app origin.
+          if (webApp) {
+            openNotificationDestination.current({
+              pathname: "/web/[id]",
+              params: { id: webApp.appId, ...(webApp.url ? { url: webApp.url } : {}) },
+            });
+            return;
+          }
+          if (inboxId) {
+            openNotificationDestination.current({
+              pathname: "/inbox-detail",
+              params: { id: inboxId },
+            });
+            return;
+          }
+          setNotificationDetail(detail);
+          openNotificationDestination.current("/notification-detail");
+        });
+      },
     });
   }
-
-  const handleResponse = useCallback((response: Notifications.NotificationResponse) => {
-    void responseHandler.current?.(response).catch(() => {});
-  }, []);
 
   const [fontsLoaded, fontError] = useFonts({
     Inter_400Regular,
@@ -118,28 +150,28 @@ export default function RootLayout() {
   }, [navigatorReady]);
 
   useEffect(() => {
-    void flushInteractionResponses();
-    void flushPageAcknowledgements();
+    void flushInteractionResponses().catch(() => {});
+    void flushPageAcknowledgements().catch(() => {});
 
     const subscription = Notifications.addNotificationResponseReceivedListener((response) => {
-      handleResponse(response);
+      tapGate.current?.receiveLive(response);
     });
     const appState = AppState.addEventListener("change", (state) => {
       if (state === "active") {
-        void flushInteractionResponses();
-        void flushPageAcknowledgements();
+        void flushInteractionResponses().catch(() => {});
+        void flushPageAcknowledgements().catch(() => {});
       }
     });
     const retryTimer = setInterval(() => {
-      void flushInteractionResponses();
-      void flushPageAcknowledgements();
+      void flushInteractionResponses().catch(() => {});
+      void flushPageAcknowledgements().catch(() => {});
     }, 30_000);
     return () => {
       subscription.remove();
       appState.remove();
       clearInterval(retryTimer);
     };
-  }, [handleResponse]);
+  }, []);
 
   useEffect(() => {
     setCurrentPath(pathname);
@@ -150,23 +182,6 @@ export default function RootLayout() {
     return startLiveActivityTokenSync();
   }, [session]);
 
-  // An invite opened while signed out resumes once sign-in completes.
-  const signedIn = Boolean(session);
-  useEffect(() => {
-    if (!signedIn) return;
-    void SecureStore.getItemAsync(PENDING_JOIN_CODE_KEY).then(async (code) => {
-      if (!code) return;
-      await SecureStore.deleteItemAsync(PENDING_JOIN_CODE_KEY);
-      setTimeout(() => {
-        try {
-          goTo({ pathname: "/join/[code]", params: { code } });
-        } catch {
-          // The invite link can be opened again.
-        }
-      }, 600);
-    });
-  }, [signedIn]);
-
   if (!navigatorReady) return null;
 
   const navigationTheme = navigationThemeForScheme(colorScheme);
@@ -175,7 +190,7 @@ export default function RootLayout() {
 
   return (
     <ThemeProvider value={navigationTheme}>
-      <LaunchNotificationResponse onResponse={handleResponse} />
+      <LaunchNotificationResponse gate={tapGate.current} navigatorReady={navigatorReady} />
       <Stack
         screenListeners={{
           transitionEnd: (event) => rootTransitionEnded(event.target, event.data.closing),
@@ -211,30 +226,61 @@ function rootReady(stack: StackState): boolean {
 }
 
 /**
- * Cold launch from a notification tap, delivered through the root layout's
- * shared `createNotificationResponseHandler` once the Stack and tabs are
- * mounted (preventing duplicate cold/warm handling and double tab stacks).
+ * Feeds cold-launch notification responses into the shared readiness gate and
+ * replays pending invites / notification taps once signed in with tabs mounted.
  */
 function LaunchNotificationResponse({
-  onResponse,
+  gate,
+  navigatorReady,
 }: {
-  onResponse: (response: Notifications.NotificationResponse) => void;
+  gate: NotificationTapGate;
+  navigatorReady: boolean;
 }) {
   const { data: session, isPending } = useSession();
   const pathname = usePathname();
   const stack = useRootNavigationState()?.routes?.[0]?.state as StackState;
-  const pending = useRef<Notifications.NotificationResponse | null | undefined>(undefined);
-  if (pending.current === undefined) {
-    pending.current = Notifications.getLastNotificationResponse() ?? null;
-    if (pending.current) void Notifications.clearLastNotificationResponseAsync();
+  const launchRead = useRef(false);
+  if (!launchRead.current) {
+    launchRead.current = true;
+    const initial = Notifications.getLastNotificationResponse();
+    if (initial) gate.receiveLaunch(initial);
   }
-  const signedOut = !isPending && !session;
-  const ready = signedOut || (pathname !== "/" && pathname !== "/home" && rootReady(stack));
+
+  const signedOut = !isSimulatorPreview && !isPending && !session;
   useEffect(() => {
-    const response = pending.current;
-    if (!ready || !response) return;
-    pending.current = null;
-    onResponse(response);
-  }, [onResponse, ready]);
+    if (signedOut) setDirectoryUser(null);
+  }, [signedOut]);
+
+  const inAppReady = navigatorReady && pathname !== "/" && pathname !== "/home" && rootReady(stack);
+  const ready = navigatorReady && (signedOut || inAppReady);
+
+  useEffect(() => {
+    gate.setReady(ready, () => setCurrentPath(pathname));
+    return () => gate.setReady(false);
+  }, [gate, pathname, ready]);
+
+  // Resume pending invites and signed-out cold taps once sign-in completes and tabs are mounted.
+  const signedInReady = Boolean(session) && inAppReady;
+  useEffect(() => {
+    if (!signedInReady) return;
+    void readSecure(PENDING_JOIN_CODE_KEY)
+      .then(async (code) => {
+        if (code) {
+          await SecureStore.deleteItemAsync(PENDING_JOIN_CODE_KEY).catch(() => {});
+          setCurrentPath(pathname);
+          goTo({ pathname: "/join/[code]", params: { code } });
+          return;
+        }
+        const pendingTap = sanitizePendingTapDestination(
+          await readSecure(PENDING_TAP_DESTINATION_KEY),
+        );
+        if (!pendingTap) return;
+        await SecureStore.deleteItemAsync(PENDING_TAP_DESTINATION_KEY).catch(() => {});
+        setCurrentPath(pathname);
+        goTo(pendingTap);
+      })
+      .catch(() => {});
+  }, [pathname, signedInReady]);
+
   return null;
 }

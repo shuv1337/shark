@@ -5,7 +5,7 @@ Pod::Spec.new do |s|
   s.description    = 'Registers UIKeyCommands chosen from JavaScript and reports when one fires.'
   s.author         = ''
   s.homepage       = 'https://shark.shuv.dev'
-  s.platforms      = { :ios => '16.4' }
+  s.platforms      = { :ios => '26.0' }
   s.swift_version  = '5.9'
   s.source         = { git: '' }
   s.static_framework = true

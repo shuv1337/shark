@@ -1,27 +1,21 @@
-import { readdirSync, readFileSync } from "node:fs";
-import { extname, join, relative, resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { extname, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 
-const root = resolve(import.meta.dirname, "..");
-const patchName = readdirSync(resolve(root, "patches")).find(
-  (name) => name.startsWith("expo-widgets@") && name.endsWith(".patch"),
-);
-if (!patchName) {
-  throw new Error("Fork boundary violation: expo-widgets patch is missing.");
-}
-const nativePatch = readFileSync(resolve(root, "patches", patchName), "utf8");
-const forbiddenOrigins = ["https://hark.ryan.ceo"];
+const DEFAULT_ROOT = resolve(import.meta.dirname, "..");
 
-for (const origin of forbiddenOrigins) {
-  if (nativePatch.includes(origin)) {
-    throw new Error(`Fork boundary violation: native patch references ${origin}`);
-  }
-}
+/** Generated top-level directories skipped ONLY by repo-relative path so `apps/expo/modules/*\/ios` is still scanned. */
+const SKIP_RELATIVE_DIRS = new Set([
+  "apps/expo/ios",
+  "apps/expo/android",
+  "apps/expo/.expo",
+  "apps/expo/dist",
+  "apps/expo/build",
+]);
 
-if (!nativePatch.includes("https://shark.shuv.dev/api/live-activity-interactions/")) {
-  throw new Error("Fork boundary violation: SHark Live Activity response endpoint is missing.");
-}
+/** Dependency/cache directory names skipped anywhere under `apps/expo`. */
+const SKIP_ANYWHERE_DIRS = new Set(["node_modules", ".expo"]);
 
-const SKIP_DIRS = new Set(["node_modules", ".expo", "ios", "android", "dist", "build"]);
 const BINARY_EXTENSIONS = new Set([
   ".png",
   ".jpg",
@@ -40,11 +34,15 @@ const BINARY_EXTENSIONS = new Set([
   ".pdf",
 ]);
 
+const FORBIDDEN_DOMAIN_PATTERNS = [
+  { label: "ryan.ceo", pattern: /(^|[^a-z0-9-])([a-z0-9-]+\.)*ryan\.ceo\b/i },
+  { label: "hark.fyi", pattern: /(^|[^a-z0-9-])([a-z0-9-]+\.)*hark\.fyi\b/i },
+];
+
 const FORBIDDEN_EXPO_PATTERNS = [
   { label: "ceo.ryan", pattern: /ceo\.ryan/i },
-  { label: "hark.fyi", pattern: /hark\.fyi/i },
-  { label: "hark.ryan.ceo", pattern: /hark\.ryan\.ceo/i },
-  { label: "9G68SMNHEU", pattern: /9G68SMNHEU/ },
+  ...FORBIDDEN_DOMAIN_PATTERNS,
+  { label: "9G68SMNHEU", pattern: /9G68SMNHEU/i },
   {
     label: "upstream EAS project ID (0fce08a7-f312-4b58-a907-85a648113946)",
     pattern: /0fce08a7-f312-4b58-a907-85a648113946/i,
@@ -52,33 +50,69 @@ const FORBIDDEN_EXPO_PATTERNS = [
   { label: "harkctl", pattern: /\bharkctl\b/i },
 ];
 
-function collectFiles(directory) {
+function toPosix(path) {
+  return path.split(sep).join("/");
+}
+
+function collectFiles(root, directory) {
   const results = [];
+  if (!existsSync(directory)) return results;
   for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const fullPath = join(directory, entry.name);
     if (entry.isDirectory()) {
-      if (SKIP_DIRS.has(entry.name)) continue;
-      results.push(...collectFiles(join(directory, entry.name)));
+      const rel = toPosix(relative(root, fullPath));
+      if (SKIP_ANYWHERE_DIRS.has(entry.name) || SKIP_RELATIVE_DIRS.has(rel)) continue;
+      results.push(...collectFiles(root, fullPath));
       continue;
     }
     if (BINARY_EXTENSIONS.has(extname(entry.name).toLowerCase())) continue;
-    results.push(join(directory, entry.name));
+    results.push(fullPath);
   }
   return results;
 }
 
-const expoRoot = resolve(root, "apps/expo");
-const violations = [];
-for (const file of collectFiles(expoRoot)) {
-  const contents = readFileSync(file, "utf8");
-  for (const { label, pattern } of FORBIDDEN_EXPO_PATTERNS) {
-    if (pattern.test(contents)) {
-      violations.push(`${relative(root, file)} references forbidden upstream identifier: ${label}`);
+export function checkForkBoundaries(root = DEFAULT_ROOT) {
+  const violations = [];
+  const patchesDir = resolve(root, "patches");
+  const patchName = existsSync(patchesDir)
+    ? readdirSync(patchesDir).find(
+        (name) => name.startsWith("expo-widgets@") && name.endsWith(".patch"),
+      )
+    : undefined;
+
+  if (!patchName) {
+    violations.push("expo-widgets patch is missing.");
+  } else {
+    const nativePatch = readFileSync(resolve(patchesDir, patchName), "utf8");
+    for (const { label, pattern } of FORBIDDEN_DOMAIN_PATTERNS) {
+      if (pattern.test(nativePatch)) {
+        violations.push(`patches/${patchName} references forbidden upstream domain: ${label}`);
+      }
+    }
+    if (!nativePatch.includes("https://shark.shuv.dev/api/live-activity-interactions/")) {
+      violations.push("SHark Live Activity response endpoint is missing from expo-widgets patch.");
     }
   }
+
+  const expoRoot = resolve(root, "apps/expo");
+  for (const file of collectFiles(root, expoRoot)) {
+    const contents = readFileSync(file, "utf8");
+    const rel = toPosix(relative(root, file));
+    for (const { label, pattern } of FORBIDDEN_EXPO_PATTERNS) {
+      if (pattern.test(contents)) {
+        violations.push(`${rel} references forbidden upstream identifier: ${label}`);
+      }
+    }
+  }
+
+  return { violations };
 }
 
-if (violations.length > 0) {
-  throw new Error(`Fork boundary violation(s) under apps/expo:\n  ${violations.join("\n  ")}`);
+const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  const { violations } = checkForkBoundaries();
+  if (violations.length > 0) {
+    throw new Error(`Fork boundary violation(s):\n  ${violations.join("\n  ")}`);
+  }
+  console.log("Fork-owned native endpoints and apps/expo boundaries are current.");
 }
-
-console.log("Fork-owned native endpoints and apps/expo boundaries are current.");

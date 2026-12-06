@@ -36,10 +36,12 @@ vi.mock("react-native", () => ({
 import { redirectSystemPath } from "../../app/+native-intent";
 import {
   destinationPath,
+  followLink,
   goTo,
   linkWhileRunning,
   normalizeSystemPath,
   setCurrentPath,
+  setNavigationRef,
   type TabLink,
   tabLinkOf,
   tabNavigatorCount,
@@ -47,6 +49,7 @@ import {
 
 afterEach(() => {
   vi.clearAllMocks();
+  setNavigationRef(null);
   setCurrentPath("/inbox");
 });
 
@@ -242,5 +245,126 @@ describe("navigation URL table", () => {
         routes: [{ name: "__root", state: { routes: [{ name: "(tabs)" }] } }],
       }),
     ).toBe(1);
+  });
+
+  it("retains and delivers root-screen query params (e.g. /apps?team=…) whether the tab is mounted or not", () => {
+    expect(tabLinkOf("/apps?team=team_previewacme01")).toEqual({
+      tab: "(apps)",
+      params: { team: "team_previewacme01" },
+    });
+    expect(tabLinkOf("hark://apps?team=team_previewacme01")).toEqual({
+      tab: "(apps)",
+      params: { team: "team_previewacme01" },
+    });
+
+    // Case 1: (apps) tab has not been mounted yet (no child stack state).
+    const dispatchUnmounted = vi.fn();
+    setNavigationRef({
+      dispatch: dispatchUnmounted,
+      getRootState: () => ({
+        key: "container",
+        routes: [
+          {
+            name: "__root",
+            state: {
+              key: "root-stack",
+              index: 0,
+              routes: [
+                {
+                  name: "(tabs)",
+                  state: {
+                    key: "tabs-nav",
+                    index: 0,
+                    routes: [
+                      {
+                        name: "(inbox)",
+                        state: { key: "inbox-stack", index: 0, routes: [{ name: "inbox" }] },
+                      },
+                      { name: "(apps)" },
+                      { name: "(teams)" },
+                    ],
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    });
+
+    goTo({ pathname: "/apps", params: { team: "team_previewacme01" } });
+    expect(dispatchUnmounted).toHaveBeenCalledWith({
+      type: "NAVIGATE",
+      payload: {
+        name: "(apps)",
+        params: { screen: "apps/index", params: { team: "team_previewacme01" } },
+      },
+      target: "tabs-nav",
+    });
+
+    // Case 2: (apps) tab is already mounted at its root screen with no team param.
+    const dispatchMounted = vi.fn();
+    setNavigationRef({
+      dispatch: dispatchMounted,
+      getRootState: () => ({
+        key: "container",
+        routes: [
+          {
+            name: "__root",
+            state: {
+              key: "root-stack",
+              index: 0,
+              routes: [
+                {
+                  name: "(tabs)",
+                  state: {
+                    key: "tabs-nav",
+                    index: 1,
+                    routes: [
+                      {
+                        name: "(inbox)",
+                        state: { key: "inbox-stack", index: 0, routes: [{ name: "inbox" }] },
+                      },
+                      {
+                        name: "(apps)",
+                        state: {
+                          key: "apps-stack",
+                          index: 0,
+                          routes: [{ key: "apps-root-1", name: "apps/index", params: {} }],
+                        },
+                      },
+                      { name: "(teams)" },
+                    ],
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    });
+
+    expect(followLink("shark://apps?team=team_previewacme01")).toBeNull();
+    expect(dispatchMounted).toHaveBeenCalledWith({
+      type: "NAVIGATE",
+      payload: { name: "(apps)" },
+      target: "tabs-nav",
+    });
+    expect(dispatchMounted).toHaveBeenCalledWith({
+      type: "RESET",
+      payload: expect.objectContaining({
+        key: "apps-stack",
+        index: 0,
+        routes: [
+          expect.objectContaining({
+            key: "apps-root-1",
+            name: "apps/index",
+            params: { team: "team_previewacme01" },
+          }),
+        ],
+        preloadedRoutes: [],
+      }),
+      target: "apps-stack",
+    });
   });
 });

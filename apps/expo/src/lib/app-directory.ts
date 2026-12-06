@@ -8,11 +8,12 @@ import { api, type OncallMeDto } from "./api";
 import { previewApps, previewOncallMe, previewTeams } from "./inbox-preview";
 import { previewPending, previewProjects } from "./project-preview";
 import { onPageClaimed } from "./teams";
-import { cacheApps, cachedApp } from "./web-apps";
+import { cacheApps, cachedApp, clearCachedApps } from "./web-apps";
 
 /**
  * Shared snapshot for tab bar badges, the pages accessory, the Apps and Teams
- * tabs, and keyboard shortcuts.
+ * tabs, and keyboard shortcuts. Scoped to the active signed-in user so account
+ * switches and sign-out never retain or publish stale data from another account.
  */
 export interface Directory {
   apps: AppDto[];
@@ -25,13 +26,18 @@ export interface Directory {
 }
 
 const NAVIGATION_REFRESH_MS = 5000;
-const simulatorPreview = __DEV__ && !Device.isDevice;
 
+function isSimulatorPreview(): boolean {
+  return typeof __DEV__ !== "undefined" && __DEV__ && !Device.isDevice;
+}
+
+let activeUserId: string | null = null;
+let scopeGeneration = 0;
 let current: Directory | null = null;
 let currentJson = "";
 let failed = false;
-let inflight: Promise<Directory> | null = null;
-let queued: Promise<Directory> | null = null;
+let inflight: { generation: number; task: Promise<Directory | null> } | null = null;
+let queued: { generation: number; task: Promise<Directory | null> } | null = null;
 let lastRefreshAt = 0;
 let loadsStarted = 0;
 const listeners = new Set<() => void>();
@@ -63,6 +69,26 @@ function notify() {
   for (const listener of listeners) listener();
 }
 
+/**
+ * Switches the active user scope (or clears it on sign-out with `null`).
+ * Drops any cached snapshot, cached apps, and pending loads from the previous
+ * user so in-flight responses for an earlier account are ignored.
+ */
+export function setDirectoryUser(userId: string | null): void {
+  if (userId === activeUserId) return;
+  activeUserId = userId;
+  scopeGeneration += 1;
+  current = null;
+  currentJson = "";
+  failed = false;
+  inflight = null;
+  queued = null;
+  lastRefreshAt = 0;
+  unreadChanges.clear();
+  clearCachedApps();
+  notify();
+}
+
 export function publishDirectory(directory: Directory): void {
   const json = JSON.stringify(directory);
   const changed = json !== currentJson || failed;
@@ -84,18 +110,23 @@ export function publishInboxCounts(counts: { unread: number; waiting: number }):
 }
 
 export function changeUnreadCount<T>(delta: number, request: Promise<T>): Promise<T> {
+  const generation = scopeGeneration;
   const change: UnreadChange = { delta, includedFrom: Number.POSITIVE_INFINITY };
   unreadChanges.add(change);
   shiftUnread(delta);
   return request.then(
     (result) => {
-      change.includedFrom = loadsStarted + 1;
-      void refreshDirectory().catch(() => {});
+      if (generation === scopeGeneration) {
+        change.includedFrom = loadsStarted + 1;
+        void refreshDirectory().catch(() => {});
+      }
       return result;
     },
     (error: unknown) => {
-      unreadChanges.delete(change);
-      shiftUnread(-delta);
+      if (generation === scopeGeneration) {
+        unreadChanges.delete(change);
+        shiftUnread(-delta);
+      }
       throw error;
     },
   );
@@ -121,7 +152,6 @@ async function loadDirectory(
 ): Promise<{ directory: Directory; countsLoaded: boolean }> {
   if (preview) {
     const apps = previewApps.map((app) => cachedApp(app.id) ?? app);
-    cacheApps(apps);
     return {
       directory: {
         apps,
@@ -140,7 +170,6 @@ async function loadDirectory(
     api.listTeams().catch(() => null),
     api.getMyOncall().catch(() => null),
   ]);
-  cacheApps(appResult.apps);
   return {
     directory: {
       apps: appResult.apps,
@@ -153,25 +182,39 @@ async function loadDirectory(
   };
 }
 
-export function refreshDirectory(): Promise<Directory> {
-  if (queued) return queued;
-  if (inflight) {
-    queued = inflight
-      .catch(() => undefined)
+export function refreshDirectory(): Promise<Directory | null> {
+  const preview = isSimulatorPreview();
+  if (!preview && activeUserId === null) return Promise.resolve(null);
+  const generation = scopeGeneration;
+  if (queued && queued.generation === generation) return queued.task;
+  if (inflight && inflight.generation === generation) {
+    const task = inflight.task
+      .catch(() => null)
       .then(() => {
-        queued = null;
-        return startLoad();
+        if (queued?.generation === generation) queued = null;
+        if (generation !== scopeGeneration) return null;
+        return startLoad(generation, preview);
       });
-    return queued;
+    queued = { generation, task };
+    return task;
   }
-  return startLoad();
+  return startLoad(generation, preview);
 }
 
-function startLoad(): Promise<Directory> {
+function startLoad(generation: number, preview: boolean): Promise<Directory | null> {
+  const loadUserId = activeUserId;
+  if (!preview && loadUserId === null) return Promise.resolve(null);
   lastRefreshAt = Date.now();
   const loadNumber = ++loadsStarted;
-  const task = loadDirectory(simulatorPreview)
+  const entry = {
+    generation,
+    task: Promise.resolve<Directory | null>(null),
+  };
+  const task = loadDirectory(preview)
     .then(({ directory: loaded, countsLoaded }) => {
+      // Ignore results from a load started for a previous user or before sign-out.
+      if (generation !== scopeGeneration || loadUserId !== activeUserId) return null;
+      cacheApps(loaded.apps);
       for (const change of unreadChanges) {
         if (change.includedFrom <= loadNumber) unreadChanges.delete(change);
       }
@@ -184,6 +227,7 @@ function startLoad(): Promise<Directory> {
       return directory;
     })
     .catch((error: unknown) => {
+      if (generation !== scopeGeneration || loadUserId !== activeUserId) return null;
       if (!failed) {
         failed = true;
         notify();
@@ -191,22 +235,30 @@ function startLoad(): Promise<Directory> {
       throw error;
     })
     .finally(() => {
-      inflight = null;
+      if (inflight === entry) inflight = null;
     });
-  inflight = task;
+  entry.task = task;
+  inflight = entry;
   return task;
 }
 
-export function useDirectoryRefresh(): void {
+export function useDirectoryRefresh(userId: string | null): void {
   const pathname = usePathname();
+
+  useEffect(() => {
+    setDirectoryUser(userId);
+    if (userId !== null) void refreshDirectory().catch(() => {});
+  }, [userId]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: navigating is the refresh signal.
   useEffect(() => {
+    if (userId === null) return;
     if (Date.now() - lastRefreshAt < NAVIGATION_REFRESH_MS) return;
     void refreshDirectory().catch(() => {});
-  }, [pathname]);
+  }, [pathname, userId]);
 
   useEffect(() => {
+    if (userId === null) return;
     const refresh = () => void refreshDirectory().catch(() => {});
     const received = Notifications.addNotificationReceivedListener(refresh);
     const claimed = onPageClaimed(refresh);
@@ -218,5 +270,5 @@ export function useDirectoryRefresh(): void {
       claimed();
       appState.remove();
     };
-  }, []);
+  }, [userId]);
 }

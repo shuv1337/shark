@@ -2,7 +2,6 @@ import type { AppDto, TeamDto } from "@hark/contracts";
 import * as Device from "expo-device";
 import * as Notifications from "expo-notifications";
 import { Redirect, useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
-import * as SecureStore from "expo-secure-store";
 import { StatusBar } from "expo-status-bar";
 import { SymbolView } from "expo-symbols";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -20,6 +19,7 @@ import {
 import { AppIcon } from "../../../../src/components/app-icon";
 import { api, type OncallMeDto } from "../../../../src/lib/api";
 import { useSession } from "../../../../src/lib/auth";
+import { readSecure } from "../../../../src/lib/device-storage";
 import { previewApps, previewOncallMe, previewTeams } from "../../../../src/lib/inbox-preview";
 import { createRefreshSequence } from "../../../../src/lib/inbox-refresh";
 import { DEVICE_ID_KEY } from "../../../../src/lib/interactions";
@@ -60,11 +60,26 @@ export default function AppsScreen() {
   const highlight = useRef(new Animated.Value(0)).current;
   const refreshSequence = useRef(createRefreshSequence()).current;
 
-  useEffect(() => {
-    void SecureStore.getItemAsync(DEVICE_ID_KEY)
-      .catch(() => null)
-      .then((value) => setDeviceId(value ?? (simulatorPreview ? "preview-device" : "")));
+  const loadDeviceId = useCallback(async () => {
+    const value = await readSecure(DEVICE_ID_KEY, simulatorPreview);
+    return value ?? (simulatorPreview ? "preview-device" : "");
   }, [simulatorPreview]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void loadDeviceId()
+      .then((value) => {
+        if (!cancelled) setDeviceId(value);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setLoadError(true);
+        setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [loadDeviceId]);
 
   const refresh = useCallback(async () => {
     const token = refreshSequence.begin();
@@ -141,6 +156,11 @@ export default function AppsScreen() {
   const onRefresh = async () => {
     setRefreshing(true);
     try {
+      if (!deviceId) {
+        const resolved = await loadDeviceId();
+        setDeviceId(resolved);
+        if (!resolved) return;
+      }
       await refresh();
     } catch {
       setLoadError(true);

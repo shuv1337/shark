@@ -16,7 +16,7 @@ import {
 } from "react-native";
 import { api } from "../src/lib/api";
 import { useSession } from "../src/lib/auth";
-import { APNS_TOKEN_KEY, EXPO_TOKEN_KEY } from "../src/lib/device-storage";
+import { APNS_TOKEN_KEY, EXPO_TOKEN_KEY, readSecure } from "../src/lib/device-storage";
 import { isSimulatorPreview } from "../src/lib/inbox-preview";
 import {
   DEVICE_ID_KEY,
@@ -44,15 +44,21 @@ export default function DeviceScreen() {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
     void refreshPermission();
-    void Promise.all([
-      SecureStore.getItemAsync(EXPO_TOKEN_KEY).catch(() => null),
-      SecureStore.getItemAsync(DEVICE_ID_KEY).catch(() => null),
-    ])
+    void Promise.all([readSecure(EXPO_TOKEN_KEY), readSecure(DEVICE_ID_KEY)])
       .then(([token, deviceId]) => {
+        if (cancelled) return;
         if (token && deviceId) setRegistration("registered");
+        setStorageHydrated(true);
       })
-      .finally(() => setStorageHydrated(true));
+      .catch(() => {
+        if (cancelled) return;
+        setLastError("Could not read saved device registration. Please try again.");
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [refreshPermission]);
 
   const requestPermission = async () => {
@@ -98,7 +104,7 @@ export default function DeviceScreen() {
             : SecureStore.deleteItemAsync(APNS_TOKEN_KEY),
         ]);
         setRegistration("registered");
-        void flushInteractionResponses();
+        void flushInteractionResponses().catch(() => {});
         refreshLiveActivityTokenSync(registered.device.id);
         if (!preserveReadyState) router.replace("/inbox");
       } catch (error) {
@@ -174,6 +180,15 @@ export default function DeviceScreen() {
         actionLabel="Register"
       />
       {registration === "working" ? <ActivityIndicator color={colors.accent} /> : null}
+      {ready || isSimulatorPreview ? (
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => router.replace("/inbox")}
+          style={({ pressed }) => [styles.continueButton, pressed && styles.continueButtonPressed]}
+        >
+          <Text style={styles.continueButtonText}>Continue to Inbox</Text>
+        </Pressable>
+      ) : null}
       {lastError ? <Text style={styles.error}>{lastError}</Text> : null}
     </ScrollView>
   );
@@ -262,5 +277,20 @@ const styles = StyleSheet.create({
     backgroundColor: colors.accentSoft,
   },
   actionText: { color: colors.accent, fontFamily: fonts.semibold, fontSize: 12 },
+  continueButton: {
+    minHeight: 50,
+    alignItems: "center",
+    justifyContent: "center",
+    marginTop: 12,
+    borderRadius: 25,
+    backgroundColor: colors.accent,
+  },
+  continueButtonPressed: { opacity: 0.8 },
+  continueButtonText: {
+    color: colors.accentForeground,
+    fontFamily: fonts.semibold,
+    fontSize: 15,
+    letterSpacing: tightTracking(15),
+  },
   error: { marginTop: 12, color: colors.danger, fontFamily: fonts.regular, fontSize: 13 },
 });

@@ -129,9 +129,16 @@ export function escapeTopSheet(): boolean {
 /** The three tabs' stacks (`app/(tabs)`). */
 export type TabName = "(inbox)" | "(apps)" | "(teams)";
 
-/** Where a link into a tab goes: the tab, and the screen above its root. */
+const TAB_ROOT_SCREEN: Record<TabName, string> = {
+  "(inbox)": "inbox",
+  "(apps)": "apps/index",
+  "(teams)": "teams/index",
+};
+
+/** Where a link into a tab goes: the tab, optional root-screen params, and the screen above its root. */
 export interface TabLink {
   tab: TabName;
+  params?: Record<string, string>;
   screen?: { name: string; params: Record<string, string> };
 }
 
@@ -196,10 +203,12 @@ export function tabLinkOf(path: string): TabLink | null {
     name,
     params: { ...query, ...extra },
   });
+  const root = (tab: TabName): TabLink =>
+    Object.keys(query).length > 0 ? { tab, params: query } : { tab };
   switch (first) {
     case "inbox":
     case "projects":
-      return second ? null : { tab: "(inbox)" };
+      return second ? null : root("(inbox)");
     case "inbox-detail":
       return second ? null : { tab: "(inbox)", screen: screen("inbox-detail") };
     case "notification-detail":
@@ -213,11 +222,11 @@ export function tabLinkOf(path: string): TabLink | null {
         ? { tab: "(inbox)", screen: screen("notification/[id]", { id: second }) }
         : null;
     case "apps":
-      return second ? null : { tab: "(apps)" };
+      return second ? null : root("(apps)");
     case "teams":
       return second
         ? { tab: "(teams)", screen: screen("teams/[id]", { id: second }) }
-        : { tab: "(teams)" };
+        : root("(teams)");
     case "oncall":
       return second ? null : { tab: "(teams)", screen: screen("oncall") };
     default:
@@ -249,6 +258,7 @@ function openTabLink(path: string): boolean {
   const above = root.routes.length - 1 - tabsIndex;
   if (above > 0) navigationRef.dispatch({ ...StackActions.pop(above), target: root.key });
   const home = stack?.routes[0];
+  const rootParams = link.params;
   if (!stack || !home) {
     const target = link.screen;
     navigationRef.dispatch({
@@ -258,7 +268,12 @@ function openTabLink(path: string): boolean {
               name: link.tab,
               params: { screen: target.name, params: target.params, initial: false },
             }
-          : { name: link.tab },
+          : rootParams
+            ? {
+                name: link.tab,
+                params: { screen: TAB_ROOT_SCREEN[link.tab], params: rootParams },
+              }
+            : { name: link.tab },
       ),
       target: tabs.key,
     });
@@ -267,13 +282,20 @@ function openTabLink(path: string): boolean {
   navigationRef.dispatch({ ...CommonActions.navigate({ name: link.tab }), target: tabs.key });
   const top = stack.routes[stack.routes.length - 1];
   const target = link.screen;
+  const homeMatches = !rootParams || sameParams(home.params, rootParams);
   const showing =
     target &&
     stack.routes.length === 2 &&
     top?.name === target.name &&
     sameParams(top.params, target.params);
-  if (showing || (!target && stack.routes.length === 1)) return true;
-  const routes = target ? [home, { name: target.name, params: target.params }] : [home];
+  if (showing || (!target && stack.routes.length === 1 && homeMatches)) return true;
+  const nextHome = rootParams
+    ? {
+        ...home,
+        params: { ...(home.params as Record<string, unknown> | undefined), ...rootParams },
+      }
+    : home;
+  const routes = target ? [nextHome, { name: target.name, params: target.params }] : [nextHome];
   navigationRef.dispatch({
     ...CommonActions.reset({
       ...stack,
@@ -429,12 +451,16 @@ function tabNavigatorPaths(state: unknown): string[] {
 }
 
 /** Root layout only: connects `navigation.ts` to the root container. */
+export function setNavigationRef(ref: NavigationRef | null): void {
+  navigationRef = ref;
+}
+
 export function useNavigationForLinks(): void {
   const navigation = useNavigationContainerRef();
   useEffect(() => {
-    navigationRef = navigation as unknown as NavigationRef;
+    setNavigationRef(navigation as unknown as NavigationRef);
     return () => {
-      navigationRef = null;
+      setNavigationRef(null);
     };
   }, [navigation]);
   useEffect(() => {

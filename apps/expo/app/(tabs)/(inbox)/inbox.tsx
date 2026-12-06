@@ -7,7 +7,6 @@ import {
 } from "@hark/contracts";
 import * as Notifications from "expo-notifications";
 import { Redirect, useFocusEffect, useRouter } from "expo-router";
-import * as SecureStore from "expo-secure-store";
 import { StatusBar } from "expo-status-bar";
 import { SymbolView } from "expo-symbols";
 import { useCallback, useEffect, useState } from "react";
@@ -23,6 +22,7 @@ import {
 } from "react-native";
 import { api } from "../../../src/lib/api";
 import { useSession } from "../../../src/lib/auth";
+import { readSecure } from "../../../src/lib/device-storage";
 import {
   isSimulatorPreview,
   previewInboxItems,
@@ -58,7 +58,19 @@ export default function InboxScreen() {
       setDeviceReady(true);
       return;
     }
-    void SecureStore.getItemAsync(DEVICE_ID_KEY).then((id) => setDeviceReady(Boolean(id)));
+    let cancelled = false;
+    void readSecure(DEVICE_ID_KEY)
+      .then((id) => {
+        if (!cancelled) setDeviceReady(Boolean(id));
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setError("Could not read saved device state. Pull down to try again.");
+        setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const load = useCallback(
@@ -102,7 +114,15 @@ export default function InboxScreen() {
   const refresh = async () => {
     setRefreshing(true);
     try {
+      if (!deviceReady && !isSimulatorPreview) {
+        const id = await readSecure(DEVICE_ID_KEY);
+        const ready = Boolean(id);
+        setDeviceReady(ready);
+        if (!ready) return;
+      }
       await load();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not load inbox");
     } finally {
       setRefreshing(false);
     }

@@ -22,9 +22,10 @@ import {
   View,
 } from "react-native";
 import { api } from "../../src/lib/api";
+import { setDirectoryUser } from "../../src/lib/app-directory";
 import { type AppIconOption, appIconLabel, appIconOptions } from "../../src/lib/app-icons";
 import { authClient, useSession } from "../../src/lib/auth";
-import { APNS_TOKEN_KEY, EXPO_TOKEN_KEY } from "../../src/lib/device-storage";
+import { APNS_TOKEN_KEY, EXPO_TOKEN_KEY, readSecure } from "../../src/lib/device-storage";
 import { previewTeams } from "../../src/lib/inbox-preview";
 import { clearInteractionResponses, DEVICE_ID_KEY } from "../../src/lib/interactions";
 import { backOr, leaveAppTo, leaveSheetThenPush } from "../../src/lib/navigation";
@@ -58,19 +59,30 @@ export default function SettingsScreen() {
   }, [simulatorPreview]);
 
   useEffect(() => {
-    void Promise.all([
-      Notifications.getPermissionsAsync(),
-      SecureStore.getItemAsync(DEVICE_ID_KEY).catch(() => null),
-      api.listDevices().catch(() => ({ devices: [] })),
-    ]).then(([permission, deviceId, result]) => {
-      setNotificationsAllowed(permission.granted);
-      setRegistered(Boolean(deviceId));
-      setLiveActivitiesCapable(
-        result.devices.find((registeredDevice) => registeredDevice.id === deviceId)
-          ?.liveActivitiesCapable ?? false,
-      );
+    let cancelled = false;
+    void Notifications.getPermissionsAsync().then((permission) => {
+      if (!cancelled) setNotificationsAllowed(permission.granted);
     });
-  }, []);
+    void Promise.all([
+      readSecure(DEVICE_ID_KEY, simulatorPreview),
+      api.listDevices().catch(() => ({ devices: [] })),
+    ])
+      .then(([deviceId, result]) => {
+        if (cancelled) return;
+        setRegistered(Boolean(deviceId));
+        setLiveActivitiesCapable(
+          result.devices.find((registeredDevice) => registeredDevice.id === deviceId)
+            ?.liveActivitiesCapable ?? false,
+        );
+      })
+      .catch(() => {
+        // Leave device registration status unknown (`null`) on storage error
+        // so Settings never misreports a registered device as unregistered.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [simulatorPreview]);
 
   if (!isPending && !session && !simulatorPreview) return <Redirect href="/" />;
 
@@ -92,13 +104,16 @@ export default function SettingsScreen() {
         style: "destructive",
         onPress: () => {
           void (async () => {
-            const expoPushToken = await SecureStore.getItemAsync(EXPO_TOKEN_KEY);
+            const expoPushToken = await readSecure(EXPO_TOKEN_KEY, simulatorPreview).catch(
+              () => null,
+            );
             try {
               if (expoPushToken) await api.unregisterDevice({ expoPushToken });
             } catch {
               // Best effort; stale tokens are also deactivated server-side.
             }
             await clearDevice();
+            setDirectoryUser(null);
             await authClient.signOut();
             leaveAppTo("/");
           })();
@@ -119,13 +134,14 @@ export default function SettingsScreen() {
           onPress: () => {
             void (async () => {
               try {
-                const expoPushToken = await SecureStore.getItemAsync(EXPO_TOKEN_KEY);
+                const expoPushToken = await readSecure(EXPO_TOKEN_KEY, simulatorPreview);
                 if (expoPushToken) await api.unregisterDevice({ expoPushToken });
                 const result = await authClient.deleteUser();
                 if (result.error) {
                   throw new Error(result.error.message ?? "Account deletion was not completed");
                 }
                 await clearDevice();
+                setDirectoryUser(null);
                 leaveAppTo("/");
               } catch (error) {
                 Alert.alert(

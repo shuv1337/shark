@@ -29,7 +29,7 @@ describe("Expo application config", () => {
     const config = createConfig({ config: {} } as ConfigContext);
 
     expect(config.version).toBe("1.0.0");
-    expect(config.scheme).toBe("shark");
+    expect(config.scheme).toEqual(["shark", "hark"]);
     expect(config.userInterfaceStyle).toBe("automatic");
     expect(config.ios?.deploymentTarget).toBe("26.0");
     expect(config.plugins).toContainEqual([

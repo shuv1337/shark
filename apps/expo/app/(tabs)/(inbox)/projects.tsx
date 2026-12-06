@@ -8,7 +8,6 @@ import type {
 import * as Device from "expo-device";
 import * as Notifications from "expo-notifications";
 import { Redirect, useFocusEffect, useRouter } from "expo-router";
-import * as SecureStore from "expo-secure-store";
 import { StatusBar } from "expo-status-bar";
 import { SymbolView } from "expo-symbols";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -29,6 +28,7 @@ import {
 } from "react-native";
 import { ApiError, api } from "../../../src/lib/api";
 import { useSession } from "../../../src/lib/auth";
+import { readSecure } from "../../../src/lib/device-storage";
 import { createFocusRefreshPolicy, createRefreshSequence } from "../../../src/lib/inbox-refresh";
 import { DEVICE_ID_KEY, submitInboxInteraction } from "../../../src/lib/interactions";
 import {
@@ -71,11 +71,26 @@ export default function InboxScreen() {
   // slow stale response never overwrites fresher state or the badge.
   const refreshSequence = useRef(createRefreshSequence()).current;
 
-  useEffect(() => {
-    void SecureStore.getItemAsync(DEVICE_ID_KEY)
-      .catch(() => null)
-      .then((value) => setDeviceId(value ?? (simulatorPreview ? "preview-device" : "")));
+  const loadDeviceId = useCallback(async () => {
+    const value = await readSecure(DEVICE_ID_KEY, simulatorPreview);
+    return value ?? (simulatorPreview ? "preview-device" : "");
   }, [simulatorPreview]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void loadDeviceId()
+      .then((value) => {
+        if (!cancelled) setDeviceId(value);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setLoadError(true);
+        setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [loadDeviceId]);
 
   const refreshSummary = useCallback(
     async (token: number) => {
@@ -199,6 +214,11 @@ export default function InboxScreen() {
   const onRefresh = async () => {
     setRefreshing(true);
     try {
+      if (!deviceId) {
+        const resolved = await loadDeviceId();
+        setDeviceId(resolved);
+        if (!resolved) return;
+      }
       await refreshAll();
     } catch {
       setLoadError(true);

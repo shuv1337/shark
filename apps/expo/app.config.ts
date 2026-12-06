@@ -18,7 +18,8 @@ export default ({ config: _config }: ConfigContext): ExpoConfig => {
     slug: "shark-shuv",
     version: "1.0.0",
     icon: "./assets/icon.png",
-    scheme: "shark",
+    // "shark" is primary; "hark" is kept as a legacy URL scheme alias.
+    scheme: ["shark", "hark"],
     orientation: "portrait",
     userInterfaceStyle: "automatic",
     platforms: ["ios"],

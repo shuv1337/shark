@@ -8,7 +8,9 @@ const state = vi.hoisted(() => ({
   }>,
   badgeCounts: [] as number[],
   cookie: "session" as string | undefined,
+  isDevice: true,
   store: new Map<string, string>(),
+  storeReadError: undefined as Error | undefined,
   submissions: [] as Array<{ id: string; input: Record<string, unknown> }>,
   pageAcks: [] as Array<{ id: string; responseToken?: string }>,
   pageAckError: undefined as unknown,
@@ -17,8 +19,17 @@ const state = vi.hoisted(() => ({
     | undefined,
 }));
 
+vi.mock("expo-device", () => ({
+  get isDevice() {
+    return state.isDevice;
+  },
+}));
+
 vi.mock("expo-secure-store", () => ({
-  getItemAsync: async (key: string) => state.store.get(key) ?? null,
+  getItemAsync: async (key: string) => {
+    if (state.storeReadError) throw state.storeReadError;
+    return state.store.get(key) ?? null;
+  },
   setItemAsync: async (key: string, value: string) => {
     state.store.set(key, value);
   },
@@ -127,6 +138,8 @@ afterEach(async () => {
   vi.clearAllMocks();
   setNotificationNavigation();
   state.cookie = "session";
+  state.isDevice = true;
+  state.storeReadError = undefined;
   state.categories.length = 0;
   state.badgeCounts.length = 0;
   state.submit = undefined;
@@ -256,12 +269,15 @@ describe("notification tap routing", () => {
     expect(Linking.openURL).not.toHaveBeenCalled();
   });
 
-  it("preserves legacy URL-only taps when SSHuv forwarding is disabled", async () => {
-    vi.mocked(Linking.openURL).mockResolvedValue(undefined);
-    const url = "https://example.test/legacy";
-    await handleNotificationResponse(urlOnlyResponse(url), undefined, "");
-    expect(Linking.openURL).toHaveBeenCalledWith(url);
-  });
+  it.each(["", undefined])(
+    "never opens raw push URLs externally when SSHuv forwarding is unset (%j)",
+    async (prefix) => {
+      vi.mocked(Linking.openURL).mockResolvedValue(undefined);
+      const url = "https://example.test/legacy";
+      await handleNotificationResponse(urlOnlyResponse(url), undefined, prefix);
+      expect(Linking.openURL).not.toHaveBeenCalled();
+    },
+  );
 
   it("forwards a valid URL-only SSHuv tap without requiring notification detail", async () => {
     vi.mocked(Linking.openURL).mockResolvedValue(undefined);
@@ -359,6 +375,19 @@ describe("interaction response queue", () => {
 
     await Promise.all([flushInteractionResponses(), flushInteractionResponses()]);
     expect(state.submissions.map(({ id }) => id)).toEqual(["int_once"]);
+  });
+
+  it("rejects flush when SecureStore fails on a physical device instead of reporting success", async () => {
+    state.store.set(
+      QUEUE_KEY,
+      JSON.stringify([
+        { interactionId: "int_locked", input: { action: "approve", actionDigest: DIGEST } },
+      ]),
+    );
+    state.isDevice = true;
+    state.storeReadError = new Error("Keychain locked");
+    await expect(flushInteractionResponses()).rejects.toThrow("Keychain locked");
+    expect(state.submissions).toHaveLength(0);
   });
 });
 
@@ -472,5 +501,14 @@ describe("on-call pages", () => {
     );
     expect(Linking.openURL).not.toHaveBeenCalled();
     expect(open).not.toHaveBeenCalled();
+  });
+
+  it("catches navigation failures without rejecting notification handling", async () => {
+    const open = vi.fn(() => Promise.reject(new Error("navigation failed")));
+    setNotificationNavigation({ open });
+    await expect(
+      handleNotificationResponse(pageResponse("expo.modules.notifications.actions.DEFAULT")),
+    ).resolves.toBeUndefined();
+    expect(open).toHaveBeenCalledTimes(1);
   });
 });

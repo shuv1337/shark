@@ -13,10 +13,33 @@ export function orderedApps(directory: Directory | null): AppDto[] {
   return [...grouped.personal, ...grouped.teams.flatMap((team) => team.apps)];
 }
 
+/** Builds the native hardware keyboard shortcut list for the current UI state. */
+export function buildKeyCommands(apps: AppDto[], sheetOnTop: boolean): KeyCommand[] {
+  const commands: KeyCommand[] = [
+    { id: "apps", input: "0", modifiers: ["command"], title: "Apps" },
+    ...apps.map((app, index) => ({
+      id: `app:${app.id}`,
+      input: String(index + 1),
+      modifiers: ["command"] as KeyCommand["modifiers"],
+      title: app.name,
+    })),
+    { id: "inbox", input: "i", modifiers: ["command", "shift"], title: "Inbox" },
+    { id: "settings", input: ",", modifiers: ["command"], title: "Settings" },
+  ];
+  if (sheetOnTop) {
+    commands.push(
+      { id: "closeSheet", input: "escape", modifiers: [], title: "Close" },
+      { id: "closeSheetW", input: "w", modifiers: ["command"], title: "Close" },
+    );
+  }
+  return commands;
+}
+
 /**
  * Hardware keyboard shortcuts on iPad (hold ⌘ to list them): ⌘0 Apps, ⌘1–9
- * the first nine web apps, ⇧⌘I Inbox, ⌘, Settings; inside a web app also ⌘R,
- * ⌘[, ⌘] and ⌘W; with a sheet up, Esc and ⌘W close it.
+ * the first nine web apps, ⇧⌘I Inbox, ⌘, Settings; with a sheet up, Esc and
+ * ⌘W close it. Web-view shortcuts (⌘R, ⌘[, ⌘], ⌘W) are intentionally omitted
+ * until the web-app viewer binds handlers for them.
  */
 export function KeyboardShortcuts() {
   const pathname = usePathname();
@@ -25,37 +48,18 @@ export function KeyboardShortcuts() {
   const topRoute = stackState?.routes?.[stackState.index ?? 0]?.name;
   const sheetOnTop = topRoute !== undefined && SHEET_ROUTES.has(topRoute);
   const apps = orderedApps(directory).slice(0, 9);
-  const inWebApp = pathname.startsWith("/web/");
   const appKey = apps.map((app) => `${app.id}:${app.name}`).join("|");
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: appKey stands in for apps.
   useEffect(() => {
-    const commands: KeyCommand[] = [
-      { id: "apps", input: "0", modifiers: ["command"], title: "Apps" },
-      ...apps.map((app, index) => ({
-        id: `app:${app.id}`,
-        input: String(index + 1),
-        modifiers: ["command"] as KeyCommand["modifiers"],
-        title: app.name,
-      })),
-      { id: "inbox", input: "i", modifiers: ["command", "shift"], title: "Inbox" },
-      { id: "settings", input: ",", modifiers: ["command"], title: "Settings" },
-    ];
-    if (sheetOnTop) {
-      commands.push(
-        { id: "closeSheet", input: "escape", modifiers: [], title: "Close" },
-        { id: "closeSheetW", input: "w", modifiers: ["command"], title: "Close" },
-      );
-    } else if (inWebApp) {
-      commands.push(
-        { id: "reload", input: "r", modifiers: ["command"], title: "Reload" },
-        { id: "back", input: "[", modifiers: ["command"], title: "Back" },
-        { id: "forward", input: "]", modifiers: ["command"], title: "Forward" },
-        { id: "close", input: "w", modifiers: ["command"], title: "Back to SHark" },
-      );
-    }
-    setKeyCommands(commands);
-  }, [appKey, inWebApp, sheetOnTop]);
+    setKeyCommands(buildKeyCommands(apps, sheetOnTop));
+  }, [appKey, sheetOnTop]);
+
+  useEffect(() => {
+    return () => {
+      setKeyCommands([]);
+    };
+  }, []);
 
   const pathRef = useRef(pathname);
   pathRef.current = pathname;
