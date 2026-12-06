@@ -4,15 +4,19 @@ const state = vi.hoisted(() => ({
   presented: [] as Array<{ request: { identifier: string; content: { data: unknown } } }>,
   dismissed: [] as string[],
   failPresentationLookup: false,
+  getPresentedHook: null as (() => Promise<void>) | null,
+  dismissHook: null as ((identifier: string) => Promise<void>) | null,
   task: undefined as ((input: { data: unknown; error: unknown }) => Promise<number>) | undefined,
 }));
 
 vi.mock("expo-notifications", () => ({
   BackgroundNotificationTaskResult: { NewData: 0, NoData: 1, Failed: 2 },
   dismissNotificationAsync: async (identifier: string) => {
+    if (state.dismissHook) await state.dismissHook(identifier);
     state.dismissed.push(identifier);
   },
   getPresentedNotificationsAsync: async () => {
+    if (state.getPresentedHook) await state.getPresentedHook();
     if (state.failPresentationLookup) throw new Error("lookup failed");
     return state.presented;
   },
@@ -41,6 +45,8 @@ beforeEach(() => {
   state.presented = [];
   state.dismissed = [];
   state.failPresentationLookup = false;
+  state.getPresentedHook = null;
+  state.dismissHook = null;
 });
 
 describe("notification withdrawals", () => {
@@ -192,5 +198,45 @@ describe("notification withdrawals", () => {
     await expect(task({ data: command, error: new Error("task failed") })).resolves.toBe(
       Notifications.BackgroundNotificationTaskResult.Failed,
     );
+  });
+
+  it("aborts dismissNotificationsForPage when the account predicate flips during enumeration or between dismissals (item 8)", async () => {
+    state.presented = [
+      {
+        request: {
+          identifier: "page-1-a",
+          content: { data: { categoryId: "HARK_PAGE_V1", pageId: "page_1", v: 1 } },
+        },
+      },
+      {
+        request: {
+          identifier: "page-1-b",
+          content: { data: { categoryId: "HARK_PAGE_V1", pageId: "page_1", v: 1 } },
+        },
+      },
+    ];
+
+    // 1. Account changes while getPresentedNotificationsAsync() is awaiting -> 0 dismissals!
+    let sameAccount = true;
+    let releaseEnumeration!: () => void;
+    state.getPresentedHook = () =>
+      new Promise<void>((resolve) => {
+        releaseEnumeration = resolve;
+      });
+
+    const pending = dismissNotificationsForPage("page_1", () => sameAccount);
+    sameAccount = false;
+    releaseEnumeration();
+    await expect(pending).resolves.toBe(0);
+    expect(state.dismissed).toEqual([]);
+
+    // 2. Account changes between dismissing first and second matching notification -> stops before second!
+    state.getPresentedHook = null;
+    sameAccount = true;
+    state.dismissHook = async (identifier) => {
+      if (identifier === "page-1-a") sameAccount = false;
+    };
+    await expect(dismissNotificationsForPage("page_1", () => sameAccount)).resolves.toBe(1);
+    expect(state.dismissed).toEqual(["page-1-a"]);
   });
 });

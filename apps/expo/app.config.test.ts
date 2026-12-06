@@ -7,7 +7,6 @@ const require = createRequire(import.meta.url);
 const SHARK_EAS_PROJECT_ID = "af59c084-62af-40bd-b679-2d05bafa4746";
 const originalProjectId = process.env.EAS_PROJECT_ID;
 const originalBuildProfile = process.env.EAS_BUILD_PROFILE;
-const originalSharkIpad = process.env.SHARK_IPAD;
 
 afterEach(() => {
   if (originalProjectId === undefined) delete process.env.EAS_PROJECT_ID;
@@ -15,16 +14,12 @@ afterEach(() => {
 
   if (originalBuildProfile === undefined) delete process.env.EAS_BUILD_PROFILE;
   else process.env.EAS_BUILD_PROFILE = originalBuildProfile;
-
-  if (originalSharkIpad === undefined) delete process.env.SHARK_IPAD;
-  else process.env.SHARK_IPAD = originalSharkIpad;
 });
 
 describe("Expo application config", () => {
   it("targets iOS 26.0 in both ios.deploymentTarget and expo-build-properties", () => {
     delete process.env.EAS_PROJECT_ID;
     delete process.env.EAS_BUILD_PROFILE;
-    delete process.env.SHARK_IPAD;
 
     const config = createConfig({ config: {} } as ConfigContext);
 
@@ -79,20 +74,10 @@ describe("Expo application config", () => {
     ]);
   });
 
-  it("gates iPad support behind SHARK_IPAD=1", () => {
-    delete process.env.SHARK_IPAD;
-    const phoneOnly = createConfig({ config: {} } as ConfigContext);
-    expect(phoneOnly.ios?.supportsTablet).toBe(false);
-    expect(phoneOnly.ios?.infoPlist?.["UISupportedInterfaceOrientations~ipad"]).toBeUndefined();
-
-    process.env.SHARK_IPAD = "0";
-    const explicitlyOff = createConfig({ config: {} } as ConfigContext);
-    expect(explicitlyOff.ios?.supportsTablet).toBe(false);
-
-    process.env.SHARK_IPAD = "1";
-    const withIpad = createConfig({ config: {} } as ConfigContext);
-    expect(withIpad.ios?.supportsTablet).toBe(true);
-    expect(withIpad.ios?.infoPlist?.["UISupportedInterfaceOrientations~ipad"]).toEqual([
+  it("enables iPad support and all iPad orientations unconditionally", () => {
+    const config = createConfig({ config: {} } as ConfigContext);
+    expect(config.ios?.supportsTablet).toBe(true);
+    expect(config.ios?.infoPlist?.["UISupportedInterfaceOrientations~ipad"]).toEqual([
       "UIInterfaceOrientationPortrait",
       "UIInterfaceOrientationPortraitUpsideDown",
       "UIInterfaceOrientationLandscapeLeft",

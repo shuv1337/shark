@@ -40,7 +40,14 @@ import { EmptyState, ErrorState, isNetworkError, LoadingState } from "../../../s
 import { ActionRow, Cell, LabeledRow, List, Section, useStackedRows } from "../../../src/ui/list";
 import { StatusDot } from "../../../src/ui/status-dot";
 import { Text } from "../../../src/ui/text";
-import { colors, paletteForScheme, radius, space, typography } from "../../../src/ui/tokens";
+import {
+  colors,
+  metrics,
+  paletteForScheme,
+  radius,
+  space,
+  typography,
+} from "../../../src/ui/tokens";
 
 async function findQueuedAction(interactionId: string): Promise<InboxDetailActionKind | null> {
   let found: InboxDetailActionKind | null = null;
@@ -533,26 +540,40 @@ function InboxDetailContent({
 
       {events.length > 0 ? (
         <Section title="Timeline">
-          {events.map((event) => (
-            <Cell key={event.id} style={styles.timelineCell}>
-              <View style={styles.timelineDotWrap}>
-                <StatusDot color="accent" size={8} />
-              </View>
-              <View style={styles.timelineCopy}>
-                <Text variant="subheadline" weight="600">
-                  {event.result ?? timelineEventLabel(event.kind)}
-                </Text>
-                {event.detail ? (
-                  <Text color="secondaryLabel" variant="footnote">
-                    {event.detail}
+          {events.map((event) => {
+            const label = event.result ?? timelineEventLabel(event.kind);
+            const at = formatDateTime(event.occurredAt);
+            return (
+              <Cell
+                accessibilityLabel={spoken(label, event.detail, at)}
+                accessible
+                key={event.id}
+                separatorInset={metrics.rowPaddingHorizontal + 8 + space.s}
+                style={styles.timelineCell}
+              >
+                <View
+                  accessibilityElementsHidden
+                  importantForAccessibility="no-hide-descendants"
+                  style={styles.timelineDotWrap}
+                >
+                  <StatusDot color="accent" size={8} />
+                </View>
+                <View style={styles.timelineCopy}>
+                  <Text variant="subheadline" weight="600">
+                    {label}
                   </Text>
-                ) : null}
-                <Text color="tertiaryLabel" variant="footnote">
-                  {formatDateTime(event.occurredAt)}
-                </Text>
-              </View>
-            </Cell>
-          ))}
+                  {event.detail ? (
+                    <Text color="secondaryLabel" variant="footnote">
+                      {event.detail}
+                    </Text>
+                  ) : null}
+                  <Text color="tertiaryLabel" variant="footnote">
+                    {at}
+                  </Text>
+                </View>
+              </Cell>
+            );
+          })}
         </Section>
       ) : null}
     </>

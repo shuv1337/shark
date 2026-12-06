@@ -33,7 +33,11 @@ export const lightPalette = {
   accent: "#B64E36",
   accentPressed: "#9F422F",
   accentSoft: "rgba(182, 78, 54, 0.10)",
+  /** Prominent native toolbar tint (white UIKit label >= 4.5:1 in light and dark). */
+  prominentAccent: "#B64E36",
   danger: "#C93B2C",
+  /** High-contrast danger text on `dangerSoft` pills/capsules (>= 4.5:1). */
+  dangerOnSoft: "#A32A1E",
   dangerSoft: "#FBEAE7",
   warning: "#D48A16",
   onAccent: "#FFFFFF",
@@ -57,7 +61,9 @@ export const darkPalette = {
   accent: "#DE6B56",
   accentPressed: "#E87B66",
   accentSoft: "rgba(222, 107, 86, 0.18)",
+  prominentAccent: "#B64E36",
   danger: "#FCA5A5",
+  dangerOnSoft: "#FCA5A5",
   dangerSoft: "rgba(252, 165, 165, 0.16)",
   warning: "#FFB44A",
   onAccent: "#0C1119",
@@ -73,7 +79,10 @@ const highContrastLight: Partial<Palette> = {
   fill: "#E4E1DA",
   fillPressed: "#D9D6CE",
   accent: "#9F422F",
+  accentPressed: "#883525",
+  prominentAccent: "#9F422F",
   danger: "#A32A1E",
+  dangerOnSoft: "#8A2117",
 };
 
 /** Increase Contrast dark overrides. */
@@ -86,7 +95,10 @@ const highContrastDark: Partial<Palette> = {
   fill: "rgba(255, 255, 255, 0.14)",
   fillPressed: "rgba(255, 255, 255, 0.22)",
   accent: "#E87B66",
+  accentPressed: "#F29A88",
+  prominentAccent: "#9F422F",
   danger: "#FECACA",
+  dangerOnSoft: "#FECACA",
 };
 
 /** Light palette alias for APIs that require a plain string outside a scheme hook. */

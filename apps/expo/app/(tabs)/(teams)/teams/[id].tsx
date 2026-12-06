@@ -1,71 +1,160 @@
+import { Button as MenuButton } from "@expo/ui/swift-ui";
 import type {
   OncallGroupDto,
+  OncallPageDto,
   TeamDto,
   TeamInviteDto,
   TeamMemberDto,
   TeamRole,
 } from "@hark/contracts";
 import * as Device from "expo-device";
-import { Redirect, Stack, useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
-import { StatusBar } from "expo-status-bar";
-import { SymbolView } from "expo-symbols";
+import { Stack, useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 import { useCallback, useState } from "react";
-import {
-  ActionSheetIOS,
-  ActivityIndicator,
-  Alert,
-  Pressable,
-  ScrollView,
-  Share,
-  Text,
-  View,
-} from "react-native";
-import {
-  PersonAvatar,
-  SecondaryButton,
-  SectionLabel,
-  ui,
-} from "../../../../src/components/screen-parts";
-import { api } from "../../../../src/lib/api";
+import { Alert, Share, StyleSheet, View } from "react-native";
+import { FactLine } from "../../../../src/components/teams/fact-line";
+import { InviteRow } from "../../../../src/components/teams/invite-row";
+import { type MemberAction, MemberRow } from "../../../../src/components/teams/member-row";
+import { RowMenu } from "../../../../src/components/teams/row-menu";
+import { ApiError, api } from "../../../../src/lib/api";
+import { refreshDirectory, useDirectoryGeneration } from "../../../../src/lib/app-directory";
 import { useSession } from "../../../../src/lib/auth";
+import { formatUpcoming } from "../../../../src/lib/dates";
+import { alertFailure, haptic } from "../../../../src/lib/haptics";
 import {
   previewOncallGroups,
+  previewPages,
   previewTeamInvites,
   previewTeamMembers,
   previewTeams,
   previewViewer,
 } from "../../../../src/lib/inbox-preview";
+import { backOr } from "../../../../src/lib/navigation";
+import { runGuardedMutation } from "../../../../src/lib/request-guard";
 import {
+  applyMemberRoleChange,
+  applyRevokedInvite,
   canManageTeam,
-  formatHandoff,
-  memberCountLabel,
+  isUnsupportedRoute,
+  oncallGroupAccessibilityLabel,
+  type ResourceLoadState,
   roleLabel,
   seatsLabel,
+  unbroken,
 } from "../../../../src/lib/teams";
-import { colors } from "../../../../src/lib/theme";
+import { useRequestGuard } from "../../../../src/lib/use-request-guard";
+import { spoken } from "../../../../src/ui/a11y";
+import { Avatar } from "../../../../src/ui/avatar";
+import {
+  EmptyState,
+  ErrorState,
+  isNetworkError,
+  LoadingState,
+} from "../../../../src/ui/empty-state";
+import {
+  ActionRow,
+  List,
+  Row,
+  Section,
+  useLargeText,
+  useStackedRows,
+} from "../../../../src/ui/list";
+import { animateListChange } from "../../../../src/ui/motion";
+import { Text } from "../../../../src/ui/text";
+import { colors, metrics, radius, space } from "../../../../src/ui/tokens";
 
-function errorText(cause: unknown): string {
-  return cause instanceof Error ? cause.message : "Please try again.";
+const simulatorPreview = __DEV__ && !Device.isDevice;
+const AVATAR = 60;
+const CAPSULE = 22;
+
+type LoadFailure = "network" | "other" | "missing";
+
+/** "Alex Kim until Thu at 5:00 AM" or "Nobody on call". */
+function groupSummary(group: OncallGroupDto, viewerId: string | undefined, wrap: boolean): string {
+  if (!group.current) return "Nobody on call";
+  const who = group.current.person.userId === viewerId ? "You" : group.current.person.name;
+  const until = `until ${formatUpcoming(group.current.endsAt)}`;
+  return `${who} ${wrap ? until : unbroken(until)}`;
 }
 
-export default function TeamDetailScreen() {
-  const { data: session, isPending } = useSession();
+/**
+ * "Alex Kim until Thu at 5:00 AM" or "Nobody on call". At accessibility sizes
+ * the open-page count goes on its own line instead of squeezing the name
+ * beside a capsule.
+ */
+function groupSubtitle(
+  group: OncallGroupDto,
+  viewerId: string | undefined,
+  stacked: boolean,
+  wrap: boolean,
+) {
+  const summary = groupSummary(group, viewerId, wrap);
+  const open = stacked && group.openPageCount > 0 ? `\n${group.openPageCount} open` : "";
+  return `${summary}${open}`;
+}
+
+/** "Owner", "5 seats", "Team plan": one line, or one fact per line at AX sizes. */
+function identityFacts(team: TeamDto): string[] {
+  return [
+    roleLabel(team.role),
+    seatsLabel(team.seats),
+    ...(team.plan === "team" ? ["Team plan"] : []),
+  ];
+}
+
+/**
+ * A team: who is in it, who is invited, its on-call groups, and what you can
+ * do as its owner, admin or member. Admins rename it from the header; inviting
+ * and managing members are native menus. Every load and mutation guards
+ * against stale or cross-account responses.
+ */
+export default function TeamScreen() {
+  const { data: session } = useSession();
+  const directoryGeneration = useDirectoryGeneration();
   const router = useRouter();
+  const stacked = useStackedRows();
+  const largeText = useLargeText();
   const { id: rawId } = useLocalSearchParams<{ id: string }>();
   const id = String(rawId);
-  const simulatorPreview = __DEV__ && !Device.isDevice;
   const viewerId = simulatorPreview ? previewViewer.userId : session?.user.id;
   const [team, setTeam] = useState<TeamDto | null>(null);
   const [members, setMembers] = useState<TeamMemberDto[]>([]);
   const [invites, setInvites] = useState<TeamInviteDto[]>([]);
   const [groups, setGroups] = useState<OncallGroupDto[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [groupsState, setGroupsState] = useState<ResourceLoadState>("loading");
+  const [openPages, setOpenPages] = useState<OncallPageDto[]>([]);
+  const [failure, setFailure] = useState<LoadFailure | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
   const [inviting, setInviting] = useState(false);
 
+  const guard = useRequestGuard(id, () => {
+    setTeam(null);
+    setMembers([]);
+    setInvites([]);
+    setGroups(null);
+    setGroupsState("loading");
+    setOpenPages([]);
+    setFailure(null);
+    setInviting(false);
+  });
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: id and directoryGeneration trigger reloads when target or account scope changes.
   const load = useCallback(async () => {
+    const read = guard.beginRead();
+    const targetId = read.target;
+
     if (simulatorPreview) {
-      const preview = previewTeams.find((item) => item.id === id);
-      if (!preview) return setError("This team no longer exists.");
+      const preview = previewTeams.find((item) => item.id === targetId);
+      if (!read.isCurrentRead()) return;
+      if (!preview) {
+        setTeam(null);
+        setMembers([]);
+        setInvites([]);
+        setGroups(null);
+        setGroupsState("ok");
+        setOpenPages([]);
+        setFailure("missing");
+        return;
+      }
       setTeam(preview);
       const isAcme = preview.id === previewTeams[0]?.id;
       setMembers(
@@ -75,35 +164,79 @@ export default function TeamDetailScreen() {
       );
       setInvites(isAcme ? previewTeamInvites.filter((invite) => !invite.revokedAt) : []);
       setGroups(isAcme ? previewOncallGroups : []);
+      setGroupsState("ok");
+      setOpenPages(previewPages.filter((page) => page.teamId === preview.id));
+      setFailure(null);
       return;
     }
     try {
-      const result = await api.getTeam(id);
+      const result = await api.getTeam(targetId);
+      if (!read.isCurrentRead()) return;
+      const [inviteResult, groupOutcome, pageResult] = await Promise.all([
+        canManageTeam(result.team.role)
+          ? api.listTeamInvites(targetId).catch(() => null)
+          : Promise.resolve(null),
+        api.listOncallGroups(targetId).then(
+          (value) => ({ state: "ok" as const, groups: value.groups }),
+          (error: unknown) => ({
+            state: isUnsupportedRoute(error) ? ("unsupported" as const) : ("failed" as const),
+            groups: null,
+          }),
+        ),
+        // Which groups have a page nobody has acknowledged yet.
+        api.listTeamPages(targetId, { status: "open" }).catch(() => null),
+      ]);
+      if (!read.isCurrentRead()) return;
       setTeam(result.team);
       setMembers(result.members);
-      setError(null);
-      const [inviteResult, groupResult] = await Promise.all([
-        canManageTeam(result.team.role)
-          ? api.listTeamInvites(id).catch(() => null)
-          : Promise.resolve(null),
-        // Older servers lack on-call; the section simply stays hidden.
-        api.listOncallGroups(id).catch(() => null),
-      ]);
       setInvites(inviteResult?.invites ?? []);
-      setGroups(groupResult?.groups ?? null);
+      setGroupsState(groupOutcome.state);
+      if (groupOutcome.state === "ok") {
+        setGroups(groupOutcome.groups);
+      } else if (groupOutcome.state === "unsupported") {
+        setGroups(null);
+      }
+      if (pageResult) {
+        setOpenPages(pageResult.pages);
+      }
+      setFailure(null);
     } catch (cause) {
-      setError(errorText(cause));
+      if (cause instanceof ApiError && cause.status === 404) {
+        if (read.isSameAccount()) {
+          void refreshDirectory().catch(() => {});
+        }
+        if (read.isCurrentRead()) {
+          setTeam(null);
+          setMembers([]);
+          setInvites([]);
+          setGroups(null);
+          setGroupsState("ok");
+          setOpenPages([]);
+          setFailure("missing");
+        }
+        return;
+      }
+      if (!read.isCurrentRead()) return;
+      setFailure(isNetworkError(cause) ? "network" : "other");
     }
-  }, [id, simulatorPreview]);
+  }, [directoryGeneration, guard, id]);
 
+  // Back from On Call or the share sheet: show what changed meanwhile.
   useFocusEffect(
     useCallback(() => {
       void load();
+      void refreshDirectory().catch(() => {});
     }, [load]),
   );
 
-  if (!isPending && !session && !simulatorPreview) return <Redirect href="/" />;
+  const onRefresh = async () => {
+    setRefreshing(true);
+    await Promise.all([load(), refreshDirectory().catch(() => {})]);
+    if (guard.isMounted()) setRefreshing(false);
+  };
 
+  const needsResponder = (groupId: string) =>
+    openPages.some((page) => page.groupId === groupId && page.status === "triggered");
   const admin = canManageTeam(team?.role);
   const owner = team?.role === "owner";
   const pendingInvites = invites.filter(
@@ -113,10 +246,14 @@ export default function TeamDetailScreen() {
 
   const invite = (role: "member" | "admin") => {
     if (!team || inviting) return;
-    setInviting(true);
-    void (async () => {
-      try {
-        const result = simulatorPreview
+    const targetTeam = team;
+    const scope = guard.captureAction(targetTeam.id);
+
+    void runGuardedMutation({
+      scope,
+      onBeforeSend: () => setInviting(true),
+      send: async () =>
+        simulatorPreview
           ? {
               url: "https://shark.shuv.dev/join/preview-invite-code",
               invite: {
@@ -127,49 +264,49 @@ export default function TeamDetailScreen() {
                 createdAt: new Date().toISOString(),
               },
             }
-          : await api.createTeamInvite(team.id, { role });
+          : await api.createTeamInvite(targetTeam.id, { role }),
+      onScreenSuccess: async (result) => {
+        guard.invalidateReads();
+        haptic.success();
+        animateListChange();
         setInvites((current) => [result.invite, ...current]);
         setInviting(false);
         await Share.share({
-          message: `Join ${team.name} on SHark: ${result.url}`,
+          message: `Join ${targetTeam.name} on SHark: ${result.url}`,
           url: result.url,
         });
-      } catch (cause) {
-        Alert.alert("Couldn’t create invite", errorText(cause));
-      } finally {
-        setInviting(false);
-      }
-    })();
-  };
-
-  const chooseInviteRole = () => {
-    ActionSheetIOS.showActionSheetWithOptions(
-      {
-        title: `Invite to ${team?.name ?? "team"}`,
-        message: "You’ll get a link to send. It works once and expires in 7 days.",
-        options: ["Invite as member", "Invite as admin", "Cancel"],
-        cancelButtonIndex: 2,
       },
-      (index) => {
-        if (index === 0) invite("member");
-        else if (index === 1) invite("admin");
-      },
-    );
+      onScreenError: (cause) => alertFailure("Couldn’t Create Invite", cause),
+      onFinallyScreen: () => setInviting(false),
+    });
   };
 
   const revokeInvite = (item: TeamInviteDto) => {
     if (!team) return;
-    Alert.alert("Revoke invite?", "The link stops working right away.", [
+    const targetTeam = team;
+    const scope = guard.captureAction(targetTeam.id);
+    Alert.alert("Revoke Invite?", "The link stops working right away.", [
       { text: "Cancel", style: "cancel" },
       {
         text: "Revoke",
         style: "destructive",
         onPress: () => {
-          setInvites((current) => current.filter((entry) => entry.id !== item.id));
+          if (!scope.isCurrentScreen()) return;
+          animateListChange();
+          setInvites((current) => applyRevokedInvite(current, item.id));
           if (simulatorPreview) return;
-          void api.revokeTeamInvite(team.id, item.id).catch((cause: unknown) => {
-            Alert.alert("Couldn’t revoke invite", errorText(cause));
-            void load();
+          void runGuardedMutation({
+            scope,
+            send: () => api.revokeTeamInvite(targetTeam.id, item.id),
+            onScreenSuccess: () => {
+              guard.invalidateReads();
+              setInvites((current) => applyRevokedInvite(current, item.id));
+              void load();
+            },
+            onScreenError: (cause) => {
+              alertFailure("Couldn’t Revoke Invite", cause);
+              void load();
+            },
           });
         },
       },
@@ -178,109 +315,158 @@ export default function TeamDetailScreen() {
 
   const changeRole = (member: TeamMemberDto, role: TeamRole) => {
     if (!team) return;
-    setMembers((current) =>
-      current.map((entry) => (entry.userId === member.userId ? { ...entry, role } : entry)),
-    );
+    const targetTeam = team;
+    const scope = guard.captureAction(targetTeam.id);
+    setMembers((current) => applyMemberRoleChange(current, member.userId, role));
     if (simulatorPreview) return;
-    void api.updateTeamMember(team.id, member.userId, role).catch((cause: unknown) => {
-      Alert.alert("Couldn’t change role", errorText(cause));
-      void load();
+    void runGuardedMutation({
+      scope,
+      send: () => api.updateTeamMember(targetTeam.id, member.userId, role),
+      onSharedSuccess: () => {
+        void refreshDirectory().catch(() => {});
+      },
+      onScreenSuccess: () => {
+        guard.invalidateReads();
+        setMembers((current) => applyMemberRoleChange(current, member.userId, role));
+        void load();
+      },
+      onScreenError: (cause) => {
+        alertFailure("Couldn’t Change Role", cause);
+        void load();
+      },
     });
   };
 
   const removeMember = (member: TeamMemberDto) => {
     if (!team) return;
+    const targetTeam = team;
+    const scope = guard.captureAction(targetTeam.id);
     Alert.alert(
       `Remove ${member.name}?`,
-      `They lose access to ${team.name}’s apps and on-call groups.`,
+      `They lose access to ${targetTeam.name}’s apps and on-call groups.`,
       [
         { text: "Cancel", style: "cancel" },
         {
           text: "Remove",
           style: "destructive",
           onPress: () => {
+            if (!scope.isCurrentScreen()) return;
+            animateListChange();
             setMembers((current) => current.filter((entry) => entry.userId !== member.userId));
             if (simulatorPreview) return;
-            void api
-              .removeTeamMember(team.id, member.userId)
-              .then(() => load())
-              .catch((cause: unknown) => {
-                Alert.alert("Couldn’t remove member", errorText(cause));
+            void runGuardedMutation({
+              scope,
+              send: () => api.removeTeamMember(targetTeam.id, member.userId),
+              onSharedSuccess: () => {
+                void refreshDirectory().catch(() => {});
+              },
+              onScreenSuccess: () => {
+                guard.invalidateReads();
                 void load();
-              });
+              },
+              onScreenError: (cause) => {
+                alertFailure("Couldn’t Remove Member", cause);
+                void load();
+              },
+            });
           },
         },
       ],
     );
   };
 
-  const memberActions = (member: TeamMemberDto) => {
-    // Admins manage members and admins; only owners touch other owners.
-    if (member.role === "owner" && !owner) return;
-    const options: Array<{ label: string; run: () => void; destructive?: boolean }> = [];
+  /** A member's menu: change their role, or remove them (confirmed first). */
+  const memberActions = (member: TeamMemberDto): MemberAction[] => {
+    const actions: MemberAction[] = [];
     if (member.role === "member") {
-      options.push({ label: "Make admin", run: () => changeRole(member, "admin") });
+      actions.push({
+        label: "Make Admin",
+        icon: "person.badge.key",
+        run: () => changeRole(member, "admin"),
+      });
     } else if (member.role === "admin") {
-      options.push({ label: "Make member", run: () => changeRole(member, "member") });
+      actions.push({
+        label: "Make Member",
+        icon: "person",
+        run: () => changeRole(member, "member"),
+      });
     }
-    options.push({ label: "Remove from team", run: () => removeMember(member), destructive: true });
-    ActionSheetIOS.showActionSheetWithOptions(
-      {
-        title: member.name,
-        message: `${roleLabel(member.role)} · ${member.email}`,
-        options: [...options.map((option) => option.label), "Cancel"],
-        destructiveButtonIndex: options.findIndex((option) => option.destructive),
-        cancelButtonIndex: options.length,
-      },
-      (index) => options[index]?.run(),
-    );
+    actions.push({
+      label: "Remove from Team",
+      icon: "person.badge.minus",
+      destructive: true,
+      run: () => removeMember(member),
+    });
+    return actions;
   };
 
   const rename = () => {
     if (!team) return;
+    const targetTeam = team;
+    const scope = guard.captureAction(targetTeam.id);
     Alert.prompt(
-      "Rename team",
+      "Rename Team",
       undefined,
       [
         { text: "Cancel", style: "cancel" },
         {
           text: "Save",
           onPress: (value?: string) => {
+            if (!scope.isCurrentScreen()) return;
             const name = value?.trim();
-            if (!name || name === team.name) return;
-            setTeam({ ...team, name });
+            if (!name || name === targetTeam.name) return;
+            setTeam({ ...targetTeam, name });
             if (simulatorPreview) return;
-            void api
-              .renameTeam(team.id, name)
-              .then((result) => setTeam(result.team))
-              .catch((cause: unknown) => {
-                Alert.alert("Couldn’t rename team", errorText(cause));
-                setTeam(team);
-              });
+            void runGuardedMutation({
+              scope,
+              send: () => api.renameTeam(targetTeam.id, name),
+              onSharedSuccess: () => {
+                void refreshDirectory().catch(() => {});
+              },
+              onScreenSuccess: (result) => {
+                guard.invalidateReads();
+                setTeam(result.team);
+              },
+              onScreenError: (cause) => {
+                alertFailure("Couldn’t Rename Team", cause);
+                setTeam(targetTeam);
+              },
+            });
           },
         },
       ],
       "plain-text",
-      team.name,
+      targetTeam.name,
     );
   };
 
   const leave = () => {
     if (!team) return;
+    const targetTeam = team;
+    const scope = guard.captureAction(targetTeam.id);
     Alert.alert(
-      `Leave ${team.name}?`,
-      "Its apps disappear from your home screen and you’re taken off its on-call rotations.",
+      `Leave ${targetTeam.name}?`,
+      "Its apps disappear from your Apps tab and you’re taken off its on-call rotations.",
       [
         { text: "Cancel", style: "cancel" },
         {
-          text: "Leave team",
+          text: "Leave Team",
           style: "destructive",
           onPress: () => {
+            if (!scope.isCurrentScreen()) return;
             if (simulatorPreview) return router.back();
-            void api
-              .leaveTeam(team.id)
-              .then(() => (router.canGoBack() ? router.back() : router.replace("/teams")))
-              .catch((cause: unknown) => Alert.alert("Couldn’t leave team", errorText(cause)));
+            void runGuardedMutation({
+              scope,
+              send: () => api.leaveTeam(targetTeam.id),
+              onSharedSuccess: () => {
+                void refreshDirectory().catch(() => {});
+              },
+              onScreenSuccess: () => {
+                guard.invalidateReads();
+                backOr("/teams");
+              },
+              onScreenError: (cause) => alertFailure("Couldn’t Leave Team", cause),
+            });
           },
         },
       ],
@@ -289,20 +475,31 @@ export default function TeamDetailScreen() {
 
   const deleteTeam = () => {
     if (!team) return;
+    const targetTeam = team;
+    const scope = guard.captureAction(targetTeam.id);
     Alert.alert(
-      `Delete ${team.name}?`,
+      `Delete ${targetTeam.name}?`,
       "Its apps, on-call groups and pages are deleted for everyone. This can’t be undone.",
       [
         { text: "Cancel", style: "cancel" },
         {
-          text: "Delete team",
+          text: "Delete Team",
           style: "destructive",
           onPress: () => {
+            if (!scope.isCurrentScreen()) return;
             if (simulatorPreview) return router.back();
-            void api
-              .deleteTeam(team.id)
-              .then(() => (router.canGoBack() ? router.back() : router.replace("/teams")))
-              .catch((cause: unknown) => Alert.alert("Couldn’t delete team", errorText(cause)));
+            void runGuardedMutation({
+              scope,
+              send: () => api.deleteTeam(targetTeam.id),
+              onSharedSuccess: () => {
+                void refreshDirectory().catch(() => {});
+              },
+              onScreenSuccess: () => {
+                guard.invalidateReads();
+                backOr("/teams");
+              },
+              onScreenError: (cause) => alertFailure("Couldn’t Delete Team", cause),
+            });
           },
         },
       ],
@@ -310,183 +507,208 @@ export default function TeamDetailScreen() {
   };
 
   return (
-    <View style={ui.container}>
-      <StatusBar style="auto" />
-      <Stack.Screen options={{ title: team?.name ?? "" }} />
+    <>
+      <Stack.Screen options={{ title: "" }} />
       {admin ? (
         <Stack.Toolbar placement="right">
-          <Stack.Toolbar.Button accessibilityLabel="Rename team" icon="pencil" onPress={rename} />
+          <Stack.Toolbar.Button accessibilityLabel="Rename Team" icon="pencil" onPress={rename} />
         </Stack.Toolbar>
       ) : null}
-      {!team ? (
-        error ? (
-          <ScrollView contentInsetAdjustmentBehavior="automatic">
-            <Text style={[ui.message, { paddingHorizontal: 24 }]}>{error}</Text>
-          </ScrollView>
+      <List
+        onRefresh={team || failure ? () => void onRefresh() : undefined}
+        refreshing={refreshing}
+      >
+        {!team ? (
+          failure === "missing" ? (
+            <EmptyState
+              message="It was deleted or you’re no longer a member."
+              symbol="person.2"
+              title="Team Unavailable"
+            />
+          ) : failure ? (
+            <ErrorState
+              network={failure === "network"}
+              onRetry={() => {
+                setFailure(null);
+                void load();
+              }}
+              title="Couldn’t Load Team"
+            />
+          ) : (
+            <LoadingState />
+          )
         ) : (
-          <ActivityIndicator color={colors.accent} style={ui.loading} />
-        )
-      ) : (
-        <ScrollView contentContainerStyle={ui.scroll} contentInsetAdjustmentBehavior="automatic">
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 14 }}>
-            <PersonAvatar name={team.name} size={52} />
-            <View style={ui.rowCopy}>
-              <Text style={ui.title}>{team.name}</Text>
-              <Text style={ui.muted}>
-                {roleLabel(team.role)} · {seatsLabel(team.seats)}
-                {team.plan === "team" ? " · Team plan" : ""}
-              </Text>
+          <>
+            <View
+              accessibilityLabel={spoken(team.name, ...identityFacts(team))}
+              accessibilityRole="header"
+              accessible
+              style={[styles.identity, stacked && styles.identityStacked]}
+            >
+              <Avatar name={team.name} size={AVATAR} />
+              <View style={styles.identityCopy}>
+                <Text variant="title3">{team.name}</Text>
+                <FactLine facts={identityFacts(team)} />
+              </View>
             </View>
-          </View>
 
-          {admin ? (
-            <View style={{ marginTop: 20 }}>
-              <Pressable
-                accessibilityHint="Creates a join link and opens the share sheet"
-                accessibilityLabel="Invite people"
-                accessibilityRole="button"
-                disabled={inviting}
-                onPress={chooseInviteRole}
-                style={({ pressed }) => [
-                  ui.primaryButton,
-                  { flexDirection: "row", gap: 8 },
-                  inviting && ui.disabled,
-                  pressed && ui.primaryButtonPressed,
-                ]}
+            {admin ? (
+              <Section
+                footer={"You’ll get a link to send. It works once and expires in 7\u00A0days."}
               >
-                <SymbolView name="person.badge.plus" size={16} tintColor="#FFFFFF" />
-                <Text style={ui.primaryButtonText}>
-                  {inviting ? "Creating link…" : "Invite people"}
-                </Text>
-              </Pressable>
-            </View>
-          ) : null}
-
-          {groups && groups.length > 0 ? (
-            <>
-              <SectionLabel>On call</SectionLabel>
-              {groups.map((group, index) => (
-                <Pressable
-                  accessibilityHint="Shows shifts and open pages"
-                  accessibilityLabel={`${group.name} on-call group${group.current ? `, ${group.current.person.name} is on call` : ""}${group.openPageCount > 0 ? `, ${group.openPageCount} open pages` : ""}`}
-                  accessibilityRole="button"
-                  key={group.id}
-                  onPress={() => router.push({ pathname: "/oncall", params: { team: team.id } })}
-                  style={({ pressed }) => [
-                    ui.row,
-                    index === groups.length - 1 && ui.lastRow,
-                    pressed && ui.rowPressed,
-                  ]}
+                <RowMenu
+                  anchor="leading"
+                  disabled={inviting}
+                  hint="Creates a join link and opens the share sheet"
+                  label={inviting ? "Creating Link…" : "Invite People…"}
+                  menu={
+                    <>
+                      <MenuButton
+                        label="Invite as Member"
+                        onPress={() => invite("member")}
+                        systemImage="person.badge.plus"
+                      />
+                      <MenuButton
+                        label="Invite as Admin"
+                        onPress={() => invite("admin")}
+                        systemImage="person.badge.key"
+                      />
+                    </>
+                  }
                 >
-                  <View style={[ui.avatar, { width: 34, height: 34, borderRadius: 17 }]}>
-                    <SymbolView name="bell.badge.fill" size={15} tintColor={colors.accent} />
-                  </View>
-                  <View style={ui.rowCopy}>
-                    <Text style={ui.rowLabel}>{group.name}</Text>
-                    <Text style={ui.rowValue}>
-                      {group.current
-                        ? `${group.current.person.userId === viewerId ? "You" : group.current.person.name} until ${formatHandoff(group.current.endsAt)}`
-                        : "Nobody on call"}
-                    </Text>
-                  </View>
-                  {group.openPageCount > 0 ? (
-                    <View style={[ui.rolePill, { backgroundColor: colors.accentSoft }]}>
-                      <Text style={[ui.rolePillText, { color: colors.accent }]}>
-                        {group.openPageCount} open
-                      </Text>
-                    </View>
-                  ) : null}
-                  <SymbolView name="chevron.right" size={12} tintColor={colors.soft} />
-                </Pressable>
-              ))}
-            </>
-          ) : null}
-
-          <SectionLabel detail={memberCountLabel(members.length)}>Members</SectionLabel>
-          {members.map((member, index) => {
-            const self = member.userId === viewerId;
-            const manageable = admin && !self && (member.role !== "owner" || owner);
-            return (
-              <Pressable
-                accessibilityHint={manageable ? "Change role or remove" : undefined}
-                accessibilityLabel={`${member.name}${self ? " (you)" : ""}, ${roleLabel(member.role)}`}
-                accessibilityRole={manageable ? "button" : undefined}
-                disabled={!manageable}
-                key={member.userId}
-                onPress={() => memberActions(member)}
-                style={({ pressed }) => [
-                  ui.row,
-                  index === members.length - 1 && ui.lastRow,
-                  pressed && ui.rowPressed,
-                ]}
-              >
-                <PersonAvatar image={member.image} name={member.name} size={34} />
-                <View style={ui.rowCopy}>
-                  <Text numberOfLines={1} style={ui.rowLabel}>
-                    {member.name}
-                    {self ? <Text style={ui.rowValue}> · You</Text> : null}
-                  </Text>
-                  <Text numberOfLines={1} style={ui.rowValue}>
-                    {member.email}
-                  </Text>
-                </View>
-                <View style={ui.rolePill}>
-                  <Text style={ui.rolePillText}>{roleLabel(member.role)}</Text>
-                </View>
-                {manageable ? (
-                  <SymbolView name="ellipsis" size={14} tintColor={colors.soft} />
-                ) : admin ? (
-                  <View style={{ width: 14 }} />
-                ) : null}
-              </Pressable>
-            );
-          })}
-
-          {admin && pendingInvites.length > 0 ? (
-            <>
-              <SectionLabel>Pending invites</SectionLabel>
-              {pendingInvites.map((item, index) => (
-                <Pressable
-                  accessibilityHint="Revokes the invite"
-                  accessibilityLabel={`Invite ${item.email ?? "link"}, ${roleLabel(item.role)}`}
-                  accessibilityRole="button"
-                  key={item.id}
-                  onPress={() => revokeInvite(item)}
-                  style={({ pressed }) => [
-                    ui.row,
-                    index === pendingInvites.length - 1 && ui.lastRow,
-                    pressed && ui.rowPressed,
-                  ]}
-                >
-                  <View style={[ui.avatar, { width: 34, height: 34, borderRadius: 17 }]}>
-                    <SymbolView name="link" size={14} tintColor={colors.accent} />
-                  </View>
-                  <View style={ui.rowCopy}>
-                    <Text numberOfLines={1} style={ui.rowLabel}>
-                      {item.email ?? "Invite link"}
-                    </Text>
-                    <Text numberOfLines={1} style={ui.rowValue}>
-                      {roleLabel(item.role)} · from {item.invitedBy} · expires{" "}
-                      {new Date(item.expiresAt).toLocaleDateString(undefined, {
-                        month: "short",
-                        day: "numeric",
-                      })}
-                    </Text>
-                  </View>
-                  <Text style={[ui.rowTrailing, { color: colors.danger }]}>Revoke</Text>
-                </Pressable>
-              ))}
-            </>
-          ) : null}
-
-          <View style={{ gap: 10, marginTop: 30 }}>
-            <SecondaryButton destructive label="Leave team" onPress={leave} />
-            {owner ? (
-              <SecondaryButton destructive label="Delete team" onPress={deleteTeam} />
+                  <ActionRow
+                    disabled={inviting}
+                    symbol="person.badge.plus"
+                    title={inviting ? "Creating Link…" : "Invite People…"}
+                  />
+                </RowMenu>
+              </Section>
             ) : null}
-          </View>
-        </ScrollView>
-      )}
-    </View>
+
+            {groupsState === "failed" && !groups ? (
+              <Section prominent title="On Call">
+                <Row
+                  accessibilityHint="Retries loading on-call groups"
+                  onPress={() => void load()}
+                  subtitle="Tap to try again."
+                  symbol="exclamationmark.triangle"
+                  symbolColor="secondaryLabel"
+                  title="Couldn’t Load On Call"
+                />
+              </Section>
+            ) : groups && groups.length > 0 ? (
+              <Section prominent title="On Call">
+                {groups.map((group) => (
+                  <Row
+                    accessibilityHint="Shows shifts, rotations and open pages"
+                    accessibilityLabel={oncallGroupAccessibilityLabel(
+                      group.name,
+                      groupSummary(group, viewerId, false),
+                      group.openPageCount,
+                    )}
+                    chevron
+                    key={group.id}
+                    onPress={() =>
+                      router.push({
+                        pathname: "/oncall",
+                        params: { team: team.id, name: team.name },
+                      })
+                    }
+                    subtitle={groupSubtitle(group, viewerId, stacked, stacked || largeText)}
+                    subtitleLines={largeText ? 4 : 2}
+                    symbol="bell"
+                    title={group.name}
+                    trailing={
+                      group.openPageCount > 0 && !stacked ? (
+                        <View
+                          accessibilityElementsHidden
+                          importantForAccessibility="no-hide-descendants"
+                          style={[
+                            styles.openCapsule,
+                            needsResponder(group.id) ? styles.openCapsuleUrgent : null,
+                          ]}
+                        >
+                          <Text
+                            color={needsResponder(group.id) ? "dangerOnSoft" : "accentPressed"}
+                            maxFontSizeMultiplier={1.3}
+                            tabular
+                            variant="caption1"
+                            weight="600"
+                          >
+                            {`${group.openPageCount} open`}
+                          </Text>
+                        </View>
+                      ) : null
+                    }
+                  />
+                ))}
+              </Section>
+            ) : null}
+
+            <Section detail={String(members.length)} prominent title="Members">
+              {members.map((member) => {
+                const self = member.userId === viewerId;
+                // Admins manage members and admins; only owners touch other owners.
+                const manageable = admin && !self && (member.role !== "owner" || owner);
+                return (
+                  <MemberRow
+                    actions={manageable ? memberActions(member) : []}
+                    key={member.userId}
+                    member={member}
+                    reserveAction={admin}
+                    self={self}
+                  />
+                );
+              })}
+            </Section>
+
+            {admin && pendingInvites.length > 0 ? (
+              <Section detail={String(pendingInvites.length)} prominent title="Pending Invites">
+                {pendingInvites.map((item) => (
+                  <InviteRow invite={item} key={item.id} onRevoke={revokeInvite} />
+                ))}
+              </Section>
+            ) : null}
+
+            <Section>
+              <ActionRow destructive onPress={leave} title="Leave Team" />
+              {owner ? <ActionRow destructive onPress={deleteTeam} title="Delete Team" /> : null}
+            </Section>
+          </>
+        )}
+      </List>
+    </>
   );
 }
+
+const styles = StyleSheet.create({
+  identity: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.m,
+    marginTop: space.l,
+    paddingHorizontal: metrics.rowPaddingHorizontal,
+  },
+  identityStacked: {
+    flexDirection: "column",
+    alignItems: "flex-start",
+    gap: space.s,
+  },
+  identityCopy: {
+    minWidth: 0,
+    flexGrow: 1,
+    flexShrink: 1,
+    gap: 2,
+  },
+  openCapsule: {
+    minHeight: CAPSULE,
+    justifyContent: "center",
+    paddingHorizontal: space.xs,
+    borderRadius: radius.capsule(CAPSULE),
+    borderCurve: "continuous",
+    backgroundColor: colors.accentSoft,
+  },
+  openCapsuleUrgent: {
+    backgroundColor: colors.dangerSoft,
+  },
+});

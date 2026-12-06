@@ -15,6 +15,8 @@ import {
   flushDirectoryNotifications,
   getDirectoryGeneration,
   setDirectoryUser,
+  setEffectiveAccountPending,
+  useDirectoryGeneration,
 } from "../src/lib/app-directory";
 import {
   clearAppleExchangeRolledBack,
@@ -67,6 +69,11 @@ import {
   dismissNotificationsForEvent,
   withdrawalEventId,
 } from "../src/lib/notification-withdrawals";
+import {
+  createPendingInviteReplayer,
+  type PendingInviteReplayer,
+} from "../src/lib/pending-invite-replay";
+import { resolveRootEffectiveUserId } from "../src/lib/request-guard";
 import { PENDING_JOIN_CODE_KEY } from "../src/lib/teams";
 import { webAppFromNotificationData } from "../src/lib/web-apps";
 import { useLargeText } from "../src/ui/list";
@@ -167,15 +174,20 @@ export default function RootLayout() {
   // Resolve the active user scope synchronously BEFORE rendering the keyed tree
   // so directory, inbox-cache, and retry-queue generations are already aligned
   // when screens mount and their first loads are never dropped by a later reset.
-  const resolvedUserId: string | null | undefined =
-    effectiveSession?.user.id ??
-    (isSimulatorPreview
-      ? previewViewer.userId
-      : cleanupPending || isPending || exchangePending
-        ? undefined
-        : null);
+  const resolvedUserId: string | null | undefined = resolveRootEffectiveUserId({
+    sessionUserId: session?.user.id,
+    isPending,
+    cleanupPending,
+    appleSignInInProgress,
+    appleExchangeCheckPending,
+    appleExchangeRolledBack,
+    isSimulatorPreview,
+    previewUserId: previewViewer.userId,
+  });
   if (resolvedUserId !== undefined) {
     setDirectoryUser(resolvedUserId, { notify: false });
+  } else {
+    setEffectiveAccountPending({ notify: false });
   }
 
   // Track an epoch key that bumps ONLY when a previously signed-in user leaves
@@ -278,9 +290,9 @@ export default function RootLayout() {
 
   const prevUserId = useRef<string | null | undefined>(resolvedUserId);
   useEffect(() => {
-    if (resolvedUserId === undefined) return;
     flushDirectoryNotifications();
     flushInboxCacheNotifications();
+    if (resolvedUserId === undefined) return;
     pruneNotificationDetailForScope({
       userId: resolvedUserId,
       generation: getInboxCacheGeneration(),
@@ -460,20 +472,44 @@ function LaunchNotificationResponse({
     return () => gate.setReady(false);
   }, [gate, pathname, ready]);
 
-  // Resume pending invites once sign-in completes and tabs are mounted.
+  // Resume pending invites once per ready account generation.
+  const directoryGeneration = useDirectoryGeneration();
   const signedInReady =
     !cleanupPending && !exchangePending && Boolean(effectiveSession) && inAppReady;
+  const signedInReadyRef = useRef(signedInReady);
+  signedInReadyRef.current = signedInReady;
+  const pathnameRef = useRef(pathname);
+  pathnameRef.current = pathname;
+
+  const inviteReplayer = useRef<PendingInviteReplayer | null>(null);
+  if (!inviteReplayer.current) {
+    inviteReplayer.current = createPendingInviteReplayer({
+      getGeneration: getDirectoryGeneration,
+      isSignedInReady: () => signedInReadyRef.current,
+      readPendingCode: () => readSecure(PENDING_JOIN_CODE_KEY),
+      deletePendingCode: () => SecureStore.deleteItemAsync(PENDING_JOIN_CODE_KEY),
+      openJoin: (code, options) => {
+        setCurrentPath(pathnameRef.current);
+        goTo({ pathname: "/join/[code]", params: { code } }, options);
+      },
+    });
+  }
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: directoryGeneration re-arms replay on account switches.
   useEffect(() => {
     if (!signedInReady) return;
-    void readSecure(PENDING_JOIN_CODE_KEY)
-      .then(async (code) => {
-        if (!code) return;
-        await SecureStore.deleteItemAsync(PENDING_JOIN_CODE_KEY).catch(() => {});
-        setCurrentPath(pathname);
-        goTo({ pathname: "/join/[code]", params: { code } });
-      })
-      .catch(() => {});
-  }, [pathname, signedInReady]);
+    void inviteReplayer.current?.replayIfReady();
+  }, [directoryGeneration, signedInReady]);
+
+  // Retry bounded SecureStore read/delete failures when returning to foreground.
+  useEffect(() => {
+    const subscription = AppState.addEventListener("change", (state) => {
+      if (state === "active" && signedInReadyRef.current) {
+        void inviteReplayer.current?.replayIfReady();
+      }
+    });
+    return () => subscription.remove();
+  }, []);
 
   return null;
 }
