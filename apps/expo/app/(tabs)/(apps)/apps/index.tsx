@@ -18,6 +18,7 @@ import {
 } from "react-native";
 import { AppIcon } from "../../../../src/components/app-icon";
 import { api, type OncallMeDto } from "../../../../src/lib/api";
+import { getDirectoryGeneration, publishInboxCounts } from "../../../../src/lib/app-directory";
 import { useSession } from "../../../../src/lib/auth";
 import { readSecure } from "../../../../src/lib/device-storage";
 import { previewApps, previewOncallMe, previewTeams } from "../../../../src/lib/inbox-preview";
@@ -83,6 +84,7 @@ export default function AppsScreen() {
 
   const refresh = useCallback(async () => {
     const token = refreshSequence.begin();
+    const directoryGeneration = getDirectoryGeneration();
     if (simulatorPreview) {
       // Keep consent granted earlier in this preview session.
       const apps = previewApps.map((app) => cachedApp(app.id) ?? app);
@@ -113,9 +115,9 @@ export default function AppsScreen() {
     const unreadCount = projectResult?.totalUnread ?? 0;
     setWaiting(pendingCount);
     setUnread(unreadCount);
-    // Same badge rule as the inbox: pending requests plus unread notifications.
+    // Same badge rule as the inbox: route through the generation-checked directory path.
     if (pendingResult && projectResult) {
-      void Notifications.setBadgeCountAsync(pendingCount + unreadCount).catch(() => {});
+      publishInboxCounts({ unread: unreadCount, waiting: pendingCount }, directoryGeneration);
     }
   }, [refreshSequence, simulatorPreview]);
 

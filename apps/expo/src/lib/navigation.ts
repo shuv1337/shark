@@ -44,6 +44,23 @@ export function leaveSheetThenPush(destination: Destination): void {
 }
 
 /**
+ * Advances the root `<Stack>` remount epoch only when a previously signed-in
+ * user leaves (`A -> null`) or switches (`A -> B`). Transitions from
+ * `null`/`undefined` to a user (cold launch or sign-in) keep the epoch so
+ * `SignInScreen` stays mounted through Apple's native-token exchange and its
+ * error state survives.
+ */
+export function nextStackEpoch(
+  prevUserId: string | null | undefined,
+  nextUserId: string | null | undefined,
+  epoch: number,
+): number {
+  if (nextUserId === undefined) return epoch;
+  if (prevUserId && prevUserId !== nextUserId) return epoch + 1;
+  return epoch;
+}
+
+/**
  * Leaves the signed-in app for Sign In (`/`) or Set Up (`/home`): closes the
  * sheet or web app on top, then replaces the tabs, so nothing signed-in stays
  * mounted underneath.
@@ -67,6 +84,7 @@ export const SHEET_ROUTES: ReadonlySet<string> = new Set([
   "apps/[id]",
   "pages/[id]",
   "join/[code]",
+  "reply/[id]",
   "settings",
 ]);
 
@@ -209,6 +227,10 @@ export function tabLinkOf(path: string): TabLink | null {
     case "inbox":
     case "projects":
       return second ? null : root("(inbox)");
+    case "history":
+      return second ? null : { tab: "(inbox)", screen: screen("history") };
+    case "activity":
+      return second ? null : { tab: "(inbox)", screen: screen("activity") };
     case "inbox-detail":
       return second ? null : { tab: "(inbox)", screen: screen("inbox-detail") };
     case "notification-detail":

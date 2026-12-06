@@ -1,5 +1,9 @@
-import { describe, expect, it } from "vitest";
-import { createFocusRefreshPolicy, createRefreshSequence } from "./inbox-refresh";
+import { describe, expect, it, vi } from "vitest";
+import {
+  createFocusRefreshPolicy,
+  createRefreshSequence,
+  runGenerationAwareRefresh,
+} from "./inbox-refresh";
 
 describe("createFocusRefreshPolicy", () => {
   it("skips the mount focus so the initial-load effect owns it", () => {
@@ -56,5 +60,67 @@ describe("createRefreshSequence", () => {
     expect(sequence.isCurrent(1)).toBe(false);
     sequence.begin();
     expect(sequence.isCurrent(2)).toBe(false);
+  });
+});
+
+describe("runGenerationAwareRefresh", () => {
+  it("populates on first cold-launch load when user scope is set synchronously before mounting", async () => {
+    // Simulates RootLayout setting user scope synchronously before Inbox mounts:
+    // generation is already 1 when Inbox's initial refresh starts, and stays 1.
+    const generation = 1;
+    const sequence = createRefreshSequence();
+    let summary: string | null = null;
+    const fetchSpy = vi.fn(async () => "user-a-inbox");
+
+    const outcome = await runGenerationAwareRefresh({
+      sequence,
+      getGeneration: () => generation,
+      fetch: fetchSpy,
+      apply: (value, _gen, checkStatus) => {
+        if (checkStatus() !== "apply") return false;
+        summary = value;
+        return true;
+      },
+    });
+
+    expect(outcome).toBe("applied");
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(summary).toBe("user-a-inbox");
+  });
+
+  it("reloads instead of dropping when a generation-only reset happens mid-refresh", async () => {
+    let generation = 1;
+    const sequence = createRefreshSequence();
+    let summary: string | null = null;
+    let resolveFirst!: (value: string) => void;
+    let call = 0;
+
+    const pending = runGenerationAwareRefresh({
+      sequence,
+      getGeneration: () => generation,
+      fetch: async (gen) => {
+        call += 1;
+        if (call === 1) {
+          return new Promise<string>((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        return `fresh-summary-gen-${gen}`;
+      },
+      apply: (value, _gen, checkStatus) => {
+        if (checkStatus() !== "apply") return false;
+        summary = value;
+        return true;
+      },
+    });
+
+    // A cache reset bumps generation while the first fetch is in flight,
+    // without starting a separate refresh token.
+    generation = 2;
+    resolveFirst("stale-summary-gen-1");
+
+    expect(await pending).toBe("applied");
+    expect(call).toBe(2);
+    expect(summary).toBe("fresh-summary-gen-2");
   });
 });

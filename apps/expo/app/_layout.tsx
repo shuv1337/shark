@@ -9,12 +9,14 @@ import { Stack, ThemeProvider, usePathname, useRootNavigationState } from "expo-
 import * as SecureStore from "expo-secure-store";
 import * as SplashScreen from "expo-splash-screen";
 import { useEffect, useRef } from "react";
-import { AppState, useColorScheme } from "react-native";
-import { setDirectoryUser } from "../src/lib/app-directory";
+import { Alert, AppState, Platform, Settings, useColorScheme } from "react-native";
+import { flushDirectoryNotifications, setDirectoryUser } from "../src/lib/app-directory";
 import { useSession } from "../src/lib/auth";
+import { setHourCycle } from "../src/lib/dates";
 import { readSecure } from "../src/lib/device-storage";
 import { inboxIdFromNotificationData } from "../src/lib/inbox";
-import { isSimulatorPreview } from "../src/lib/inbox-preview";
+import { flushInboxCacheNotifications } from "../src/lib/inbox-cache";
+import { isSimulatorPreview, previewViewer } from "../src/lib/inbox-preview";
 import {
   flushInteractionResponses,
   flushPageAcknowledgements,
@@ -27,6 +29,8 @@ import {
   type Destination,
   destinationPath,
   goTo,
+  leaveAppTo,
+  nextStackEpoch,
   rootTransitionEnded,
   setCurrentPath,
   useNavigationForLinks,
@@ -34,6 +38,7 @@ import {
 import { setNotificationDetail } from "../src/lib/notification-detail";
 import {
   createNotificationTapGate,
+  handleQueueFullActionError,
   type NotificationTapGate,
   shouldOpenNotificationDestination,
 } from "../src/lib/notification-response-handler";
@@ -43,6 +48,7 @@ import {
 } from "../src/lib/notification-withdrawals";
 import { PENDING_JOIN_CODE_KEY } from "../src/lib/teams";
 import { webAppFromNotificationData } from "../src/lib/web-apps";
+import { useLargeText } from "../src/ui/list";
 import {
   colors,
   navigationThemeForScheme,
@@ -51,6 +57,16 @@ import {
 } from "../src/ui/tokens";
 
 void SplashScreen.preventAutoHideAsync();
+
+if (Platform.OS === "ios") {
+  setHourCycle(
+    Settings.get("AppleICUForce24HourTime")
+      ? "h23"
+      : Settings.get("AppleICUForce12HourTime")
+        ? "h12"
+        : undefined,
+  );
+}
 
 setNotificationNavigation({ open: goTo });
 
@@ -80,11 +96,31 @@ Notifications.setNotificationHandler({
 });
 
 export default function RootLayout() {
-  const { data: session } = useSession();
+  const { data: session, isPending } = useSession();
   const sessionRef = useRef(session);
   sessionRef.current = session;
   const pathname = usePathname();
   const colorScheme = useColorScheme();
+  const largeText = useLargeText();
+
+  // Resolve the active user scope synchronously BEFORE rendering the keyed tree
+  // so directory, inbox-cache, and retry-queue generations are already aligned
+  // when screens mount and their first loads are never dropped by a later reset.
+  const resolvedUserId: string | null | undefined =
+    session?.user.id ?? (isSimulatorPreview ? previewViewer.userId : isPending ? undefined : null);
+  if (resolvedUserId !== undefined) {
+    setDirectoryUser(resolvedUserId, { notify: false });
+  }
+
+  // Track an epoch key that bumps ONLY when a previously signed-in user leaves
+  // (`A -> null`) or changes (`A -> B`), never on `null/undefined -> A`, so
+  // SignInScreen stays mounted during Apple's native-token exchange.
+  const lastUserId = useRef<string | null | undefined>(resolvedUserId);
+  const epoch = useRef(0);
+  if (resolvedUserId !== undefined) {
+    epoch.current = nextStackEpoch(lastUserId.current, resolvedUserId, epoch.current);
+    lastUserId.current = resolvedUserId;
+  }
 
   const openNotificationDestination = useRef<(destination: Destination) => void>((destination) => {
     const path = destinationPath(destination);
@@ -105,6 +141,14 @@ export default function RootLayout() {
   if (!tapGate.current) {
     tapGate.current = createNotificationTapGate({
       clearLastNotificationResponse: () => Notifications.clearLastNotificationResponseAsync(),
+      onError: async (error) => {
+        await handleQueueFullActionError(error, {
+          isForeground: () => AppState.currentState === "active",
+          alert: (title, message) => Alert.alert(title, message),
+          scheduleLocalNotification: (content) =>
+            Notifications.scheduleNotificationAsync({ content, trigger: null }),
+        });
+      },
       handle: async (response) => {
         const data = response.notification.request.content.data;
         const inboxId = inboxIdFromNotificationData(data);
@@ -132,6 +176,22 @@ export default function RootLayout() {
       },
     });
   }
+
+  const prevUserId = useRef<string | null | undefined>(resolvedUserId);
+  useEffect(() => {
+    if (resolvedUserId === undefined) return;
+    flushDirectoryNotifications();
+    flushInboxCacheNotifications();
+    const previous = prevUserId.current;
+    prevUserId.current = resolvedUserId;
+    // Switching away from a signed-in account (sign-out or direct A->B): close
+    // the notification tap gate first so taps during the transition wait instead
+    // of being wiped by `leaveAppTo("/")`, then clear user-A routes.
+    if (previous && previous !== resolvedUserId) {
+      tapGate.current?.setReady(false);
+      leaveAppTo("/");
+    }
+  }, [resolvedUserId]);
 
   const [fontsLoaded, fontError] = useFonts({
     Inter_400Regular,
@@ -184,11 +244,15 @@ export default function RootLayout() {
   const navigationTheme = navigationThemeForScheme(colorScheme);
   const stackOptions = stackScreenOptionsForScheme(colorScheme);
   const sheetOptions = sheetOptionsForScheme(colorScheme);
+  // Key the root stack by an epoch that bumps only on sign-out or A -> B
+  // account switches, preserving SignInScreen across sign-in and cold launch.
+  const stackKey = `s${epoch.current}`;
 
   return (
     <ThemeProvider value={navigationTheme}>
       <LaunchNotificationResponse gate={tapGate.current} navigatorReady={navigatorReady} />
       <Stack
+        key={stackKey}
         screenListeners={{
           transitionEnd: (event) => rootTransitionEnded(event.target, event.data.closing),
         }}
@@ -204,6 +268,15 @@ export default function RootLayout() {
         <Stack.Screen name="apps/[id]" options={sheetOptions} />
         <Stack.Screen name="pages/[id]" options={{ ...sheetOptions, presentation: "pageSheet" }} />
         <Stack.Screen name="join/[code]" options={sheetOptions} />
+        <Stack.Screen
+          name="reply/[id]"
+          options={{
+            ...sheetOptions,
+            sheetAllowedDetents: [0.5, 1],
+            sheetInitialDetentIndex: largeText ? 1 : 0,
+            sheetGrabberVisible: true,
+          }}
+        />
         <Stack.Screen
           name="settings"
           options={{ presentation: "formSheet", sheetAllowedDetents: [1], headerShown: false }}
@@ -244,10 +317,6 @@ function LaunchNotificationResponse({
   }
 
   const signedOut = !isSimulatorPreview && !isPending && !session;
-  useEffect(() => {
-    if (signedOut) setDirectoryUser(null);
-  }, [signedOut]);
-
   const inAppReady = navigatorReady && pathname !== "/" && pathname !== "/home" && rootReady(stack);
   const ready = navigatorReady && (signedOut || inAppReady);
 

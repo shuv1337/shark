@@ -39,7 +39,9 @@ import {
   followLink,
   goTo,
   linkWhileRunning,
+  nextStackEpoch,
   normalizeSystemPath,
+  SHEET_ROUTES,
   setCurrentPath,
   setNavigationRef,
   type TabLink,
@@ -64,6 +66,24 @@ const URL_TABLE: Array<{
     initialPath: "/inbox",
     runningPath: "/inbox",
     tabLink: { tab: "(inbox)" },
+  },
+  {
+    path: "/history",
+    initialPath: "/history",
+    runningPath: "/history",
+    tabLink: { tab: "(inbox)", screen: { name: "history", params: {} } },
+  },
+  {
+    path: "/activity",
+    initialPath: "/activity",
+    runningPath: "/activity",
+    tabLink: { tab: "(inbox)", screen: { name: "activity", params: {} } },
+  },
+  {
+    path: "/reply/req_1",
+    initialPath: "/reply/req_1",
+    runningPath: "/reply/req_1",
+    tabLink: null,
   },
   {
     path: "/inbox-detail?id=ibox%3Aevent%3A1",
@@ -168,6 +188,10 @@ function withScheme(scheme: "shark" | "hark", path: string): string {
 }
 
 describe("navigation URL table", () => {
+  it("treats reply/[id] as a root sheet route", () => {
+    expect(SHEET_ROUTES.has("reply/[id]")).toBe(true);
+  });
+
   it.each(URL_TABLE)(
     "routes $path consistently across bare, shark://, and hark:// forms",
     ({ path, initialPath, runningPath, tabLink }) => {
@@ -366,5 +390,18 @@ describe("navigation URL table", () => {
       }),
       target: "apps-stack",
     });
+  });
+
+  it("bumps root stack epoch only when a previously signed-in user leaves or switches", () => {
+    // Sign-in or cold launch keeps epoch (SignInScreen stays mounted during Apple token exchange).
+    expect(nextStackEpoch(null, "user_a", 0)).toBe(0);
+    expect(nextStackEpoch(undefined, "user_a", 0)).toBe(0);
+    // Same user keeps epoch.
+    expect(nextStackEpoch("user_a", "user_a", 0)).toBe(0);
+    // Sign-out (A -> null) and direct switch (A -> B) bump epoch.
+    expect(nextStackEpoch("user_a", null, 0)).toBe(1);
+    expect(nextStackEpoch("user_a", "user_b", 0)).toBe(1);
+    // Pending session never bumps epoch.
+    expect(nextStackEpoch("user_a", undefined, 2)).toBe(2);
   });
 });

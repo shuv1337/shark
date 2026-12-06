@@ -40,7 +40,21 @@ let inflight: { generation: number; task: Promise<Directory | null> } | null = n
 let queued: { generation: number; task: Promise<Directory | null> } | null = null;
 let lastRefreshAt = 0;
 let loadsStarted = 0;
+let pendingNotify = false;
 const listeners = new Set<() => void>();
+const userChangeListeners = new Set<
+  (userId: string | null, options?: { notify?: boolean }) => void
+>();
+
+/** Subscribes to active user changes (`setDirectoryUser`) without creating import cycles. */
+export function onDirectoryUserChange(
+  listener: (userId: string | null, options?: { notify?: boolean }) => void,
+): () => void {
+  userChangeListeners.add(listener);
+  return () => {
+    userChangeListeners.delete(listener);
+  };
+}
 
 interface UnreadChange {
   delta: number;
@@ -54,8 +68,12 @@ function unreadNotYetLoaded(): number {
   return total;
 }
 
+function setAppBadgeCount(count: number): void {
+  void Notifications.setBadgeCountAsync(Math.max(0, count)).catch(() => {});
+}
+
 function setAppBadge(directory: Directory): void {
-  void Notifications.setBadgeCountAsync(directory.waiting + directory.unread).catch(() => {});
+  setAppBadgeCount(directory.waiting + directory.unread);
 }
 
 function subscribe(listener: () => void) {
@@ -66,16 +84,24 @@ function subscribe(listener: () => void) {
 }
 
 function notify() {
+  pendingNotify = false;
   for (const listener of listeners) listener();
+}
+
+/** Flushes deferred notifications after a synchronous render-time `setDirectoryUser(..., { notify: false })`. */
+export function flushDirectoryNotifications(): void {
+  if (pendingNotify) notify();
 }
 
 /**
  * Switches the active user scope (or clears it on sign-out with `null`).
  * Drops any cached snapshot, cached apps, and pending loads from the previous
- * user so in-flight responses for an earlier account are ignored.
+ * user so in-flight responses for an earlier account are ignored. When
+ * transitioning to signed-out (`null`), clears the OS badge to `0`.
  */
-export function setDirectoryUser(userId: string | null): void {
-  if (userId === activeUserId) return;
+export function setDirectoryUser(userId: string | null, options?: { notify?: boolean }): boolean {
+  if (userId === activeUserId) return false;
+  const previousUserId = activeUserId;
   activeUserId = userId;
   scopeGeneration += 1;
   current = null;
@@ -86,7 +112,20 @@ export function setDirectoryUser(userId: string | null): void {
   lastRefreshAt = 0;
   unreadChanges.clear();
   clearCachedApps();
-  notify();
+  if (userId === null && previousUserId !== null) {
+    setAppBadgeCount(0);
+  }
+  for (const listener of userChangeListeners) listener(userId, options);
+  if (options?.notify === false) {
+    pendingNotify = true;
+  } else {
+    notify();
+  }
+  return true;
+}
+
+export function getDirectoryGeneration(): number {
+  return scopeGeneration;
 }
 
 export function publishDirectory(directory: Directory): void {
@@ -100,8 +139,16 @@ export function publishDirectory(directory: Directory): void {
   if (changed) notify();
 }
 
-export function publishInboxCounts(counts: { unread: number; waiting: number }): void {
-  if (!current) return;
+export function publishInboxCounts(
+  counts: { unread: number; waiting: number },
+  expectedGeneration?: number,
+): void {
+  if (expectedGeneration !== undefined && expectedGeneration !== scopeGeneration) return;
+  if (activeUserId === null && !isSimulatorPreview()) return;
+  if (!current) {
+    setAppBadgeCount(counts.waiting + counts.unread);
+    return;
+  }
   const unread = unreadChanges.size > 0 ? current.unread : counts.unread;
   if (current.unread === unread && current.waiting === counts.waiting) return;
   const next = { ...current, unread, waiting: counts.waiting };

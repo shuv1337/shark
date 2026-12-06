@@ -73,7 +73,7 @@ describe("Liquid Glass design tokens", () => {
     expect(lightPalette.background).toBe("#FAFAF9");
     expect(lightPalette.accent).toBe("#B64E36");
     expect(darkPalette.background).toBe("#0C1119");
-    expect(darkPalette.accent).toBe("#D35C46");
+    expect(darkPalette.accent).toBe("#DE6B56");
     expect(darkPalette.onAccent).toBe("#0C1119");
 
     expect(colors.background).toEqual({
@@ -88,10 +88,14 @@ describe("Liquid Glass design tokens", () => {
     });
   });
 
-  it("keeps primary labels and accent buttons at accessible contrast in light and dark", () => {
+  it("keeps primary labels, footnote timestamps, and accent text at >= 4.5:1 contrast in light and dark", () => {
     for (const active of [lightPalette, darkPalette]) {
       expect(contrastRatio(active.label, active.background)).toBeGreaterThanOrEqual(4.5);
       expect(contrastRatio(active.secondaryLabel, active.background)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(active.tertiaryLabel, active.cell)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(active.tertiaryLabel, active.background)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(active.accent, active.cell)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(active.accent, active.background)).toBeGreaterThanOrEqual(4.5);
       expect(contrastRatio(active.onAccent, active.accent)).toBeGreaterThanOrEqual(4.5);
     }
   });

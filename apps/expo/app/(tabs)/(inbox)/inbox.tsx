@@ -1,382 +1,563 @@
-import {
-  INBOX_FILTERS,
-  type InboxFilter,
-  type InboxItemDto,
-  isInboxItemActive,
-  isInboxItemDeliveryFailure,
+import type {
+  InboxInteractionDto,
+  InboxLiveActivityDto,
+  InboxProjectSummaryDto,
 } from "@hark/contracts";
 import * as Notifications from "expo-notifications";
-import { Redirect, useFocusEffect, useRouter } from "expo-router";
-import { StatusBar } from "expo-status-bar";
-import { SymbolView } from "expo-symbols";
-import { useCallback, useEffect, useState } from "react";
 import {
-  ActivityIndicator,
-  Image,
-  Pressable,
-  RefreshControl,
-  ScrollView,
-  StyleSheet,
-  Text,
-  View,
-} from "react-native";
-import { api } from "../../../src/lib/api";
-import { useSession } from "../../../src/lib/auth";
-import { readSecure } from "../../../src/lib/device-storage";
+  type NativeStackNavigationProp,
+  useFocusEffect,
+  useNavigation,
+  useRouter,
+} from "expo-router";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AccessibilityInfo, AppState } from "react-native";
+import { ANSWER_LABELS, projectNameFor } from "../../../src/components/inbox/format";
+import { LiveActivityRow } from "../../../src/components/inbox/live-activity-row";
+import { ProjectRow } from "../../../src/components/inbox/project-row";
+import { type RequestAction, RequestRow } from "../../../src/components/inbox/request-row";
+import { ApiError, api } from "../../../src/lib/api";
+import { getDirectoryGeneration, publishInboxCounts } from "../../../src/lib/app-directory";
+import { API_URL, useSession } from "../../../src/lib/auth";
+import { alertFailure, haptic } from "../../../src/lib/haptics";
+import { openExternalLink } from "../../../src/lib/inbox-body";
+import {
+  answerFailure,
+  clearSettledRequests,
+  currentHandledIds,
+  currentSettledRequests,
+  getInboxCacheGeneration,
+  markInteractionHandled,
+  markInteractionQueued,
+  onQueuedAnswerFailure,
+  outcomesOf,
+  type RequestOutcome,
+  rememberInteraction,
+  type SettledRequest,
+  sendAnswer,
+  settleRequests,
+  showQueuedAnswers,
+  useHandledInteractionIds,
+  useSettledRequests,
+} from "../../../src/lib/inbox-cache";
 import {
   isSimulatorPreview,
-  previewInboxItems,
-  previewItemsForFilter,
+  previewActive,
+  previewPending,
+  previewProjects,
+  previewViewer,
 } from "../../../src/lib/inbox-preview";
-import { DEVICE_ID_KEY } from "../../../src/lib/interactions";
-import { colors, fonts } from "../../../src/lib/theme";
+import {
+  createFocusRefreshPolicy,
+  createRefreshSequence,
+  runGenerationAwareRefresh,
+} from "../../../src/lib/inbox-refresh";
+import { onInteractionActionState, QueueFullError } from "../../../src/lib/interactions";
 import { TabRootToolbar } from "../../../src/ui/account-button";
+import { EmptyState, ErrorState, isNetworkError, LoadingState } from "../../../src/ui/empty-state";
+import { List, Row, Section } from "../../../src/ui/list";
+import { animateListChange } from "../../../src/ui/motion";
 
-const filterLabels: Record<InboxFilter, string> = {
-  all: "All",
-  needs_action: "Needs action",
-  active: "Active",
-  failed: "Failed",
-  notifications: "Notifications",
-};
+/** The Inbox polls while it is mounted (the tabs keep it mounted). */
+const POLL_MS = 15_000;
+/** Relative times ("4 min ago", "13 min left") move on once a minute. */
+const TICK_MS = 60_000;
+/** Where a first-run Inbox points: how to send the first webhook or request. */
+const DOCS_URL = `${API_URL.replace(/\/$/, "")}/docs`;
+/**
+ * A request that arrives while the Inbox is on screen ignores taps on its
+ * answers until it has faded in and been on screen long enough to be seen.
+ */
+const ARRIVAL_GUARD_MS = 1_000;
 
+interface Summary {
+  pending: InboxInteractionDto[];
+  active: InboxLiveActivityDto[];
+  /** Empty on servers without the project inbox (legacy layout). */
+  projects: InboxProjectSummaryDto[];
+}
+
+type LoadFailure = "network" | "other";
+
+/** A Needs You row: an open request, or one that stopped waiting while on screen. */
+interface RequestEntry {
+  item: InboxInteractionDto;
+  outcome: RequestOutcome | null;
+}
+
+/** Open requests plus the settled ones, each once, newest first (the order at rest). */
+function requestEntries(
+  pending: readonly InboxInteractionDto[],
+  settled: ReadonlyMap<string, SettledRequest>,
+  handled: ReadonlySet<string>,
+): RequestEntry[] {
+  return [
+    ...pending
+      .filter((item) => !handled.has(item.id) && !settled.has(item.id))
+      .map((item) => ({ item, outcome: null })),
+    ...[...settled.values()].map(({ interaction, outcome }) => ({ item: interaction, outcome })),
+  ].sort((a, b) => Date.parse(b.item.createdAt) - Date.parse(a.item.createdAt));
+}
+
+/**
+ * Inbox, the first tab: what needs you (requests that expire), what is running
+ * (Live Activities), and what arrived (projects), plus History and All
+ * Activity. `List` is the first child so the large title, scroll-edge glass
+ * and tab-bar minimize work.
+ */
 export default function InboxScreen() {
-  const { data: session, isPending } = useSession();
+  const { data: session } = useSession();
+  const userId = session?.user.id ?? (isSimulatorPreview ? previewViewer.userId : null);
   const router = useRouter();
-  const [deviceReady, setDeviceReady] = useState<boolean | null>(null);
-  const [filter, setFilter] = useState<InboxFilter>("all");
-  const [items, setItems] = useState<InboxItemDto[]>([]);
-  const [nextCursor, setNextCursor] = useState<string | null>(null);
-  const [unresolvedCount, setUnresolvedCount] = useState(0);
-  const [loading, setLoading] = useState(true);
+  const navigation = useNavigation<NativeStackNavigationProp<Record<string, object | undefined>>>();
+  const ready = Boolean(userId);
+  const [summary, setSummary] = useState<Summary | null>(null);
+  const [loadFailure, setLoadFailure] = useState<LoadFailure | null>(null);
   const [refreshing, setRefreshing] = useState(false);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
+  const [sendingIds, setSendingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [notSavedIds, setNotSavedIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [now, setNow] = useState(() => Date.now());
+  const handled = useHandledInteractionIds();
+  const settled = useSettledRequests();
+  const [order, setOrder] = useState<readonly string[] | null>(null);
+  const shown = useRef<{ summary: Summary | null; order: readonly string[] | null }>({
+    summary: null,
+    order: null,
+  });
+  const covered = useRef(false);
+  const restNext = useRef(false);
+  const pulling = useRef(false);
+  const arrivedAt = useRef(new Map<string, number>());
+  const arrivedJustNow = useCallback((id: string) => {
+    const arrived = arrivedAt.current.get(id);
+    return arrived !== undefined && Date.now() - arrived < ARRIVAL_GUARD_MS;
+  }, []);
+  const restOrder = useCallback(() => {
+    arrivedAt.current.clear();
+    clearSettledRequests();
+    shown.current = { ...shown.current, order: null };
+    setOrder(null);
+  }, []);
+  const summaryJson = useRef("");
+  const sending = useRef(new Set<string>());
+  const projectInboxSupported = useRef(true);
+  const refreshSequence = useRef(createRefreshSequence()).current;
+  const mounted = useRef(true);
   useEffect(() => {
-    if (isSimulatorPreview) {
-      setDeviceReady(true);
-      return;
-    }
-    let cancelled = false;
-    void readSecure(DEVICE_ID_KEY)
-      .then((id) => {
-        if (!cancelled) setDeviceReady(Boolean(id));
-      })
-      .catch(() => {
-        if (cancelled) return;
-        setError("Could not read saved device state. Pull down to try again.");
-        setLoading(false);
-      });
+    mounted.current = true;
     return () => {
-      cancelled = true;
+      mounted.current = false;
     };
   }, []);
 
-  const load = useCallback(
-    async (cursor?: string | null) => {
-      if (isSimulatorPreview) {
-        setItems(previewItemsForFilter(filter));
-        setNextCursor(null);
-        setUnresolvedCount(previewInboxItems.filter((item) => item.needsAction).length);
-        setError(null);
-        return;
-      }
-      const result = await api.listInbox(filter, cursor);
-      setItems((current) => (cursor ? [...current, ...result.items] : result.items));
-      setNextCursor(result.nextCursor);
-      setUnresolvedCount(result.unresolvedCount);
-      void Notifications.setBadgeCountAsync(result.unresolvedCount).catch(() => {});
-      setError(null);
-    },
-    [filter],
-  );
+  const refresh = useCallback(async () => {
+    await runGenerationAwareRefresh({
+      sequence: refreshSequence,
+      getGeneration: getInboxCacheGeneration,
+      isActive: () => mounted.current,
+      fetch: async (cacheGeneration) => {
+        const directoryGeneration = getDirectoryGeneration();
+        if (isSimulatorPreview) {
+          return {
+            next: {
+              pending: previewPending,
+              active: previewActive,
+              projects: previewProjects.projects,
+            },
+            totalUnread: previewProjects.totalUnread,
+            directoryGeneration,
+          };
+        }
+        const [interactionResult, activityResult, projectResult] = await Promise.all([
+          api.listPendingInteractions(),
+          api.listActiveActivities(),
+          projectInboxSupported.current
+            ? api.listInboxProjects().catch((error: unknown) => {
+                if (error instanceof ApiError && error.status === 404) {
+                  projectInboxSupported.current = false;
+                  return null;
+                }
+                throw error;
+              })
+            : Promise.resolve(null),
+        ]);
+        if (cacheGeneration !== getInboxCacheGeneration()) {
+          return {
+            next: { pending: [], active: [], projects: [] },
+            totalUnread: 0,
+            directoryGeneration,
+          };
+        }
+        await showQueuedAnswers(interactionResult.interactions, cacheGeneration);
+        return {
+          next: {
+            pending: interactionResult.interactions,
+            active: activityResult.activities,
+            projects: projectResult?.projects ?? [],
+          },
+          totalUnread: projectResult?.totalUnread ?? 0,
+          directoryGeneration,
+        };
+      },
+      apply: async ({ next, totalUnread, directoryGeneration }, cacheGeneration, checkStatus) => {
+        if (checkStatus() !== "apply") return false;
+        publishInboxCounts(
+          { unread: totalUnread, waiting: next.pending.length },
+          directoryGeneration,
+        );
+        setLoadFailure(null);
+        const visible = !covered.current && AppState.currentState === "active";
+        const atRest = pulling.current || restNext.current;
+        if (visible) restNext.current = false;
+        const json = JSON.stringify(next);
+        if (json === summaryJson.current) return true;
+        const before = shown.current;
+        if (visible && atRest) {
+          animateListChange();
+          restOrder();
+        } else if (before.summary && visible) {
+          const open = new Set(next.pending.map((item) => item.id));
+          const vanished = before.summary.pending.filter(
+            (item) =>
+              !open.has(item.id) &&
+              !currentHandledIds().has(item.id) &&
+              !currentSettledRequests().has(item.id),
+          );
+          const outcomes = vanished.length > 0 ? await outcomesOf(vanished, Date.now()) : [];
+          if (checkStatus() !== "apply") return false;
+          const current = shown.current;
+          const known = new Set(current.summary?.pending.map((item) => item.id));
+          const arrivals = next.pending
+            .filter((item) => !known.has(item.id) && !currentHandledIds().has(item.id))
+            .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+          if (arrivals.length > 0) {
+            const base =
+              current.order ??
+              requestEntries(
+                current.summary?.pending ?? [],
+                currentSettledRequests(),
+                currentHandledIds(),
+              ).map((entry) => entry.item.id);
+            const arrived = Date.now();
+            for (const item of arrivals) arrivedAt.current.set(item.id, arrived);
+            const placed = new Set(base);
+            const nextOrder = [
+              ...base,
+              ...arrivals.filter((item) => !placed.has(item.id)).map((item) => item.id),
+            ];
+            shown.current = { ...shown.current, order: nextOrder };
+            animateListChange();
+            setOrder(nextOrder);
+          }
+          settleRequests(outcomes, cacheGeneration);
+        }
+        summaryJson.current = json;
+        shown.current = { ...shown.current, summary: next };
+        setSummary(next);
+        return true;
+      },
+    });
+  }, [refreshSequence, restOrder]);
 
-  useFocusEffect(
-    useCallback(() => {
-      if ((!session && !isSimulatorPreview) || !deviceReady) return;
-      setLoading(true);
-      void load()
-        .catch((reason) =>
-          setError(reason instanceof Error ? reason.message : "Could not load inbox"),
-        )
-        .finally(() => setLoading(false));
-    }, [deviceReady, load, session]),
-  );
+  const load = useCallback(() => {
+    const generation = getInboxCacheGeneration();
+    void refresh().catch((error: unknown) => {
+      if (generation !== getInboxCacheGeneration()) return;
+      setLoadFailure(isNetworkError(error) ? "network" : "other");
+    });
+  }, [refresh]);
 
   useEffect(() => {
-    const subscription = Notifications.addNotificationReceivedListener(() => {
-      if ((session || isSimulatorPreview) && deviceReady) void load().catch(() => {});
-    });
-    return () => subscription.remove();
-  }, [deviceReady, load, session]);
-
-  const refresh = async () => {
-    setRefreshing(true);
-    try {
-      if (!deviceReady && !isSimulatorPreview) {
-        const id = await readSecure(DEVICE_ID_KEY);
-        const ready = Boolean(id);
-        setDeviceReady(ready);
-        if (!ready) return;
+    if (!ready) return;
+    load();
+    const quiet = () => void refresh().catch(() => {});
+    const timer = setInterval(quiet, POLL_MS);
+    const received = Notifications.addNotificationReceivedListener(quiet);
+    const appState = AppState.addEventListener("change", (state) => {
+      if (state === "active") quiet();
+      else if (state === "background") {
+        restOrder();
+        restNext.current = true;
       }
-      await load();
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not load inbox");
-    } finally {
-      setRefreshing(false);
-    }
-  };
+    });
+    return () => {
+      clearInterval(timer);
+      received.remove();
+      appState.remove();
+    };
+  }, [load, ready, refresh, restOrder]);
 
-  const loadMore = async () => {
-    if (!nextCursor || loadingMore) return;
-    setLoadingMore(true);
-    try {
-      await load(nextCursor);
-    } finally {
-      setLoadingMore(false);
-    }
-  };
+  useEffect(() => {
+    const unsubscribeEnd = navigation.addListener("transitionEnd", (event) => {
+      if (!event.data.closing) return;
+      covered.current = true;
+      restNext.current = true;
+      restOrder();
+    });
+    const unsubscribeFocus = navigation.addListener("focus", () => {
+      covered.current = false;
+    });
+    return () => {
+      unsubscribeEnd();
+      unsubscribeFocus();
+      clearSettledRequests();
+    };
+  }, [navigation, restOrder]);
 
-  if (!isPending && !session && !isSimulatorPreview) return <Redirect href="/" />;
-  if (deviceReady === false) return <Redirect href="/home" />;
-
-  return (
-    <View style={styles.screen}>
-      <StatusBar style="auto" />
-      <TabRootToolbar />
-      <ScrollView
-        contentContainerStyle={styles.list}
-        contentInsetAdjustmentBehavior="automatic"
-        refreshControl={
-          <RefreshControl
-            refreshing={refreshing}
-            onRefresh={() => void refresh()}
-            tintColor={colors.accent}
-          />
+  // Reflect real persistence/failure outcomes from live notification actions:
+  // never mark "Answer sent" until the queue actually delivers; if persisting
+  // fails (e.g. QueueFullError or storage error), keep buttons intact and mark
+  // the row "Not saved" (distinct from "Will send"). Root tap-gate handles the
+  // foreground alert for `QueueFullError` so we do not double-alert here.
+  useEffect(() => {
+    const unsubscribeActions = onInteractionActionState((event) => {
+      if (covered.current || AppState.currentState !== "active") return;
+      const item = shown.current.summary?.pending.find((entry) => entry.id === event.interactionId);
+      if (!item) return;
+      if (event.kind === "queued") {
+        setNotSavedIds((prev) => {
+          if (!prev.has(event.interactionId)) return prev;
+          const next = new Set(prev);
+          next.delete(event.interactionId);
+          return next;
+        });
+        markInteractionQueued(item, event.input.action, "slow", {
+          responseText: event.input.action === "reply" ? event.input.response : undefined,
+        });
+      } else {
+        setNotSavedIds((prev) => new Set([...prev, event.interactionId]));
+        if (!(event.error instanceof QueueFullError)) {
+          alertFailure("Couldn’t Send Response", answerFailure(event.error));
         }
-      >
-        <View style={styles.header}>
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => router.push("/projects")}
-            style={styles.actionCount}
-          >
-            <Text style={styles.actionCountText}>Projects</Text>
-          </Pressable>
-          {unresolvedCount > 0 ? (
-            <View style={styles.actionCount}>
-              <Text style={styles.actionCountText}>{unresolvedCount} waiting</Text>
-            </View>
-          ) : null}
-        </View>
-        <View style={styles.filters}>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-            {INBOX_FILTERS.map((value) => {
-              const selected = value === filter;
-              return (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityState={{ selected }}
-                  key={value}
-                  onPress={() => setFilter(value)}
-                  style={[styles.filter, selected && styles.filterSelected]}
-                >
-                  <Text style={[styles.filterText, selected && styles.filterTextSelected]}>
-                    {filterLabels[value]}
-                  </Text>
-                </Pressable>
+      }
+    });
+    const unsubscribeFailures = onQueuedAnswerFailure((error) => {
+      if (covered.current || AppState.currentState !== "active") return;
+      alertFailure("Couldn’t Send Response", answerFailure(error));
+      void refresh().catch(() => {});
+    });
+    return () => {
+      unsubscribeActions();
+      unsubscribeFailures();
+    };
+  }, [refresh]);
+
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), TICK_MS);
+    return () => clearInterval(timer);
+  }, []);
+
+  const focusRefreshPolicy = useRef(createFocusRefreshPolicy()).current;
+  const refreshRef = useRef(refresh);
+  const readyRef = useRef(ready);
+  useEffect(() => {
+    refreshRef.current = refresh;
+    readyRef.current = ready;
+  }, [ready, refresh]);
+  useFocusEffect(
+    useCallback(() => {
+      if (focusRefreshPolicy.onFocus(readyRef.current)) {
+        void refreshRef.current().catch(() => {});
+      }
+      return () => focusRefreshPolicy.onBlur();
+    }, [focusRefreshPolicy]),
+  );
+
+  const tidyAfterRefresh = useRef(false);
+  useEffect(() => {
+    if (refreshing || !tidyAfterRefresh.current) return;
+    tidyAfterRefresh.current = false;
+    if (currentSettledRequests().size === 0 && shown.current.order === null) return;
+    animateListChange();
+    restOrder();
+  }, [refreshing, restOrder]);
+
+  const onRefresh = useCallback(() => {
+    const generation = getInboxCacheGeneration();
+    void (async () => {
+      setRefreshing(true);
+      pulling.current = true;
+      setNotSavedIds(new Set());
+      try {
+        await refresh();
+      } catch (error) {
+        if (generation === getInboxCacheGeneration() && !summaryJson.current) {
+          setLoadFailure(isNetworkError(error) ? "network" : "other");
+        }
+      } finally {
+        pulling.current = false;
+        tidyAfterRefresh.current = true;
+        setRefreshing(false);
+      }
+    })();
+  }, [refresh]);
+
+  const respond = useCallback(
+    (item: InboxInteractionDto, action: RequestAction) => {
+      if (sending.current.has(item.id) || arrivedJustNow(item.id)) return;
+      const generation = getInboxCacheGeneration();
+      sending.current.add(item.id);
+      setSendingIds(new Set(sending.current));
+      setNotSavedIds((prev) => {
+        if (!prev.has(item.id)) return prev;
+        const next = new Set(prev);
+        next.delete(item.id);
+        return next;
+      });
+      void (async () => {
+        try {
+          const sent = isSimulatorPreview ? "sent" : await sendAnswer(item, { action });
+          if (generation !== getInboxCacheGeneration()) return;
+          if (sent === "sent") {
+            haptic.success();
+            markInteractionHandled(item, action, generation);
+            AccessibilityInfo.announceForAccessibility(ANSWER_LABELS[action]);
+          } else if (sent === "offline" || sent === "slow") {
+            haptic.warning();
+            markInteractionQueued(item, action, sent, { expectedGeneration: generation });
+            AccessibilityInfo.announceForAccessibility(
+              `${ANSWER_LABELS[action]}, ${sent === "offline" ? "will send when you’re back online" : "will send when the connection responds"}`,
+            );
+          } else {
+            const [settledHere] = await outcomesOf([item], Date.now());
+            if (generation !== getInboxCacheGeneration()) return;
+            haptic.warning();
+            if (settledHere) {
+              settleRequests([settledHere], generation);
+              const { outcome } = settledHere;
+              AccessibilityInfo.announceForAccessibility(
+                outcome.kind === "answeredElsewhere"
+                  ? `${outcome.result}, answered on another device`
+                  : outcome.kind === "expired"
+                    ? "Expired"
+                    : "No longer waiting",
               );
-            })}
-          </ScrollView>
-        </View>
-        {loading ? <ActivityIndicator color={colors.accent} style={styles.loader} /> : null}
-        {!loading && error ? <Text style={styles.empty}>{error}</Text> : null}
-        {!loading && !error && items.length === 0 ? (
-          <View style={styles.emptyWrap}>
-            <SymbolView name="tray" size={30} tintColor={colors.soft} />
-            <Text style={styles.emptyTitle}>Nothing here yet</Text>
-            <Text style={styles.empty}>New notifications and activity will stay here.</Text>
-          </View>
-        ) : null}
-        {items.map((item) => (
-          <InboxRow
-            item={item}
-            key={item.id}
-            onPress={() => router.push({ pathname: "/inbox-detail", params: { id: item.id } })}
-          />
-        ))}
-        {nextCursor ? (
-          <Pressable
-            accessibilityRole="button"
-            disabled={loadingMore}
-            onPress={() => void loadMore()}
-            style={({ pressed }) => [styles.more, pressed && styles.pressed]}
-          >
-            {loadingMore ? (
-              <ActivityIndicator color={colors.accent} />
-            ) : (
-              <Text style={styles.moreText}>Load older</Text>
-            )}
-          </Pressable>
-        ) : null}
-      </ScrollView>
-    </View>
+            }
+          }
+          void refresh().catch(() => {});
+        } catch (error) {
+          if (generation !== getInboxCacheGeneration()) return;
+          setNotSavedIds((prev) => new Set([...prev, item.id]));
+          alertFailure("Couldn’t Send Response", answerFailure(error));
+          void refresh().catch(() => {});
+        } finally {
+          sending.current.delete(item.id);
+          setSendingIds(new Set(sending.current));
+        }
+      })();
+    },
+    [arrivedJustNow, refresh],
   );
-}
 
-function InboxRow({ item, onPress }: { item: InboxItemDto; onPress: () => void }) {
+  const reply = useCallback(
+    (item: InboxInteractionDto, projectName: string | null) => {
+      if (arrivedJustNow(item.id)) return;
+      rememberInteraction(item, projectName);
+      router.push({ pathname: "/reply/[id]", params: { id: item.id } });
+    },
+    [arrivedJustNow, router],
+  );
+
+  const projects = summary?.projects ?? [];
+  const active = summary?.active ?? [];
+  const requests = useMemo(() => {
+    const entries = requestEntries(summary?.pending ?? [], settled, handled);
+    if (!order) return entries;
+    const byId = new Map(entries.map((entry) => [entry.item.id, entry]));
+    const pinned = new Set(order);
+    return [
+      ...[...pinned].flatMap((id) => byId.get(id) ?? []),
+      ...entries.filter((entry) => !pinned.has(entry.item.id)),
+    ];
+  }, [handled, order, settled, summary]);
+  const waiting = requests.filter((request) => request.outcome === null).length;
+  const needsYouDetail =
+    waiting === requests.length
+      ? String(waiting)
+      : waiting > 0
+        ? `${waiting} waiting`
+        : "None waiting";
+  const empty = requests.length === 0 && active.length === 0 && projects.length === 0;
+
   return (
-    <Pressable
-      accessibilityRole="button"
-      onPress={onPress}
-      style={({ pressed }) => [styles.row, pressed && styles.pressed]}
-    >
-      <View style={styles.avatarWrap}>
-        {item.sourceImageUrl ? (
-          <Image source={{ uri: item.sourceImageUrl }} style={styles.avatar} />
+    <>
+      <TabRootToolbar />
+      <List onRefresh={summary || loadFailure ? onRefresh : undefined} refreshing={refreshing}>
+        {summary === null ? (
+          loadFailure ? (
+            <ErrorState
+              network={loadFailure === "network"}
+              onRetry={() => {
+                setLoadFailure(null);
+                load();
+              }}
+              title="Couldn’t Load Inbox"
+            />
+          ) : (
+            <LoadingState />
+          )
         ) : (
-          <View style={styles.avatarFallback}>
-            <Text style={styles.avatarText}>{item.sourceName.slice(0, 1).toUpperCase()}</Text>
-          </View>
+          <>
+            {requests.length > 0 ? (
+              <Section detail={needsYouDetail} prominent title="Needs You">
+                {requests.map(({ item, outcome }) => (
+                  <RequestRow
+                    busy={sendingIds.has(item.id)}
+                    item={item}
+                    key={item.id}
+                    notSaved={notSavedIds.has(item.id)}
+                    now={now}
+                    outcome={outcome}
+                    onReply={reply}
+                    onRespond={respond}
+                    projectName={projectNameFor(item, projects)}
+                    sending={sendingIds.has(item.id)}
+                  />
+                ))}
+              </Section>
+            ) : null}
+            {active.length > 0 ? (
+              <Section prominent title="In Progress">
+                {active.map((item) => (
+                  <LiveActivityRow item={item} key={item.id} />
+                ))}
+              </Section>
+            ) : null}
+            {projects.length > 0 ? (
+              <Section prominent title="Projects">
+                {projects.map((item) => (
+                  <ProjectRow item={item} key={item.projectId ?? "unfiled"} now={now} />
+                ))}
+              </Section>
+            ) : null}
+            {empty ? (
+              <EmptyState
+                actionTitle="How to Connect a Service"
+                message="Requests, progress and notifications from your agents and scripts show up here."
+                onAction={() => void openExternalLink(DOCS_URL, undefined, { confirmHttp: false })}
+                symbol="tray"
+                title="Your Inbox Is Empty"
+              />
+            ) : null}
+            <Section>
+              <Row
+                accessibilityHint="Shows past notifications, Live Activities and responses"
+                chevron
+                onPress={() => router.push("/history")}
+                symbol="clock.arrow.circlepath"
+                title="History"
+              />
+              <Row
+                accessibilityHint="Shows the durable inbox of every notification, interaction and delivery"
+                chevron
+                onPress={() => router.push("/activity")}
+                symbol="tray.full"
+                title="All Activity"
+              />
+            </Section>
+          </>
         )}
-        {!item.readAt ? <View style={styles.unreadDot} /> : null}
-      </View>
-      <View style={styles.rowCopy}>
-        <View style={styles.rowTop}>
-          <Text numberOfLines={1} style={styles.rowTitle}>
-            {item.title}
-          </Text>
-          <Text style={styles.time}>{formatTime(item.occurredAt)}</Text>
-        </View>
-        <Text numberOfLines={1} style={styles.meta}>
-          {item.sourceName} · {kindLabel(item.kind)}
-        </Text>
-        <Text numberOfLines={2} style={styles.body}>
-          {item.body}
-        </Text>
-        <View style={styles.stateLine}>
-          <View style={[styles.stateDot, stateDot(item)]} />
-          <Text style={styles.state}>
-            {item.needsAction ? "Needs action" : (item.result ?? item.status)}
-          </Text>
-        </View>
-      </View>
-      <SymbolView name="chevron.right" size={12} tintColor={colors.soft} weight="semibold" />
-    </Pressable>
+      </List>
+    </>
   );
 }
-
-function kindLabel(kind: InboxItemDto["kind"]) {
-  if (kind === "live_activity") return "Live Activity";
-  if (kind === "interaction") return "Interaction";
-  return "Notification";
-}
-
-function formatTime(value: string) {
-  const date = new Date(value);
-  return date.toDateString() === new Date().toDateString()
-    ? date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
-    : date.toLocaleDateString([], { month: "short", day: "numeric" });
-}
-
-function stateDot(item: InboxItemDto) {
-  if (item.needsAction) return { backgroundColor: colors.warning };
-  if (isInboxItemDeliveryFailure(item)) return { backgroundColor: colors.danger };
-  if (isInboxItemActive(item)) return { backgroundColor: colors.accent };
-  return { backgroundColor: colors.soft };
-}
-
-const styles = StyleSheet.create({
-  screen: { flex: 1, backgroundColor: colors.paper },
-  header: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    paddingTop: 4,
-    paddingBottom: 12,
-  },
-  actionCount: {
-    paddingHorizontal: 11,
-    paddingVertical: 7,
-    borderRadius: 14,
-    backgroundColor: colors.accentSoft,
-  },
-  actionCountText: { color: colors.accent, fontFamily: fonts.semibold, fontSize: 11 },
-  filters: {
-    minHeight: 46,
-    marginHorizontal: -20,
-    paddingLeft: 18,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: colors.line,
-  },
-  filter: { marginRight: 7, paddingHorizontal: 13, paddingVertical: 8, borderRadius: 16 },
-  filterSelected: { backgroundColor: colors.accentSoft },
-  filterText: { color: colors.muted, fontFamily: fonts.medium, fontSize: 12 },
-  filterTextSelected: { color: colors.accent },
-  list: { paddingHorizontal: 20, paddingBottom: 28 },
-  loader: { paddingVertical: 40 },
-  row: {
-    minHeight: 105,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 11,
-    paddingVertical: 14,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: colors.line,
-  },
-  pressed: { opacity: 0.62 },
-  avatarWrap: { alignSelf: "flex-start", marginTop: 2 },
-  avatar: { width: 38, height: 38, borderRadius: 19 },
-  avatarFallback: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
-    alignItems: "center",
-    justifyContent: "center",
-    backgroundColor: colors.accentSoft,
-  },
-  avatarText: { color: colors.accent, fontFamily: fonts.semibold, fontSize: 13 },
-  unreadDot: {
-    position: "absolute",
-    right: -1,
-    bottom: -1,
-    width: 9,
-    height: 9,
-    borderRadius: 5,
-    borderWidth: 2,
-    borderColor: colors.paper,
-    backgroundColor: colors.accent,
-  },
-  rowCopy: { minWidth: 0, flex: 1 },
-  rowTop: { flexDirection: "row", alignItems: "baseline", gap: 8 },
-  rowTitle: { minWidth: 0, flex: 1, color: colors.ink, fontFamily: fonts.semibold, fontSize: 14 },
-  time: { color: colors.soft, fontFamily: fonts.regular, fontSize: 10 },
-  meta: { marginTop: 2, color: colors.soft, fontFamily: fonts.regular, fontSize: 11 },
-  body: {
-    marginTop: 5,
-    color: colors.muted,
-    fontFamily: fonts.regular,
-    fontSize: 13,
-    lineHeight: 18,
-  },
-  stateLine: { marginTop: 6, flexDirection: "row", alignItems: "center", gap: 5 },
-  stateDot: { width: 6, height: 6, borderRadius: 3 },
-  state: {
-    color: colors.soft,
-    fontFamily: fonts.medium,
-    fontSize: 10,
-    textTransform: "capitalize",
-  },
-  emptyWrap: { alignItems: "center", paddingTop: 84 },
-  emptyTitle: { marginTop: 14, color: colors.ink, fontFamily: fonts.semibold, fontSize: 18 },
-  empty: {
-    marginTop: 6,
-    color: colors.muted,
-    fontFamily: fonts.regular,
-    fontSize: 13,
-    textAlign: "center",
-  },
-  more: { minHeight: 50, alignItems: "center", justifyContent: "center", marginTop: 14 },
-  moreText: { color: colors.accent, fontFamily: fonts.semibold, fontSize: 13 },
-});

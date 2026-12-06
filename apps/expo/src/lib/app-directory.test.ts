@@ -32,7 +32,12 @@ vi.mock("./api", () => ({
   },
 }));
 
-import { refreshDirectory, setDirectoryUser } from "./app-directory";
+import {
+  getDirectoryGeneration,
+  publishInboxCounts,
+  refreshDirectory,
+  setDirectoryUser,
+} from "./app-directory";
 import { cachedApp } from "./web-apps";
 
 function makeApp(id: string, name: string): AppDto {
@@ -111,5 +116,55 @@ describe("app-directory user scoping", () => {
     // Refresh while signed out is a no-op.
     await expect(refreshDirectory()).resolves.toBeNull();
     expect(state.listApps).toHaveBeenCalledTimes(2);
+  });
+
+  it("rejects stale publishInboxCounts from a previous user generation", async () => {
+    const appB = makeApp("app_b", "User B App");
+    state.listApps.mockResolvedValue({ apps: [appB] });
+
+    setDirectoryUser("user_a");
+    const genA = getDirectoryGeneration();
+
+    setDirectoryUser(null);
+    setDirectoryUser("user_b");
+    const loadedB = await refreshDirectory();
+    expect(loadedB?.unread).toBe(0);
+    expect(loadedB?.waiting).toBe(0);
+
+    state.badgeCounts.length = 0;
+    // User A's late inbox refresh tries to publish counts with genA -> ignored.
+    publishInboxCounts({ unread: 9, waiting: 4 }, genA);
+    expect(state.badgeCounts).toEqual([]);
+
+    // User B's current generation updates the badge cleanly.
+    publishInboxCounts({ unread: 2, waiting: 1 }, getDirectoryGeneration());
+    expect(state.badgeCounts).toEqual([3]);
+  });
+
+  it("clears the OS badge to 0 on sign-out and ignores late user-A badge writes afterward", async () => {
+    let resolveUserA!: (value: { apps: AppDto[] }) => void;
+    const userAPromise = new Promise<{ apps: AppDto[] }>((resolve) => {
+      resolveUserA = resolve;
+    });
+    state.listApps.mockReturnValueOnce(userAPromise);
+
+    setDirectoryUser("user_a");
+    const genA = getDirectoryGeneration();
+    state.badgeCounts.length = 0;
+
+    const pendingRefreshA = refreshDirectory();
+
+    // Sign out while user A's refresh is still in flight -> badge immediately resets to 0.
+    setDirectoryUser(null);
+    expect(state.badgeCounts).toEqual([0]);
+
+    // User A's late directory response AND late screen count publish arrive after sign-out.
+    resolveUserA({ apps: [makeApp("app_a", "A")] });
+    await expect(pendingRefreshA).resolves.toBeNull();
+    publishInboxCounts({ unread: 5, waiting: 3 }, genA);
+    publishInboxCounts({ unread: 5, waiting: 3 });
+
+    // Badge stayed at 0; nothing from user A wrote over it.
+    expect(state.badgeCounts).toEqual([0]);
   });
 });

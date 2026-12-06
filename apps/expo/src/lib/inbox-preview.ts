@@ -12,6 +12,16 @@ import type {
 } from "@hark/contracts";
 import * as Device from "expo-device";
 
+export {
+  PREVIEW_AVATAR_URL,
+  previewActive,
+  previewActivity,
+  previewNotificationDetail,
+  previewNotifications,
+  previewPending,
+  previewProjects,
+} from "./project-preview";
+
 export const isSimulatorPreview = typeof __DEV__ !== "undefined" && __DEV__ && !Device.isDevice;
 
 const now = Date.now();
@@ -81,6 +91,25 @@ export const previewInboxItems: InboxItemDto[] = [
     readAt: isoMinutesAgo(40),
     occurredAt: isoMinutesAgo(41),
     updatedAt: isoMinutesAgo(40),
+    action: null,
+  },
+  {
+    id: "preview-join",
+    kind: "notification",
+    sourceName: "Acme",
+    sourceImageUrl: null,
+    title: "Invited to Acme team",
+    body: "You were invited to join Acme on SHark. Open the link to review the team invite.",
+    imageUrl: null,
+    url: "shark://join/PREVIEW1",
+    status: "accepted",
+    result: "Delivered to 1 device",
+    accepted: 1,
+    failed: 0,
+    needsAction: false,
+    readAt: isoMinutesAgo(50),
+    occurredAt: isoMinutesAgo(51),
+    updatedAt: isoMinutesAgo(50),
     action: null,
   },
   {

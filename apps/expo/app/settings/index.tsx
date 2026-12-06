@@ -26,6 +26,7 @@ import { setDirectoryUser } from "../../src/lib/app-directory";
 import { type AppIconOption, appIconLabel, appIconOptions } from "../../src/lib/app-icons";
 import { authClient, useSession } from "../../src/lib/auth";
 import { APNS_TOKEN_KEY, EXPO_TOKEN_KEY, readSecure } from "../../src/lib/device-storage";
+import { resetInboxCache } from "../../src/lib/inbox-cache";
 import { previewTeams } from "../../src/lib/inbox-preview";
 import { clearInteractionResponses, DEVICE_ID_KEY } from "../../src/lib/interactions";
 import { backOr, leaveAppTo, leaveSheetThenPush } from "../../src/lib/navigation";
@@ -87,12 +88,15 @@ export default function SettingsScreen() {
   if (!isPending && !session && !simulatorPreview) return <Redirect href="/" />;
 
   const clearDevice = async () => {
+    // Clearing directory user also resets inbox-cache, bumps queue generation,
+    // and clears the OS badge to 0 through the generation-checked directory path.
+    setDirectoryUser(null);
+    resetInboxCache();
     await Promise.all([
       SecureStore.deleteItemAsync(EXPO_TOKEN_KEY),
       SecureStore.deleteItemAsync(APNS_TOKEN_KEY),
       SecureStore.deleteItemAsync(DEVICE_ID_KEY),
       clearInteractionResponses(),
-      Notifications.setBadgeCountAsync(0),
     ]);
   };
 
@@ -141,6 +145,7 @@ export default function SettingsScreen() {
                   throw new Error(result.error.message ?? "Account deletion was not completed");
                 }
                 await clearDevice();
+                resetInboxCache();
                 setDirectoryUser(null);
                 leaveAppTo("/");
               } catch (error) {

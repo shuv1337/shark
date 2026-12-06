@@ -35,10 +35,12 @@ describe("app theme palettes", () => {
       ink: "#E7ECF3",
       muted: "#B9C3D1",
       soft: "#8995A6",
-      accent: "#D35C46",
+      accent: "#DE6B56",
+      accentPressed: "#E87B66",
       accentForeground: "#0C1119",
     });
     expect(lightColors.accent).toBe("#B64E36");
+    expect(lightColors.soft).toBe("#73716A");
   });
 
   it("registers each semantic color as an adaptive iOS color", () => {
@@ -56,10 +58,12 @@ describe("app theme palettes", () => {
     });
   });
 
-  it("keeps primary text and action labels at accessible contrast", () => {
+  it("keeps primary text, tertiary labels, and action labels at accessible contrast", () => {
     for (const palette of [lightColors, darkColors]) {
       expect(contrastRatio(palette.ink, palette.paper)).toBeGreaterThanOrEqual(4.5);
       expect(contrastRatio(palette.accentForeground, palette.accent)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(palette.soft, palette.paper)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(palette.accent, palette.surface)).toBeGreaterThanOrEqual(4.5);
     }
   });
 });

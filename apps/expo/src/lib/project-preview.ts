@@ -37,6 +37,30 @@ export const previewPending: InboxInteractionDto[] = [
     canceledAt: null,
   },
   {
+    id: "preview-migrations",
+    sourceName: "Database agent",
+    sourceImageUrl: PREVIEW_AVATAR_URL,
+    projectId: "preview-project-app",
+    title: "Run schema backfill?",
+    prompt: "Backfill 42,000 inbox_item rows on primary right after deploy?",
+    kind: "yes_no",
+    presentation: "notification",
+    status: "pending",
+    choices: ["yes", "no"],
+    response: null,
+    imageUrl: null,
+    url: null,
+    actionDigest: "c".repeat(64),
+    primaryLabel: null,
+    secondaryLabel: null,
+    accepted: 1,
+    respondingDeviceId: null,
+    expiresAt: new Date(now + 26 * 60_000).toISOString(),
+    createdAt: new Date(now - 9 * 60_000).toISOString(),
+    respondedAt: null,
+    canceledAt: null,
+  },
+  {
     id: "preview-support",
     sourceName: "Support bot",
     sourceImageUrl: PREVIEW_AVATAR_URL,
@@ -91,42 +115,56 @@ export const previewActive: InboxLiveActivityDto[] = [
   },
 ];
 
-const activityTemplates: Array<Pick<InboxActivityDto, "kind" | "sourceName" | "title" | "result">> =
-  [
-    {
-      kind: "response",
-      sourceName: "GitHub",
-      title: "Merge dependency update",
-      result: "Approved",
-    },
-    {
-      kind: "notification",
-      sourceName: "Build agent",
-      title: "Integration tests passed",
-      result: null,
-    },
-    {
-      kind: "live_activity",
-      sourceName: "Deploy agent",
-      title: "Production deployment",
-      result: "Completed",
-    },
-    {
-      kind: "response",
-      sourceName: "Support bot",
-      title: "Customer response sent",
-      result: "Replied",
-    },
-  ];
+const activityTemplates: Array<
+  Pick<InboxActivityDto, "kind" | "sourceName" | "title" | "detail" | "result">
+> = [
+  {
+    kind: "response",
+    sourceName: "GitHub",
+    title: "Merge dependency update",
+    detail: "Approved PR #418 updating expo-router and biome across workspaces.",
+    result: "Approved",
+  },
+  {
+    kind: "notification",
+    sourceName: "Build agent",
+    title: "Integration tests passed",
+    detail: "All 340 unit and integration checks passed on iOS and server targets.",
+    result: null,
+  },
+  {
+    kind: "live_activity",
+    sourceName: "Deploy agent",
+    title: "Production deployment",
+    detail: "Rolled out 3 services with 0 rollbacks in 3m 12s.",
+    result: "Completed",
+  },
+  {
+    kind: "response",
+    sourceName: "Support bot",
+    title: "Customer response sent",
+    detail: "Replied: Happy to extend the trial through Friday.",
+    result: "Replied",
+  },
+  {
+    kind: "response",
+    sourceName: "Release agent",
+    title: "Skip canary soak?",
+    detail: "Denied skipping the 15-minute canary window.",
+    result: "Denied",
+  },
+];
 
-export const previewActivity: InboxActivityDto[] = Array.from({ length: 24 }, (_, index) => {
+export const previewActivity: InboxActivityDto[] = Array.from({ length: 28 }, (_, index) => {
   const template = activityTemplates[index % activityTemplates.length];
   if (!template) throw new Error("Missing preview activity template");
   return {
     ...template,
-    id: `preview-feed-${index}`,
+    id:
+      template.kind === "notification"
+        ? `event:preview-notification-${index % 14}`
+        : `preview-feed-${index}`,
     sourceImageUrl: PREVIEW_AVATAR_URL,
-    detail: null,
     url: null,
     createdAt: new Date(now - (index + 1) * 15 * 60_000).toISOString(),
   };

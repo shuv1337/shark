@@ -1,5 +1,4 @@
 import type { InboxDetailDto } from "@hark/contracts";
-import * as Notifications from "expo-notifications";
 import { useLocalSearchParams } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { SymbolView } from "expo-symbols";
@@ -8,7 +7,6 @@ import {
   ActivityIndicator,
   Alert,
   Image,
-  Linking,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -17,6 +15,8 @@ import {
   View,
 } from "react-native";
 import { ApiError, api } from "../../../src/lib/api";
+import { getDirectoryGeneration, refreshDirectory } from "../../../src/lib/app-directory";
+import { openTopLevelDestination } from "../../../src/lib/inbox-body";
 import { isSimulatorPreview, previewInboxDetailForId } from "../../../src/lib/inbox-preview";
 import { submitInboxInteraction } from "../../../src/lib/interactions";
 import { colors, fonts, tightTracking } from "../../../src/lib/theme";
@@ -73,6 +73,7 @@ export default function InboxDetailScreen() {
         );
         return;
       }
+      const directoryGeneration = getDirectoryGeneration();
       await submitInboxInteraction(
         available.interactionId,
         action === "reply"
@@ -81,8 +82,9 @@ export default function InboxDetailScreen() {
       );
       setReply("");
       await load();
-      const summary = await api.listInbox("needs_action", null, 1);
-      void Notifications.setBadgeCountAsync(summary.unresolvedCount).catch(() => {});
+      if (directoryGeneration === getDirectoryGeneration()) {
+        void refreshDirectory().catch(() => {});
+      }
     } catch (reason) {
       Alert.alert(
         "Could not save response",
@@ -115,6 +117,7 @@ export default function InboxDetailScreen() {
         );
         return;
       }
+      const directoryGeneration = getDirectoryGeneration();
       try {
         await api.dismissInteraction(available.interactionId);
       } catch (reason) {
@@ -123,8 +126,9 @@ export default function InboxDetailScreen() {
       }
       setReply("");
       await load();
-      const summary = await api.listInbox("needs_action", null, 1);
-      void Notifications.setBadgeCountAsync(summary.unresolvedCount).catch(() => {});
+      if (directoryGeneration === getDirectoryGeneration()) {
+        void refreshDirectory().catch(() => {});
+      }
     } catch (reason) {
       Alert.alert(
         "Could not dismiss request",
@@ -187,7 +191,7 @@ export default function InboxDetailScreen() {
           {detail.item.url ? (
             <Pressable
               accessibilityRole="link"
-              onPress={() => void Linking.openURL(detail.item.url ?? "")}
+              onPress={() => void openTopLevelDestination(detail.item.url ?? "")}
               style={({ pressed }) => [styles.linkButton, pressed && styles.pressed]}
             >
               <Text style={styles.linkText}>Open link</Text>

@@ -81,7 +81,8 @@ export default function TabsLayout() {
   if (deviceId === "") return <Redirect href="/home" />;
 
   const userId = session?.user.id ?? (simulatorPreview ? previewViewer.userId : null);
-  return <SignedInTabs userId={userId} />;
+  setDirectoryUser(userId, { notify: false });
+  return <SignedInTabs key={userId ?? "signed-out"} userId={userId} />;
 }
 
 function SignedInTabs({ userId }: { userId: string | null }) {
