@@ -1,8 +1,7 @@
 import type { InboxNotificationSummaryDto } from "@hark/contracts";
 import * as Device from "expo-device";
-import { Redirect, useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
+import { Redirect, Stack, useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 import { StatusBar } from "expo-status-bar";
-import { SymbolView } from "expo-symbols";
 import { useCallback, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -14,18 +13,17 @@ import {
   Text,
   View,
 } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
-import { api } from "../../src/lib/api";
-import { useSession } from "../../src/lib/auth";
+import { api } from "../../../../src/lib/api";
+import { useSession } from "../../../../src/lib/auth";
 import {
   canMarkAllRead,
   loadedUnreadCount,
   markLoadedItemsRead,
   normalizeReadThroughToken,
   projectSummaryUnread,
-} from "../../src/lib/project-inbox";
-import { previewNotifications, previewProjects } from "../../src/lib/project-preview";
-import { colors, fonts, tightTracking } from "../../src/lib/theme";
+} from "../../../../src/lib/project-inbox";
+import { previewNotifications, previewProjects } from "../../../../src/lib/project-preview";
+import { colors, fonts, tightTracking } from "../../../../src/lib/theme";
 
 const PAGE_SIZE = 30;
 
@@ -173,74 +171,55 @@ export default function ProjectScreen() {
   if (!sessionPending && !session && !simulatorPreview) return <Redirect href="/" />;
 
   return (
-    <SafeAreaView edges={["top"]} style={styles.container}>
+    <View style={styles.container}>
       <StatusBar style="auto" />
-      <View style={styles.header}>
-        <Pressable
-          accessibilityLabel="Back"
-          accessibilityRole="button"
-          onPress={() => (router.canGoBack() ? router.back() : router.replace("/inbox"))}
-          style={({ pressed }) => [styles.iconButton, pressed && styles.iconButtonPressed]}
-        >
-          <SymbolView name="chevron.left" size={16} tintColor={colors.ink} weight="semibold" />
-        </Pressable>
-        <Text numberOfLines={1} style={styles.headerTitle}>
-          {title}
-        </Text>
-        <Pressable
+      <Stack.Screen options={{ title }} />
+      <Stack.Toolbar placement="right">
+        <Stack.Toolbar.Button
           accessibilityLabel="Mark all read"
-          accessibilityRole="button"
           disabled={markingAll || !markAllAvailable}
+          icon="checkmark.circle"
           onPress={() => void markAllRead()}
-          style={({ pressed }) => [
-            styles.iconButton,
-            (markingAll || !markAllAvailable) && styles.iconButtonDisabled,
-            pressed && markAllAvailable && styles.iconButtonPressed,
-          ]}
-        >
-          <SymbolView
-            name="checkmark.circle"
-            size={18}
-            tintColor={markAllAvailable ? colors.accent : colors.soft}
-          />
-        </Pressable>
-      </View>
-
-      <View style={styles.filterRow}>
-        {(
-          [
-            { label: "All", value: false },
-            { label: "Unread", value: true },
-          ] as const
-        ).map((option) => {
-          const selected = unreadOnly === option.value;
-          return (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityState={{ selected }}
-              key={option.label}
-              onPress={() => setUnreadOnly(option.value)}
-              style={({ pressed }) => [
-                styles.filterOption,
-                selected && styles.filterOptionSelected,
-                pressed && styles.filterOptionPressed,
-              ]}
-            >
-              <Text style={[styles.filterLabel, selected && styles.filterLabelSelected]}>
-                {option.label}
-              </Text>
-            </Pressable>
-          );
-        })}
-      </View>
+        />
+      </Stack.Toolbar>
 
       {loading ? (
         <ActivityIndicator color={colors.accent} style={styles.loading} />
       ) : (
         <FlatList
           contentContainerStyle={styles.list}
+          contentInsetAdjustmentBehavior="automatic"
           data={items}
           keyExtractor={(item) => item.id}
+          ListHeaderComponent={
+            <View style={styles.filterRow}>
+              {(
+                [
+                  { label: "All", value: false },
+                  { label: "Unread", value: true },
+                ] as const
+              ).map((option) => {
+                const selected = unreadOnly === option.value;
+                return (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityState={{ selected }}
+                    key={option.label}
+                    onPress={() => setUnreadOnly(option.value)}
+                    style={({ pressed }) => [
+                      styles.filterOption,
+                      selected && styles.filterOptionSelected,
+                      pressed && styles.filterOptionPressed,
+                    ]}
+                  >
+                    <Text style={[styles.filterLabel, selected && styles.filterLabelSelected]}>
+                      {option.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          }
           onEndReached={() => void loadMore()}
           onEndReachedThreshold={0.4}
           refreshControl={
@@ -274,7 +253,7 @@ export default function ProjectScreen() {
           )}
         />
       )}
-    </SafeAreaView>
+    </View>
   );
 }
 
@@ -357,6 +336,7 @@ const styles = StyleSheet.create({
   filterRow: {
     flexDirection: "row",
     gap: 6,
+    marginHorizontal: -24,
     paddingHorizontal: 24,
     paddingBottom: 8,
     borderBottomWidth: StyleSheet.hairlineWidth,

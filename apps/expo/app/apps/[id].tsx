@@ -1,8 +1,7 @@
 import type { AppDto, TeamDto } from "@hark/contracts";
 import * as Device from "expo-device";
-import { useLocalSearchParams, useRouter } from "expo-router";
+import { Stack, useLocalSearchParams } from "expo-router";
 import { StatusBar } from "expo-status-bar";
-import { SymbolView } from "expo-symbols";
 import { useEffect, useState } from "react";
 import {
   ActionSheetIOS,
@@ -15,11 +14,11 @@ import {
   Text,
   View,
 } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
 import { AppIcon } from "../../src/components/app-icon";
 import { api } from "../../src/lib/api";
 import { useSession } from "../../src/lib/auth";
 import { previewApps, previewTeams, previewViewer } from "../../src/lib/inbox-preview";
+import { backOr, leaveSheetThenPush } from "../../src/lib/navigation";
 import { colors, fonts, tightTracking } from "../../src/lib/theme";
 import { cacheApps, cachedApp } from "../../src/lib/web-apps";
 
@@ -39,7 +38,6 @@ function formatDate(value: string | null): string {
 
 export default function AppDetailScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
-  const router = useRouter();
   const simulatorPreview = __DEV__ && !Device.isDevice;
   const [app, setApp] = useState<AppDto | null>(() => cachedApp(String(id)) ?? null);
   const [error, setError] = useState<string | null>(null);
@@ -78,7 +76,7 @@ export default function AppDetailScreen() {
       );
   }, [id, simulatorPreview]);
 
-  const back = () => (router.canGoBack() ? router.back() : router.replace("/apps"));
+  const back = () => backOr("/apps");
 
   const update = async (change: { shareName?: boolean; shareEmail?: boolean }) => {
     if (!app || saving) return;
@@ -210,10 +208,10 @@ export default function AppDetailScreen() {
           text: "Remove",
           style: "destructive",
           onPress: () => {
-            if (simulatorPreview) return router.replace("/apps");
+            if (simulatorPreview) return back();
             void api
               .removeApp(app.id)
-              .then(() => router.replace("/apps"))
+              .then(() => back())
               .catch((cause: unknown) =>
                 Alert.alert(
                   "Couldn’t remove",
@@ -227,26 +225,28 @@ export default function AppDetailScreen() {
   };
 
   return (
-    <SafeAreaView style={styles.container} edges={["top"]}>
+    <>
       <StatusBar style="auto" />
-      <View style={styles.header}>
-        <Pressable
-          accessibilityLabel="Back"
-          accessibilityRole="button"
-          onPress={back}
-          style={({ pressed }) => [styles.iconButton, pressed && styles.iconButtonPressed]}
-        >
-          <SymbolView name="chevron.left" size={18} tintColor={colors.ink} weight="semibold" />
-        </Pressable>
-      </View>
+      <Stack.Screen options={{ title: app?.name ?? "App Info" }} />
+      <Stack.Toolbar placement="right">
+        <Stack.Toolbar.Button accessibilityLabel="Close" icon="xmark" onPress={back} />
+      </Stack.Toolbar>
       {!app ? (
         error ? (
-          <Text style={styles.missing}>{error}</Text>
+          <ScrollView contentInsetAdjustmentBehavior="automatic" style={styles.container}>
+            <Text style={styles.missing}>{error}</Text>
+          </ScrollView>
         ) : (
-          <ActivityIndicator color={colors.accent} style={styles.loading} />
+          <ScrollView contentInsetAdjustmentBehavior="automatic" style={styles.container}>
+            <ActivityIndicator color={colors.accent} style={styles.loading} />
+          </ScrollView>
         )
       ) : (
-        <ScrollView contentContainerStyle={styles.scroll}>
+        <ScrollView
+          contentContainerStyle={styles.scroll}
+          contentInsetAdjustmentBehavior="automatic"
+          style={styles.container}
+        >
           <View style={styles.identity}>
             <AppIcon iconUrl={app.iconUrl} name={app.name} size={60} />
             <View style={styles.identityCopy}>
@@ -256,7 +256,7 @@ export default function AppDetailScreen() {
           </View>
           <Pressable
             accessibilityRole="button"
-            onPress={() => router.push({ pathname: "/web/[id]", params: { id: app.id } })}
+            onPress={() => leaveSheetThenPush({ pathname: "/web/[id]", params: { id: app.id } })}
             style={({ pressed }) => [styles.openButton, pressed && styles.openButtonPressed]}
           >
             <Text style={styles.openButtonText}>Open app</Text>
@@ -363,7 +363,7 @@ export default function AppDetailScreen() {
           </Pressable>
         </ScrollView>
       )}
-    </SafeAreaView>
+    </>
   );
 }
 

@@ -27,18 +27,17 @@ import {
   TextInput,
   View,
 } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
-import { ApiError, api } from "../src/lib/api";
-import { useSession } from "../src/lib/auth";
-import { createFocusRefreshPolicy, createRefreshSequence } from "../src/lib/inbox-refresh";
-import { DEVICE_ID_KEY, submitInboxInteraction } from "../src/lib/interactions";
+import { ApiError, api } from "../../../src/lib/api";
+import { useSession } from "../../../src/lib/auth";
+import { createFocusRefreshPolicy, createRefreshSequence } from "../../../src/lib/inbox-refresh";
+import { DEVICE_ID_KEY, submitInboxInteraction } from "../../../src/lib/interactions";
 import {
   previewActive,
   previewActivity,
   previewPending,
   previewProjects,
-} from "../src/lib/project-preview";
-import { colors, fonts, tightTracking } from "../src/lib/theme";
+} from "../../../src/lib/project-preview";
+import { colors, fonts, tightTracking } from "../../../src/lib/theme";
 
 type ActivityFilter = "all" | InboxActivityKind;
 
@@ -73,9 +72,9 @@ export default function InboxScreen() {
   const refreshSequence = useRef(createRefreshSequence()).current;
 
   useEffect(() => {
-    void SecureStore.getItemAsync(DEVICE_ID_KEY).then((value) =>
-      setDeviceId(value ?? (simulatorPreview ? "preview-device" : "")),
-    );
+    void SecureStore.getItemAsync(DEVICE_ID_KEY)
+      .catch(() => null)
+      .then((value) => setDeviceId(value ?? (simulatorPreview ? "preview-device" : "")));
   }, [simulatorPreview]);
 
   const refreshSummary = useCallback(
@@ -257,7 +256,7 @@ export default function InboxScreen() {
   if (deviceId === "") return <Redirect href="/home" />;
 
   return (
-    <SafeAreaView style={styles.container} edges={["top"]}>
+    <View style={styles.container}>
       <StatusBar style="auto" />
       <KeyboardAvoidingView
         style={styles.container}
@@ -266,6 +265,7 @@ export default function InboxScreen() {
         <ScrollView
           ref={scrollRef}
           contentContainerStyle={styles.scroll}
+          contentInsetAdjustmentBehavior="automatic"
           keyboardShouldPersistTaps="handled"
           refreshControl={
             <RefreshControl
@@ -276,19 +276,6 @@ export default function InboxScreen() {
           }
           showsVerticalScrollIndicator={false}
         >
-          <View style={styles.brandRow}>
-            <Pressable
-              accessibilityLabel="Back to inbox"
-              accessibilityRole="button"
-              onPress={() => (router.canGoBack() ? router.back() : router.replace("/inbox"))}
-              style={({ pressed }) => [styles.settingsButton, pressed && styles.iconButtonPressed]}
-            >
-              <SymbolView name="chevron.left" size={18} tintColor={colors.ink} weight="semibold" />
-            </Pressable>
-            <Text style={styles.brand}>Projects</Text>
-            <View style={styles.settingsButton} />
-          </View>
-
           {projectGroups.length > 0 ? (
             <View style={styles.projectSection}>
               {projectGroups.map((group) => (
@@ -394,7 +381,7 @@ export default function InboxScreen() {
           ) : null}
         </ScrollView>
       </KeyboardAvoidingView>
-    </SafeAreaView>
+    </View>
   );
 }
 
@@ -1003,7 +990,7 @@ function SourceAvatar({ size = 40, url }: { size?: number; url?: string | null }
   return (
     <Image
       accessibilityIgnoresInvertColors
-      source={url ? { uri: url } : require("../assets/icon.png")}
+      source={url ? { uri: url } : require("../../../assets/icon.png")}
       style={[styles.sourceAvatar, { width: size, height: size, borderRadius: size / 2 }]}
     />
   );

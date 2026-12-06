@@ -1,21 +1,15 @@
 import type { TeamInvitePreviewDto } from "@hark/contracts";
 import * as Device from "expo-device";
-import { Redirect, useLocalSearchParams, useRouter } from "expo-router";
+import { Redirect, Stack, useLocalSearchParams } from "expo-router";
 import * as SecureStore from "expo-secure-store";
 import { StatusBar } from "expo-status-bar";
 import { useEffect, useState } from "react";
-import { ActivityIndicator, Pressable, Text, View } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
-import {
-  MetaRow,
-  PersonAvatar,
-  PrimaryButton,
-  ScreenHeader,
-  ui,
-} from "../../src/components/screen-parts";
+import { ActivityIndicator, Pressable, ScrollView, Text, View } from "react-native";
+import { MetaRow, PersonAvatar, PrimaryButton, ui } from "../../src/components/screen-parts";
 import { ApiError, api } from "../../src/lib/api";
 import { useSession } from "../../src/lib/auth";
 import { PREVIEW_TEAM_ID, previewInvite } from "../../src/lib/inbox-preview";
+import { backOr, leaveSheetThenPush } from "../../src/lib/navigation";
 import {
   memberCountLabel,
   PENDING_JOIN_CODE_KEY,
@@ -26,7 +20,6 @@ import { colors } from "../../src/lib/theme";
 
 export default function JoinTeamScreen() {
   const { data: session, isPending } = useSession();
-  const router = useRouter();
   const { code: rawCode } = useLocalSearchParams<{ code: string }>();
   const code = String(rawCode ?? "");
   const simulatorPreview = __DEV__ && !Device.isDevice;
@@ -69,7 +62,7 @@ export default function JoinTeamScreen() {
 
   if (signedOut) return <Redirect href="/" />;
 
-  const close = () => (router.canGoBack() ? router.back() : router.replace("/apps"));
+  const close = () => backOr("/inbox");
 
   const join = async () => {
     if (joining) return;
@@ -79,7 +72,7 @@ export default function JoinTeamScreen() {
       const teamId = simulatorPreview
         ? PREVIEW_TEAM_ID
         : (await api.acceptTeamInvite(code)).team.id;
-      router.dismissTo({ pathname: "/apps", params: { team: teamId } });
+      leaveSheetThenPush({ pathname: "/apps", params: { team: teamId } });
     } catch (cause) {
       setJoinError(cause instanceof Error ? cause.message : "Couldn’t join this team.");
     } finally {
@@ -88,20 +81,35 @@ export default function JoinTeamScreen() {
   };
 
   return (
-    <SafeAreaView edges={["top", "bottom"]} style={ui.container}>
-      <StatusBar style="dark" />
-      <ScreenHeader />
+    <>
+      <StatusBar style="auto" />
+      <Stack.Toolbar placement="right">
+        <Stack.Toolbar.Button accessibilityLabel="Close" icon="xmark" onPress={close} />
+      </Stack.Toolbar>
       {!invite ? (
         loadError ? (
-          <View style={{ paddingHorizontal: 24, gap: 16 }}>
-            <Text style={ui.title}>Invite unavailable</Text>
-            <Text style={ui.muted}>{loadError}</Text>
-          </View>
+          <ScrollView contentInsetAdjustmentBehavior="automatic" style={ui.container}>
+            <View style={{ paddingHorizontal: 24, gap: 16 }}>
+              <Text style={ui.title}>Invite unavailable</Text>
+              <Text style={ui.muted}>{loadError}</Text>
+            </View>
+          </ScrollView>
         ) : (
-          <ActivityIndicator color={colors.accent} style={ui.loading} />
+          <ScrollView contentInsetAdjustmentBehavior="automatic" style={ui.container}>
+            <ActivityIndicator color={colors.accent} style={ui.loading} />
+          </ScrollView>
         )
       ) : (
-        <View style={{ flex: 1, justifyContent: "space-between", paddingHorizontal: 24 }}>
+        <ScrollView
+          contentContainerStyle={{
+            flexGrow: 1,
+            justifyContent: "space-between",
+            paddingHorizontal: 24,
+            paddingBottom: 32,
+          }}
+          contentInsetAdjustmentBehavior="automatic"
+          style={ui.container}
+        >
           <View>
             <View style={{ alignItems: "flex-start", gap: 16, paddingTop: 16 }}>
               <PersonAvatar name={invite.teamName} size={60} />
@@ -147,8 +155,8 @@ export default function JoinTeamScreen() {
               <Text style={ui.secondaryButtonText}>Not now</Text>
             </Pressable>
           </View>
-        </View>
+        </ScrollView>
       )}
-    </SafeAreaView>
+    </>
   );
 }

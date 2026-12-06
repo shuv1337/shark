@@ -21,17 +21,16 @@ import {
   Text,
   View,
 } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
-import { BottomNav } from "../src/components/bottom-nav";
-import { api } from "../src/lib/api";
-import { useSession } from "../src/lib/auth";
+import { api } from "../../../src/lib/api";
+import { useSession } from "../../../src/lib/auth";
 import {
   isSimulatorPreview,
   previewInboxItems,
   previewItemsForFilter,
-} from "../src/lib/inbox-preview";
-import { DEVICE_ID_KEY } from "../src/lib/interactions";
-import { colors, fonts, tightTracking } from "../src/lib/theme";
+} from "../../../src/lib/inbox-preview";
+import { DEVICE_ID_KEY } from "../../../src/lib/interactions";
+import { colors, fonts } from "../../../src/lib/theme";
+import { TabRootToolbar } from "../../../src/ui/account-button";
 
 const filterLabels: Record<InboxFilter, string> = {
   all: "All",
@@ -123,48 +122,12 @@ export default function InboxScreen() {
   if (deviceReady === false) return <Redirect href="/home" />;
 
   return (
-    <SafeAreaView edges={["top"]} style={styles.screen}>
+    <View style={styles.screen}>
       <StatusBar style="auto" />
-      <View style={styles.header}>
-        <View>
-          <Text style={styles.eyebrow}>SHark</Text>
-          <Text style={styles.title}>Inbox</Text>
-        </View>
-        <Pressable
-          accessibilityRole="button"
-          onPress={() => router.push("/projects")}
-          style={styles.actionCount}
-        >
-          <Text style={styles.actionCountText}>Projects</Text>
-        </Pressable>
-        {unresolvedCount > 0 ? (
-          <View style={styles.actionCount}>
-            <Text style={styles.actionCountText}>{unresolvedCount} waiting</Text>
-          </View>
-        ) : null}
-      </View>
-      <View style={styles.filters}>
-        <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-          {INBOX_FILTERS.map((value) => {
-            const selected = value === filter;
-            return (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityState={{ selected }}
-                key={value}
-                onPress={() => setFilter(value)}
-                style={[styles.filter, selected && styles.filterSelected]}
-              >
-                <Text style={[styles.filterText, selected && styles.filterTextSelected]}>
-                  {filterLabels[value]}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </ScrollView>
-      </View>
+      <TabRootToolbar />
       <ScrollView
         contentContainerStyle={styles.list}
+        contentInsetAdjustmentBehavior="automatic"
         refreshControl={
           <RefreshControl
             refreshing={refreshing}
@@ -173,6 +136,40 @@ export default function InboxScreen() {
           />
         }
       >
+        <View style={styles.header}>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => router.push("/projects")}
+            style={styles.actionCount}
+          >
+            <Text style={styles.actionCountText}>Projects</Text>
+          </Pressable>
+          {unresolvedCount > 0 ? (
+            <View style={styles.actionCount}>
+              <Text style={styles.actionCountText}>{unresolvedCount} waiting</Text>
+            </View>
+          ) : null}
+        </View>
+        <View style={styles.filters}>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+            {INBOX_FILTERS.map((value) => {
+              const selected = value === filter;
+              return (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ selected }}
+                  key={value}
+                  onPress={() => setFilter(value)}
+                  style={[styles.filter, selected && styles.filterSelected]}
+                >
+                  <Text style={[styles.filterText, selected && styles.filterTextSelected]}>
+                    {filterLabels[value]}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+        </View>
         {loading ? <ActivityIndicator color={colors.accent} style={styles.loader} /> : null}
         {!loading && error ? <Text style={styles.empty}>{error}</Text> : null}
         {!loading && !error && items.length === 0 ? (
@@ -204,8 +201,7 @@ export default function InboxScreen() {
           </Pressable>
         ) : null}
       </ScrollView>
-      <BottomNav />
-    </SafeAreaView>
+    </View>
   );
 }
 
@@ -274,24 +270,11 @@ function stateDot(item: InboxItemDto) {
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: colors.paper },
   header: {
-    minHeight: 86,
     flexDirection: "row",
     alignItems: "center",
-    justifyContent: "space-between",
-    paddingHorizontal: 22,
-  },
-  eyebrow: {
-    color: colors.accent,
-    fontFamily: fonts.medium,
-    fontSize: 11,
-    textTransform: "uppercase",
-  },
-  title: {
-    marginTop: 2,
-    color: colors.ink,
-    fontFamily: fonts.semibold,
-    fontSize: 30,
-    letterSpacing: tightTracking(30),
+    gap: 8,
+    paddingTop: 4,
+    paddingBottom: 12,
   },
   actionCount: {
     paddingHorizontal: 11,
@@ -302,6 +285,7 @@ const styles = StyleSheet.create({
   actionCountText: { color: colors.accent, fontFamily: fonts.semibold, fontSize: 11 },
   filters: {
     minHeight: 46,
+    marginHorizontal: -20,
     paddingLeft: 18,
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderBottomColor: colors.line,

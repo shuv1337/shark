@@ -1,39 +1,25 @@
-import { useRouter } from "expo-router";
 import { StatusBar } from "expo-status-bar";
-import { SymbolView } from "expo-symbols";
-import { Image, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
-import { clearNotificationDetail, getNotificationDetail } from "../src/lib/notification-detail";
-import { colors, fonts, tightTracking } from "../src/lib/theme";
+import { useEffect } from "react";
+import { Image, ScrollView, StyleSheet, Text, View } from "react-native";
+import {
+  clearNotificationDetail,
+  getNotificationDetail,
+} from "../../../src/lib/notification-detail";
+import { colors, fonts, tightTracking } from "../../../src/lib/theme";
 
 export default function NotificationDetailScreen() {
-  const router = useRouter();
   const detail = getNotificationDetail();
 
-  const close = () => {
-    clearNotificationDetail();
-    router.back();
-  };
+  useEffect(() => () => clearNotificationDetail(), []);
 
   return (
-    <SafeAreaView edges={["top", "bottom"]} style={styles.screen}>
+    <View style={styles.screen}>
       <StatusBar style="auto" />
-      <View style={styles.header}>
-        <Pressable
-          accessibilityLabel="Back"
-          accessibilityRole="button"
-          hitSlop={12}
-          onPress={close}
-          style={({ pressed }) => [styles.back, pressed && styles.pressed]}
-        >
-          <SymbolView name="chevron.left" size={18} tintColor={colors.ink} weight="semibold" />
-        </Pressable>
-        <Text style={styles.headerTitle}>Notification</Text>
-        <View style={styles.headerSpacer} />
-      </View>
-
       {detail ? (
-        <ScrollView contentContainerStyle={styles.content}>
+        <ScrollView
+          contentContainerStyle={styles.content}
+          contentInsetAdjustmentBehavior="automatic"
+        >
           <View style={styles.sourceRow}>
             {detail.avatarUrl ? (
               <Image source={{ uri: detail.avatarUrl }} style={styles.avatar} />
@@ -71,7 +57,7 @@ export default function NotificationDetailScreen() {
           </Text>
         </View>
       )}
-    </SafeAreaView>
+    </View>
   );
 }
 

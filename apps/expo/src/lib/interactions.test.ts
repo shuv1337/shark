@@ -86,6 +86,7 @@ import {
   flushPageAcknowledgements,
   handleNotificationResponse,
   registerInteractionCategories,
+  setNotificationNavigation,
 } from "./interactions";
 
 function defaultResponse(url: string) {
@@ -124,6 +125,7 @@ function credentialResponse(interactionId: string) {
 
 afterEach(async () => {
   vi.clearAllMocks();
+  setNotificationNavigation();
   state.cookie = "session";
   state.categories.length = 0;
   state.badgeCounts.length = 0;
@@ -421,5 +423,54 @@ describe("on-call pages", () => {
       params: { code: "abc123" },
     });
     expect(Linking.openURL).not.toHaveBeenCalled();
+  });
+
+  it("routes join, on-call, and page taps through installed navigation (goTo) while keeping SSHuv direct and fail-closed", async () => {
+    const open = vi.fn();
+    setNotificationNavigation({ open });
+    const sshuvPrefix = "https://app.example.test/conversation/v1/";
+    const sshuvUrl = `${sshuvPrefix}synthetic_reference_1234567890`;
+
+    // Join beats SSHuv and routes through goTo.
+    await handleNotificationResponse(defaultResponse("hark://join/abc123"), vi.fn(), sshuvPrefix);
+    expect(open).toHaveBeenLastCalledWith({ pathname: "/join/[code]", params: { code: "abc123" } });
+    expect(Linking.openURL).not.toHaveBeenCalled();
+
+    // On-call beats SSHuv and routes through goTo.
+    await handleNotificationResponse(
+      defaultResponse("shark://oncall?team=team_1"),
+      vi.fn(),
+      sshuvPrefix,
+    );
+    expect(open).toHaveBeenLastCalledWith({ pathname: "/oncall", params: { team: "team_1" } });
+    expect(Linking.openURL).not.toHaveBeenCalled();
+
+    // Page tap routes through goTo.
+    await handleNotificationResponse(
+      pageResponse("expo.modules.notifications.actions.DEFAULT"),
+      vi.fn(),
+      sshuvPrefix,
+    );
+    expect(open).toHaveBeenLastCalledWith({ pathname: "/pages/[id]", params: { id: "page_1" } });
+    expect(Linking.openURL).not.toHaveBeenCalled();
+
+    // Valid SSHuv tap calls Linking.openURL directly, never via goTo or detail.
+    open.mockClear();
+    vi.mocked(Linking.openURL).mockResolvedValue(undefined);
+    const detail = vi.fn();
+    await handleNotificationResponse(defaultResponse(sshuvUrl), detail, sshuvPrefix);
+    expect(Linking.openURL).toHaveBeenCalledWith(sshuvUrl);
+    expect(open).not.toHaveBeenCalled();
+    expect(detail).not.toHaveBeenCalled();
+
+    // Untrusted URL when SSHuv prefix is configured fails closed (no Linking.openURL, no goTo).
+    vi.mocked(Linking.openURL).mockClear();
+    await handleNotificationResponse(
+      defaultResponse("https://other.example.test/untrusted"),
+      undefined,
+      sshuvPrefix,
+    );
+    expect(Linking.openURL).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
   });
 });

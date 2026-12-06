@@ -1,6 +1,7 @@
 import { expoClient } from "@better-auth/expo/client";
 import type { BetterAuthClientPlugin } from "better-auth";
 import { createAuthClient } from "better-auth/react";
+import * as Device from "expo-device";
 import * as SecureStore from "expo-secure-store";
 import { resolveApiUrl } from "./api-url";
 
@@ -13,13 +14,38 @@ export const API_URL = resolveApiUrl(
   typeof __DEV__ !== "undefined" && __DEV__,
 );
 
+const unsignedSimulatorPreview = typeof __DEV__ !== "undefined" && __DEV__ && !Device.isDevice;
+const memoryStorage = new Map<string, string>();
+
+// Unsigned simulator builds (CODE_SIGNING_ALLOWED=NO) have no Keychain
+// entitlement, so SecureStore throws errSecMissingEntitlement (-34018).
+// Fall back to process memory strictly in __DEV__ on simulators.
+const storage = unsignedSimulatorPreview
+  ? {
+      getItem: (key: string) => {
+        try {
+          return SecureStore.getItem(key);
+        } catch {
+          return memoryStorage.get(key) ?? null;
+        }
+      },
+      setItem: (key: string, value: string) => {
+        try {
+          SecureStore.setItem(key, value);
+        } catch {
+          memoryStorage.set(key, value);
+        }
+      },
+    }
+  : SecureStore;
+
 // The cast works around a known @better-auth/expo type mismatch against
 // better-auth's BetterAuthClientPlugin (see better-auth #2031); the plugin is
 // correct at runtime.
 const expoPlugin = expoClient({
   scheme: "shark",
   storagePrefix: "hark",
-  storage: SecureStore,
+  storage,
 }) as unknown as BetterAuthClientPlugin;
 
 export const authClient = createAuthClient({

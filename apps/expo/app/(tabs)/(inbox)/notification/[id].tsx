@@ -1,6 +1,6 @@
 import type { InboxNotificationDetailDto } from "@hark/contracts";
 import * as Device from "expo-device";
-import { Redirect, useLocalSearchParams, useRouter } from "expo-router";
+import { Redirect, Stack, useLocalSearchParams, useRouter } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { SymbolView } from "expo-symbols";
 import { useCallback, useEffect, useState } from "react";
@@ -13,13 +13,12 @@ import {
   Text,
   View,
 } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
-import { AppIcon } from "../../src/components/app-icon";
-import { api, classifyNotificationDetailFailure } from "../../src/lib/api";
-import { useSession } from "../../src/lib/auth";
-import { linkifyBody, openBodyLink, openTopLevelDestination } from "../../src/lib/inbox-body";
-import { previewNotificationDetail } from "../../src/lib/project-preview";
-import { colors, fonts, tightTracking } from "../../src/lib/theme";
+import { AppIcon } from "../../../../src/components/app-icon";
+import { api, classifyNotificationDetailFailure } from "../../../../src/lib/api";
+import { useSession } from "../../../../src/lib/auth";
+import { linkifyBody, openBodyLink, openTopLevelDestination } from "../../../../src/lib/inbox-body";
+import { previewNotificationDetail } from "../../../../src/lib/project-preview";
+import { colors, fonts, tightTracking } from "../../../../src/lib/theme";
 
 export default function NotificationDetailScreen() {
   const { data: session, isPending: sessionPending } = useSession();
@@ -100,52 +99,44 @@ export default function NotificationDetailScreen() {
   if (!sessionPending && !session && !simulatorPreview) return <Redirect href="/" />;
 
   return (
-    <SafeAreaView edges={["top"]} style={styles.container}>
+    <View style={styles.container}>
       <StatusBar style="auto" />
-      <View style={styles.header}>
-        <Pressable
-          accessibilityLabel="Back"
-          accessibilityRole="button"
-          onPress={() => (router.canGoBack() ? router.back() : router.replace("/inbox"))}
-          style={({ pressed }) => [styles.iconButton, pressed && styles.iconButtonPressed]}
-        >
-          <SymbolView name="chevron.left" size={16} tintColor={colors.ink} weight="semibold" />
-        </Pressable>
-        <View style={styles.headerSpacer} />
-        {notification ? (
-          <Pressable
+      {notification ? (
+        <Stack.Toolbar placement="right">
+          <Stack.Toolbar.Button
             accessibilityLabel={notification.readAt ? "Mark unread" : "Mark read"}
-            accessibilityRole="button"
             disabled={togglingRead}
+            icon={notification.readAt ? "envelope.badge" : "envelope.open"}
             onPress={() => void toggleRead()}
-            style={({ pressed }) => [styles.iconButton, pressed && styles.iconButtonPressed]}
-          >
-            <SymbolView
-              name={notification.readAt ? "envelope.badge" : "envelope.open"}
-              size={17}
-              tintColor={colors.accent}
-            />
-          </Pressable>
-        ) : null}
-      </View>
+          />
+        </Stack.Toolbar>
+      ) : null}
 
       {loading ? (
         <ActivityIndicator color={colors.accent} style={styles.loading} />
       ) : notFound ? (
-        <Text style={styles.missing}>This notification is no longer available.</Text>
+        <ScrollView contentInsetAdjustmentBehavior="automatic">
+          <Text style={styles.missing}>This notification is no longer available.</Text>
+        </ScrollView>
       ) : loadError || !notification ? (
-        <View style={styles.errorGroup}>
-          <Text style={styles.missing}>Couldn’t load this notification.</Text>
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => void load()}
-            style={({ pressed }) => [styles.retryButton, pressed && styles.iconButtonPressed]}
-          >
-            <Text style={styles.retryText}>Try again</Text>
-          </Pressable>
-        </View>
+        <ScrollView contentInsetAdjustmentBehavior="automatic">
+          <View style={styles.errorGroup}>
+            <Text style={styles.missing}>Couldn’t load this notification.</Text>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => void load()}
+              style={({ pressed }) => [styles.retryButton, pressed && styles.iconButtonPressed]}
+            >
+              <Text style={styles.retryText}>Try again</Text>
+            </Pressable>
+          </View>
+        </ScrollView>
       ) : (
-        <ScrollView contentContainerStyle={styles.scroll} showsVerticalScrollIndicator={false}>
+        <ScrollView
+          contentContainerStyle={styles.scroll}
+          contentInsetAdjustmentBehavior="automatic"
+          showsVerticalScrollIndicator={false}
+        >
           <Text selectable style={styles.title}>
             {notification.title}
           </Text>
@@ -218,7 +209,7 @@ export default function NotificationDetailScreen() {
           ) : null}
         </ScrollView>
       )}
-    </SafeAreaView>
+    </View>
   );
 }
 

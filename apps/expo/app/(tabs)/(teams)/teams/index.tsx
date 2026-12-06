@@ -14,19 +14,18 @@ import {
   TextInput,
   View,
 } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
 import {
   PersonAvatar,
   PrimaryButton,
-  ScreenHeader,
   SectionLabel,
   ui,
-} from "../../src/components/screen-parts";
-import { api } from "../../src/lib/api";
-import { useSession } from "../../src/lib/auth";
-import { previewTeams } from "../../src/lib/inbox-preview";
-import { isUnsupportedRoute, memberCountLabel, roleLabel } from "../../src/lib/teams";
-import { colors } from "../../src/lib/theme";
+} from "../../../../src/components/screen-parts";
+import { api } from "../../../../src/lib/api";
+import { useSession } from "../../../../src/lib/auth";
+import { previewTeams } from "../../../../src/lib/inbox-preview";
+import { isUnsupportedRoute, memberCountLabel, roleLabel } from "../../../../src/lib/teams";
+import { colors } from "../../../../src/lib/theme";
+import { TabRootToolbar } from "../../../../src/ui/account-button";
 
 export default function TeamsScreen() {
   const { data: session, isPending } = useSession();
@@ -96,11 +95,15 @@ export default function TeamsScreen() {
   };
 
   return (
-    <SafeAreaView edges={["top"]} style={ui.container}>
-      <StatusBar style="dark" />
-      <ScreenHeader fallback="/settings" title="Teams" />
+    <View style={ui.container}>
+      <StatusBar style="auto" />
+      <TabRootToolbar />
       <KeyboardAvoidingView behavior="padding" style={{ flex: 1 }}>
-        <ScrollView contentContainerStyle={ui.scroll} keyboardShouldPersistTaps="handled">
+        <ScrollView
+          contentContainerStyle={ui.scroll}
+          contentInsetAdjustmentBehavior="automatic"
+          keyboardShouldPersistTaps="handled"
+        >
           {unsupported ? (
             <Text style={ui.message}>This SHark server doesn’t support teams yet.</Text>
           ) : teams === null ? (
@@ -209,6 +212,6 @@ export default function TeamsScreen() {
           )}
         </ScrollView>
       </KeyboardAvoidingView>
-    </SafeAreaView>
+    </View>
   );
 }
