@@ -65,3 +65,69 @@ export function createRefreshSequence(): RefreshSequence {
     },
   };
 }
+
+export type RefreshAttemptStatus = "apply" | "superseded" | "reload";
+
+/**
+ * Decides what an in-flight refresh should do when it settles:
+ * - `"superseded"`: a newer refresh already started; drop quietly.
+ * - `"reload"`: this is still the latest refresh, but the cache generation
+ *   bumped mid-flight; reload under the new generation instead of stranding
+ *   the screen on a loading spinner.
+ * - `"apply"`: token and generation both match; apply the result.
+ */
+export function refreshAttemptStatus(
+  sequence: RefreshSequence,
+  token: number,
+  capturedGeneration: number,
+  currentGeneration: number,
+): RefreshAttemptStatus {
+  if (!sequence.isCurrent(token)) return "superseded";
+  if (capturedGeneration !== currentGeneration) return "reload";
+  return "apply";
+}
+
+/**
+ * Runs a refresh with sequence + generation checks, automatically retrying
+ * when a generation-only mismatch occurs (e.g. a cache reset mid-load) while
+ * still dropping superseded loads and unmounted/inactive runs.
+ */
+export async function runGenerationAwareRefresh<T>(options: {
+  sequence: RefreshSequence;
+  getGeneration: () => number;
+  fetch: (generation: number) => Promise<T>;
+  apply: (
+    value: T,
+    generation: number,
+    checkStatus: () => RefreshAttemptStatus,
+  ) => Promise<boolean> | boolean;
+  isActive?: () => boolean;
+  maxReloads?: number;
+}): Promise<"applied" | "superseded" | "inactive"> {
+  const maxAttempts = 1 + (options.maxReloads ?? 2);
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    if (options.isActive && !options.isActive()) return "inactive";
+    const token = options.sequence.begin();
+    const generation = options.getGeneration();
+    const checkStatus = () =>
+      refreshAttemptStatus(options.sequence, token, generation, options.getGeneration());
+    let value: T;
+    try {
+      value = await options.fetch(generation);
+    } catch (error) {
+      const status = checkStatus();
+      if (status === "superseded") return "superseded";
+      if (status === "reload" && (!options.isActive || options.isActive())) continue;
+      throw error;
+    }
+    const status = checkStatus();
+    if (status === "superseded") return "superseded";
+    if (status === "reload") continue;
+    const applied = await options.apply(value, generation, checkStatus);
+    if (applied) return "applied";
+    const postStatus = checkStatus();
+    if (postStatus === "reload") continue;
+    return "superseded";
+  }
+  return "superseded";
+}

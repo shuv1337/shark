@@ -88,13 +88,15 @@ export default function SettingsScreen() {
   if (!isPending && !session && !simulatorPreview) return <Redirect href="/" />;
 
   const clearDevice = async () => {
+    // Clearing directory user also resets inbox-cache, bumps queue generation,
+    // and clears the OS badge to 0 through the generation-checked directory path.
+    setDirectoryUser(null);
     resetInboxCache();
     await Promise.all([
       SecureStore.deleteItemAsync(EXPO_TOKEN_KEY),
       SecureStore.deleteItemAsync(APNS_TOKEN_KEY),
       SecureStore.deleteItemAsync(DEVICE_ID_KEY),
       clearInteractionResponses(),
-      Notifications.setBadgeCountAsync(0),
     ]);
   };
 

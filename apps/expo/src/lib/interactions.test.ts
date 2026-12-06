@@ -15,10 +15,14 @@ const state = vi.hoisted(() => ({
   submissions: [] as Array<{ id: string; input: Record<string, unknown> }>,
   pageAcks: [] as Array<{ id: string; responseToken?: string }>,
   pageAckError: undefined as unknown,
+  pageAckHandler: undefined as
+    | ((id: string, responseToken?: string) => Promise<unknown>)
+    | undefined,
   submit: undefined as
     | ((id: string, input: Record<string, unknown>) => Promise<unknown>)
     | undefined,
   directoryRefreshes: 0,
+  userChangeListeners: new Set<(userId: string | null) => void>(),
 }));
 
 vi.mock("expo-device", () => ({
@@ -60,6 +64,10 @@ vi.mock("react-native", () => ({ Linking: { openURL: vi.fn() } }));
 
 vi.mock("./auth", () => ({ getCookie: () => state.cookie }));
 vi.mock("./app-directory", () => ({
+  onDirectoryUserChange: (listener: (userId: string | null) => void) => {
+    state.userChangeListeners.add(listener);
+    return () => state.userChangeListeners.delete(listener);
+  },
   refreshDirectory: async () => {
     state.directoryRefreshes += 1;
     return null;
@@ -81,11 +89,13 @@ vi.mock("./api", async () => {
       },
       acknowledgePage: async (id: string) => {
         state.pageAcks.push({ id });
+        if (state.pageAckHandler) return state.pageAckHandler(id);
         if (state.pageAckError) throw state.pageAckError;
         return { page: {} };
       },
       acknowledgePageWithToken: async (id: string, responseToken: string) => {
         state.pageAcks.push({ id, responseToken });
+        if (state.pageAckHandler) return state.pageAckHandler(id, responseToken);
         if (state.pageAckError) throw state.pageAckError;
         return { ok: true, status: "acknowledged" };
       },
@@ -106,7 +116,9 @@ import {
   leaveAnswerToQueue,
   MAX_QUEUED_RESPONSES,
   onInteractionActionState,
+  onPageAckState,
   onQueuedResponseDone,
+  type PageAckEvent,
   QueueFullError,
   registerInteractionCategories,
   removeQueuedAnswer,
@@ -169,6 +181,7 @@ afterEach(async () => {
   state.submissions.length = 0;
   state.pageAcks.length = 0;
   state.pageAckError = undefined;
+  state.pageAckHandler = undefined;
   state.directoryRefreshes = 0;
   await clearInteractionResponses();
   state.store.clear();
@@ -942,5 +955,173 @@ describe("on-call pages", () => {
     expect(navigated).not.toHaveBeenCalled();
     expect(router.push).not.toHaveBeenCalled();
     expect(state.store.size).toBe(0);
+  });
+
+  it("stops flushInteractionResponses and flushPageAcknowledgements on sign-out mid-POST with no further POSTs, removals, or events in the new session", async () => {
+    state.store.set(DEVICE_ID_KEY, "dev_a");
+    state.store.set(
+      QUEUE_KEY,
+      JSON.stringify([
+        { interactionId: "int_a1", input: { action: "approve", actionDigest: DIGEST } },
+        { interactionId: "int_a2", input: { action: "deny", actionDigest: DIGEST } },
+      ]),
+    );
+    state.store.set(
+      "hark.page.ackQueue.v1",
+      JSON.stringify([{ pageId: "page_a1" }, { pageId: "page_a2" }]),
+    );
+
+    let releaseInteractionA1!: () => void;
+    let releasePageA1!: () => void;
+    state.submit = (id) => {
+      if (id === "int_a1") {
+        return new Promise<void>((resolve) => {
+          releaseInteractionA1 = resolve;
+        });
+      }
+      return Promise.resolve({ ok: true });
+    };
+    state.pageAckHandler = (id) => {
+      if (id === "page_a1") {
+        return new Promise<void>((resolve) => {
+          releasePageA1 = resolve;
+        });
+      }
+      return Promise.resolve({ page: {} });
+    };
+
+    const doneEvents: Array<{ id: string; delivered: boolean }> = [];
+    const unsub = onQueuedResponseDone((id, delivered) => doneEvents.push({ id, delivered }));
+    try {
+      const flushInteractions = flushInteractionResponses();
+      const flushPages = flushPageAcknowledgements();
+      await vi.waitFor(() => {
+        expect(state.submissions.map((s) => s.id)).toEqual(["int_a1"]);
+        expect(state.pageAcks.map((p) => p.id)).toEqual(["page_a1"]);
+      });
+
+      // Sign out user A while the first POSTs are still in flight.
+      await clearInteractionResponses();
+      for (const listener of state.userChangeListeners) listener(null);
+
+      // User B signs in and persists their own queued entries.
+      state.store.set(DEVICE_ID_KEY, "dev_b");
+      for (const listener of state.userChangeListeners) listener("user_b");
+      state.store.set(
+        QUEUE_KEY,
+        JSON.stringify([
+          { interactionId: "int_b1", input: { action: "yes", actionDigest: DIGEST } },
+        ]),
+      );
+      state.store.set("hark.page.ackQueue.v1", JSON.stringify([{ pageId: "page_b1" }]));
+
+      // Now user A's first POSTs resolve.
+      releaseInteractionA1();
+      releasePageA1();
+      await Promise.all([flushInteractions, flushPages]);
+
+      // Neither int_a2 nor page_a2 was posted; no completion events fired for A;
+      // and user B's queues stayed untouched!
+      expect(state.submissions.map((s) => s.id)).toEqual(["int_a1"]);
+      expect(state.pageAcks.map((p) => p.id)).toEqual(["page_a1"]);
+      expect(doneEvents).toEqual([]);
+      expect(JSON.parse(state.store.get(QUEUE_KEY) ?? "[]")).toEqual([
+        { interactionId: "int_b1", input: { action: "yes", actionDigest: DIGEST } },
+      ]);
+      expect(JSON.parse(state.store.get("hark.page.ackQueue.v1") ?? "[]")).toEqual([
+        { pageId: "page_b1" },
+      ]);
+    } finally {
+      unsub();
+    }
+  });
+
+  it("emits queued with the persisted entry when a duplicate action arrives (Approve then Deny -> Approved)", async () => {
+    state.store.set(DEVICE_ID_KEY, "dev_1");
+    state.submit = async () => {
+      throw new TypeError("offline");
+    };
+    const events: InteractionActionEvent[] = [];
+    const unsub = onInteractionActionState((event) => events.push(event));
+    try {
+      await submitInteractionResponse("int_dup", { action: "approve", actionDigest: DIGEST });
+      await submitInteractionResponse("int_dup", { action: "deny", actionDigest: DIGEST });
+
+      expect(events).toEqual([
+        {
+          kind: "queued",
+          interactionId: "int_dup",
+          input: { action: "approve", actionDigest: DIGEST },
+        },
+        {
+          kind: "queued",
+          interactionId: "int_dup",
+          input: { action: "approve", actionDigest: DIGEST },
+        },
+      ]);
+    } finally {
+      unsub();
+    }
+  });
+
+  it("emits a failed page-ack event and rejects with QueueFullError when the page ack queue is full", async () => {
+    const full = Array.from({ length: MAX_QUEUED_RESPONSES }, (_, i) => ({
+      pageId: `page_${i}`,
+    }));
+    state.store.set("hark.page.ackQueue.v1", JSON.stringify(full));
+
+    const events: PageAckEvent[] = [];
+    const unsub = onPageAckState((event) => events.push(event));
+    try {
+      await expect(submitPageAcknowledgement({ pageId: "page_overflow" })).rejects.toBeInstanceOf(
+        QueueFullError,
+      );
+      expect(events).toEqual([
+        {
+          kind: "failed",
+          pageId: "page_overflow",
+          error: expect.any(QueueFullError),
+        },
+      ]);
+      expect(JSON.parse(state.store.get("hark.page.ackQueue.v1") ?? "[]")).toHaveLength(
+        MAX_QUEUED_RESPONSES,
+      );
+    } finally {
+      unsub();
+    }
+  });
+
+  it("flushes a newly enqueued answer immediately even when an earlier entry timed out in the same pass", async () => {
+    vi.useFakeTimers();
+    state.store.set(DEVICE_ID_KEY, "dev_1");
+    state.store.set(
+      QUEUE_KEY,
+      JSON.stringify([
+        { interactionId: "int_hung", input: { action: "approve", actionDigest: DIGEST } },
+      ]),
+    );
+    state.submit = (id) => {
+      if (id === "int_hung") return new Promise(() => {});
+      return Promise.resolve({ ok: true });
+    };
+
+    const flush = flushInteractionResponses();
+    await vi.waitFor(() => expect(state.submissions.map((s) => s.id)).toEqual(["int_hung"]));
+
+    // Enqueue a fresh answer while int_hung is still timing out (sets flushRequested = true).
+    const submitNew = submitInteractionResponse("int_fresh", {
+      action: "yes",
+      actionDigest: DIGEST,
+    });
+
+    // Advance past int_hung's timeout -> pass 2 runs immediately without waiting 30 s,
+    // skips int_hung (failedInFlush), and delivers int_fresh right away.
+    await vi.advanceTimersByTimeAsync(ATTEMPT_TIMEOUT_MS + 10);
+    await Promise.all([flush, submitNew]);
+
+    expect(state.submissions.map((s) => s.id)).toEqual(["int_hung", "int_fresh"]);
+    expect(JSON.parse(state.store.get(QUEUE_KEY) ?? "[]")).toEqual([
+      { interactionId: "int_hung", input: { action: "approve", actionDigest: DIGEST } },
+    ]);
   });
 });

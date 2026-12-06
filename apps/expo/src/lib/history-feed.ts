@@ -82,6 +82,19 @@ export function mergeHistoryPage(
   return pageIndex === 0 ? [...incoming] : [...current, ...incoming];
 }
 
+/**
+ * Status to restore when pull-to-refresh fails after superseding an in-flight
+ * page load (`"more"` or `"loading"`). Keeps existing rows on screen and
+ * restores a retryable status so the pager never gets stuck.
+ */
+export function statusAfterRefreshFailure(
+  currentStatus: HistoryStatus,
+  hasItems: boolean,
+): HistoryStatus {
+  if (!hasItems) return "error";
+  return currentStatus === "more" || currentStatus === "loading" ? "idle" : currentStatus;
+}
+
 export interface HistoryPageLoader {
   load: (
     filter: HistoryFilter,

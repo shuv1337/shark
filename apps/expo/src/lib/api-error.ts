@@ -29,6 +29,16 @@ export function apiErrorFromBody(status: number, body: unknown): ApiError {
   return new ApiError(message, status, code, record);
 }
 
+/** Raised when the durable offline retry queue is already at capacity (no silent eviction). */
+export class QueueFullError extends Error {
+  constructor(
+    message = "Too many answers are waiting to be sent. Reconnect to send them before answering more requests.",
+  ) {
+    super(message);
+    this.name = "QueueFullError";
+  }
+}
+
 /** True when the server rejected the request because this device ID is not registered. */
 export function isDeviceNotFoundError(error: unknown): boolean {
   return (

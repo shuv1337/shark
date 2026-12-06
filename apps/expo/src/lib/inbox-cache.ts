@@ -8,6 +8,7 @@ import { readSecure } from "./device-storage";
 import {
   DEVICE_ID_KEY,
   flushInteractionResponses,
+  getQueueGeneration,
   leaveAnswerToQueue,
   onQueuedResponseDone,
   removeQueuedAnswer,
@@ -94,9 +95,16 @@ export const LATE_ATTEMPT_WAIT_MS = 30_000;
 
 let activeUserId: string | null = null;
 let cacheGeneration = 0;
+let pendingNotify = false;
 
 function notify() {
+  pendingNotify = false;
   for (const listener of listeners) listener();
+}
+
+/** Flushes deferred notifications after a synchronous render-time `setInboxCacheUser(..., { notify: false })`. */
+export function flushInboxCacheNotifications(): void {
+  if (pendingNotify) notify();
 }
 
 function emitQueuedFailure(error: unknown) {
@@ -120,7 +128,7 @@ export function getInboxCacheGeneration(): number {
  * Clears every module-level inbox map/set and bumps the generation so any
  * outstanding refresh/send/retry callbacks from an earlier session are ignored.
  */
-export function resetInboxCache(): void {
+export function resetInboxCache(options?: { notify?: boolean }): void {
   cacheGeneration += 1;
   interactions.clear();
   queuedAnswers.clear();
@@ -130,17 +138,21 @@ export function resetInboxCache(): void {
   lateAttempts.clear();
   handled = new Set();
   settled = new Map();
-  notify();
+  if (options?.notify === false) {
+    pendingNotify = true;
+  } else {
+    notify();
+  }
 }
 
 /** Switches the active user scope, resetting the cache whenever the user changes. */
-export function setInboxCacheUser(userId: string | null): void {
+export function setInboxCacheUser(userId: string | null, options?: { notify?: boolean }): void {
   if (userId === activeUserId) return;
   activeUserId = userId;
-  resetInboxCache();
+  resetInboxCache(options);
 }
 
-onDirectoryUserChange(setInboxCacheUser);
+onDirectoryUserChange((userId, options) => setInboxCacheUser(userId, options));
 
 /** Called by the Inbox right before it opens the Reply sheet. */
 export function rememberInteraction(
@@ -278,6 +290,16 @@ function terminalMatchesQueued(
   queued: QueuedAnswerEntry,
 ): boolean {
   if (statusToAnswer(terminal.status) !== queued.answer) return false;
+  if (queued.answer === "reply") {
+    // Only confirm "Reply sent" when text matches AND both device IDs are present and equal.
+    return (
+      queued.responseText !== undefined &&
+      terminal.response === queued.responseText &&
+      Boolean(queued.deviceId) &&
+      Boolean(terminal.respondingDeviceId) &&
+      terminal.respondingDeviceId === queued.deviceId
+    );
+  }
   if (
     queued.deviceId &&
     terminal.respondingDeviceId &&
@@ -285,11 +307,29 @@ function terminalMatchesQueued(
   ) {
     return false;
   }
-  if (queued.answer === "reply") {
-    if (queued.responseText === undefined || terminal.response === undefined) return false;
-    return terminal.response === queued.responseText;
-  }
   return true;
+}
+
+function outcomeForUnmatchedReply(
+  terminal: TerminalInteractionRecord,
+  queued: QueuedAnswerEntry,
+): RequestOutcome {
+  if (statusToAnswer(terminal.status) !== "reply") return outcomeFromTerminal(terminal);
+  const differentDevice =
+    Boolean(queued.deviceId) &&
+    Boolean(terminal.respondingDeviceId) &&
+    terminal.respondingDeviceId !== queued.deviceId;
+  const differentText =
+    queued.responseText !== undefined &&
+    terminal.response !== undefined &&
+    terminal.response !== queued.responseText;
+  if (differentDevice || differentText) {
+    return outcomeFromTerminal(terminal);
+  }
+  // Missing device ID(s) with non-contradictory text (e.g. reply may have landed
+  // late on the token route): settle neutrally instead of claiming "Reply sent"
+  // or blaming another device.
+  return { kind: "gone" };
 }
 
 function isDigestMismatch409(error: unknown): boolean {
@@ -323,6 +363,8 @@ async function settleRefused(
   if (terminal) {
     if (terminalMatchesQueued(terminal, queued)) {
       resettle({ interaction, outcome: { kind: "answered", answer: mayHaveArrived } }, generation);
+    } else if (mayHaveArrived === "reply") {
+      resettle({ interaction, outcome: outcomeForUnmatchedReply(terminal, queued) }, generation);
     } else {
       resettle({ interaction, outcome: outcomeFromTerminal(terminal) }, generation);
     }
@@ -342,8 +384,18 @@ async function settleRefused(
   const [closed] = await outcomesOf([interaction], Date.now());
   if (generation !== cacheGeneration || !closed) return;
   // Never claim "Reply sent" from History's generic "Replied" label alone:
-  // History omits reply text and responding device, so two devices replying
-  // with different text cannot be distinguished without the terminal record.
+  // History omits reply text and responding device. If no device ID was
+  // recorded (e.g. token-route reply), stay neutral ("No longer waiting")
+  // rather than claiming either "Reply sent" or "Answered on another device".
+  if (
+    mayHaveArrived === "reply" &&
+    closed.outcome.kind === "answeredElsewhere" &&
+    closed.outcome.result === ANSWER_LABELS.reply &&
+    !queued.deviceId
+  ) {
+    resettle({ interaction, outcome: { kind: "gone" } }, generation);
+    return;
+  }
   const ours =
     mayHaveArrived !== "reply" &&
     closed.outcome.kind === "answeredElsewhere" &&
@@ -545,10 +597,18 @@ export async function sendAnswer(
   answer: { action: Exclude<RequestAnswer, "reply"> } | { action: "reply"; response: string },
 ): Promise<"sent" | "taken" | QueueReason> {
   const generation = cacheGeneration;
+  const queueGen = getQueueGeneration();
   const deviceId = await readSecure(DEVICE_ID_KEY);
+  // Abort before persisting or posting if the user signed out or switched mid-read.
+  if (generation !== cacheGeneration || queueGen !== getQueueGeneration()) {
+    throw new Error("Session changed before answer could be sent.");
+  }
   if (!deviceId) throw new Error("This device isn’t registered with SHark.");
   const input = { ...answer, actionDigest: interaction.actionDigest };
-  await saveAnswerBeforeSending(interaction.id, input);
+  await saveAnswerBeforeSending(interaction.id, input, queueGen);
+  if (generation !== cacheGeneration || queueGen !== getQueueGeneration()) {
+    throw new Error("Session changed before answer could be sent.");
+  }
   attemptMeta.set(interaction.id, {
     deviceId,
     responseText: answer.action === "reply" ? answer.response : undefined,
@@ -561,10 +621,12 @@ export async function sendAnswer(
   try {
     const first = await Promise.race([attempt.then(() => "sent" as const), wait]);
     if (first === "sent") {
-      await removeQueuedAnswer(interaction.id).catch(() => {});
+      if (generation === cacheGeneration && queueGen === getQueueGeneration()) {
+        await removeQueuedAnswer(interaction.id).catch(() => {});
+      }
       return "sent";
     }
-    if (generation === cacheGeneration) {
+    if (generation === cacheGeneration && queueGen === getQueueGeneration()) {
       lateAttempts.set(
         interaction.id,
         attempt.then(
@@ -577,28 +639,30 @@ export async function sendAnswer(
         responseText: answer.action === "reply" ? answer.response : undefined,
         expectedGeneration: generation,
       });
+      attempt.then(
+        () => lateAttemptArrived(interaction.id, generation),
+        () => {},
+      );
+      leaveAnswerToQueue(interaction.id);
     }
-    attempt.then(
-      () => lateAttemptArrived(interaction.id, generation),
-      () => {},
-    );
-    leaveAnswerToQueue(interaction.id);
     return "slow";
   } catch (error) {
     // No HTTP response (an ApiError always has one): keep the answer.
     if (!(error instanceof ApiError)) {
-      if (generation === cacheGeneration) {
+      if (generation === cacheGeneration && queueGen === getQueueGeneration()) {
         markInteractionQueued(interaction, answer.action, "offline", {
           deviceId,
           responseText: answer.action === "reply" ? answer.response : undefined,
           expectedGeneration: generation,
         });
+        leaveAnswerToQueue(interaction.id);
       }
-      leaveAnswerToQueue(interaction.id);
       return "offline";
     }
     // Any HTTP response settles this attempt; the queue must not send it again.
-    await removeQueuedAnswer(interaction.id).catch(() => {});
+    if (generation === cacheGeneration && queueGen === getQueueGeneration()) {
+      await removeQueuedAnswer(interaction.id).catch(() => {});
+    }
     // Distinguish unregistered-device 404 from a closed/missing request.
     if (isDeviceNotFoundError(error)) {
       throw error;

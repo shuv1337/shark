@@ -9,13 +9,14 @@ import { Stack, ThemeProvider, usePathname, useRootNavigationState } from "expo-
 import * as SecureStore from "expo-secure-store";
 import * as SplashScreen from "expo-splash-screen";
 import { useEffect, useRef } from "react";
-import { AppState, Platform, Settings, useColorScheme } from "react-native";
-import { setDirectoryUser } from "../src/lib/app-directory";
+import { Alert, AppState, Platform, Settings, useColorScheme } from "react-native";
+import { flushDirectoryNotifications, setDirectoryUser } from "../src/lib/app-directory";
 import { useSession } from "../src/lib/auth";
 import { setHourCycle } from "../src/lib/dates";
 import { readSecure } from "../src/lib/device-storage";
 import { inboxIdFromNotificationData } from "../src/lib/inbox";
-import { isSimulatorPreview } from "../src/lib/inbox-preview";
+import { flushInboxCacheNotifications } from "../src/lib/inbox-cache";
+import { isSimulatorPreview, previewViewer } from "../src/lib/inbox-preview";
 import {
   flushInteractionResponses,
   flushPageAcknowledgements,
@@ -28,6 +29,7 @@ import {
   type Destination,
   destinationPath,
   goTo,
+  leaveAppTo,
   rootTransitionEnded,
   setCurrentPath,
   useNavigationForLinks,
@@ -35,6 +37,7 @@ import {
 import { setNotificationDetail } from "../src/lib/notification-detail";
 import {
   createNotificationTapGate,
+  handleQueueFullActionError,
   type NotificationTapGate,
   shouldOpenNotificationDestination,
 } from "../src/lib/notification-response-handler";
@@ -92,12 +95,35 @@ Notifications.setNotificationHandler({
 });
 
 export default function RootLayout() {
-  const { data: session } = useSession();
+  const { data: session, isPending } = useSession();
   const sessionRef = useRef(session);
   sessionRef.current = session;
   const pathname = usePathname();
   const colorScheme = useColorScheme();
   const largeText = useLargeText();
+
+  // Resolve the active user scope synchronously BEFORE rendering the keyed tree
+  // so directory, inbox-cache, and retry-queue generations are already aligned
+  // when screens mount and their first loads are never dropped by a later reset.
+  const resolvedUserId: string | null | undefined =
+    session?.user.id ?? (isSimulatorPreview ? previewViewer.userId : isPending ? undefined : null);
+  if (resolvedUserId !== undefined) {
+    setDirectoryUser(resolvedUserId, { notify: false });
+  }
+
+  const prevUserId = useRef<string | null | undefined>(resolvedUserId);
+  useEffect(() => {
+    if (resolvedUserId === undefined) return;
+    flushDirectoryNotifications();
+    flushInboxCacheNotifications();
+    const previous = prevUserId.current;
+    prevUserId.current = resolvedUserId;
+    // Switching away from a signed-in account (sign-out or direct A->B) clears
+    // any user-A root route or sheet params before the new tree settles.
+    if (previous && previous !== resolvedUserId) {
+      leaveAppTo("/");
+    }
+  }, [resolvedUserId]);
 
   const openNotificationDestination = useRef<(destination: Destination) => void>((destination) => {
     const path = destinationPath(destination);
@@ -118,6 +144,14 @@ export default function RootLayout() {
   if (!tapGate.current) {
     tapGate.current = createNotificationTapGate({
       clearLastNotificationResponse: () => Notifications.clearLastNotificationResponseAsync(),
+      onError: async (error) => {
+        await handleQueueFullActionError(error, {
+          isForeground: () => AppState.currentState === "active",
+          alert: (title, message) => Alert.alert(title, message),
+          scheduleLocalNotification: (content) =>
+            Notifications.scheduleNotificationAsync({ content, trigger: null }),
+        });
+      },
       handle: async (response) => {
         const data = response.notification.request.content.data;
         const inboxId = inboxIdFromNotificationData(data);
@@ -197,11 +231,16 @@ export default function RootLayout() {
   const navigationTheme = navigationThemeForScheme(colorScheme);
   const stackOptions = stackScreenOptionsForScheme(colorScheme);
   const sheetOptions = sheetOptionsForScheme(colorScheme);
+  // Key the entire navigator tree (tabs + root sheets/screens) by active user
+  // so sign-out -> sign-in and direct A -> B account switches structurally
+  // unmount and remount every screen without leaking local state.
+  const stackKey = resolvedUserId ? `user:${resolvedUserId}` : "signed-out";
 
   return (
     <ThemeProvider value={navigationTheme}>
       <LaunchNotificationResponse gate={tapGate.current} navigatorReady={navigatorReady} />
       <Stack
+        key={stackKey}
         screenListeners={{
           transitionEnd: (event) => rootTransitionEnded(event.target, event.data.closing),
         }}
@@ -266,10 +305,6 @@ function LaunchNotificationResponse({
   }
 
   const signedOut = !isSimulatorPreview && !isPending && !session;
-  useEffect(() => {
-    if (signedOut) setDirectoryUser(null);
-  }, [signedOut]);
-
   const inAppReady = navigatorReady && pathname !== "/" && pathname !== "/home" && rootReady(stack);
   const ready = navigatorReady && (signedOut || inAppReady);
 

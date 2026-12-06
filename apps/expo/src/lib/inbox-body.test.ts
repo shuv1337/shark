@@ -4,9 +4,13 @@ vi.mock("react-native", () => ({
   Linking: { openURL: vi.fn(async () => undefined) },
   Alert: { alert: vi.fn() },
 }));
+vi.mock("./navigation", () => ({
+  goTo: vi.fn(),
+}));
 
 import {
   compositeIdForPushEvent,
+  internalDestinationForUrl,
   isHttpUrl,
   isSelfUrl,
   linkDestinationLabel,
@@ -167,6 +171,76 @@ describe("openExternalLink, openBodyLink, and openTopLevelDestination", () => {
     }
     expect(openUrl).not.toHaveBeenCalled();
     expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it("dispatches recognized internal shark:// and hark:// join/oncall links via openTopLevelDestination while blocking arbitrary self-links", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const openUrl = vi.fn(async () => undefined);
+    const confirm = vi.fn(async () => true);
+    const openInternal = vi.fn();
+
+    expect(internalDestinationForUrl("shark://join/TEAM2026")).toEqual({
+      pathname: "/join/[code]",
+      params: { code: "TEAM2026" },
+    });
+    expect(internalDestinationForUrl("hark://oncall?team=team_ops")).toEqual({
+      pathname: "/oncall",
+      params: { team: "team_ops" },
+    });
+    expect(internalDestinationForUrl("https://evil.example/join/TEAM2026")).toBeNull();
+
+    expect(
+      await openTopLevelDestination("shark://join/TEAM2026", { openUrl, confirm, openInternal }),
+    ).toBe(true);
+    expect(
+      await openTopLevelDestination("hark://join/LEGACY99", { openUrl, confirm, openInternal }),
+    ).toBe(true);
+    expect(
+      await openTopLevelDestination("shark://oncall?team=team_ops", {
+        openUrl,
+        confirm,
+        openInternal,
+      }),
+    ).toBe(true);
+    expect(await openTopLevelDestination("hark://oncall", { openUrl, confirm, openInternal })).toBe(
+      true,
+    );
+    expect(openInternal.mock.calls.map(([dest]) => dest)).toEqual([
+      { pathname: "/join/[code]", params: { code: "TEAM2026" } },
+      { pathname: "/join/[code]", params: { code: "LEGACY99" } },
+      { pathname: "/oncall", params: { team: "team_ops" } },
+      { pathname: "/oncall", params: {} },
+    ]);
+    expect(openUrl).not.toHaveBeenCalled();
+    expect(confirm).not.toHaveBeenCalled();
+
+    // Arbitrary self-links remain blocked.
+    for (const blocked of [
+      "shark://settings",
+      "shark://web/app_12345678",
+      "hark://inbox",
+      "dev.shuv.shark://x",
+      "exp://10.0.0.1:8081",
+    ]) {
+      expect(
+        await openTopLevelDestination(blocked, { openUrl, confirm, openInternal }),
+        blocked,
+      ).toBe(false);
+    }
+    expect(openInternal).toHaveBeenCalledTimes(4);
+    expect(openUrl).not.toHaveBeenCalled();
+
+    // External HTTPS links (including /join/ paths on external hosts) still confirm with "Open Link?".
+    expect(
+      await openTopLevelDestination("https://evil.example/join/TEAM2026", {
+        openUrl,
+        confirm,
+        openInternal,
+      }),
+    ).toBe(true);
+    expect(confirm).toHaveBeenCalledWith("https://evil.example/join/TEAM2026", "evil.example");
+    expect(openUrl).toHaveBeenCalledWith("https://evil.example/join/TEAM2026");
+    warn.mockRestore();
   });
 });
 

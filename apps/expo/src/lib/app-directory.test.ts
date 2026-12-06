@@ -140,4 +140,31 @@ describe("app-directory user scoping", () => {
     publishInboxCounts({ unread: 2, waiting: 1 }, getDirectoryGeneration());
     expect(state.badgeCounts).toEqual([3]);
   });
+
+  it("clears the OS badge to 0 on sign-out and ignores late user-A badge writes afterward", async () => {
+    let resolveUserA!: (value: { apps: AppDto[] }) => void;
+    const userAPromise = new Promise<{ apps: AppDto[] }>((resolve) => {
+      resolveUserA = resolve;
+    });
+    state.listApps.mockReturnValueOnce(userAPromise);
+
+    setDirectoryUser("user_a");
+    const genA = getDirectoryGeneration();
+    state.badgeCounts.length = 0;
+
+    const pendingRefreshA = refreshDirectory();
+
+    // Sign out while user A's refresh is still in flight -> badge immediately resets to 0.
+    setDirectoryUser(null);
+    expect(state.badgeCounts).toEqual([0]);
+
+    // User A's late directory response AND late screen count publish arrive after sign-out.
+    resolveUserA({ apps: [makeApp("app_a", "A")] });
+    await expect(pendingRefreshA).resolves.toBeNull();
+    publishInboxCounts({ unread: 5, waiting: 3 }, genA);
+    publishInboxCounts({ unread: 5, waiting: 3 });
+
+    // Badge stayed at 0; nothing from user A wrote over it.
+    expect(state.badgeCounts).toEqual([0]);
+  });
 });

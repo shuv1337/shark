@@ -1,8 +1,42 @@
 import type * as Notifications from "expo-notifications";
+import { QueueFullError } from "./api-error";
 
 const DEFAULT_ACTION = "expo.modules.notifications.actions.DEFAULT";
 const ESCALATE_ACTION = "HARK_ESCALATE";
 const DUPLICATE_WINDOW_MS = 5_000;
+
+/** Exact local-notification copy posted when a background notification action hits a full retry queue. */
+export const QUEUE_FULL_NOTIFICATION_BODY = "Not sent: too many answers waiting — open SHark";
+
+export interface QueueFullAlertRuntime {
+  isForeground: () => boolean;
+  alert: (title: string, message: string) => void;
+  scheduleLocalNotification: (content: { title: string; body: string }) => Promise<unknown>;
+}
+
+/**
+ * Surfaces a `QueueFullError` raised by any notification action (Approve/Deny,
+ * Yes/No, inline Reply, or page ack): shows an app-level alert when SHark is
+ * in the foreground, or schedules a local notification when handled in the
+ * background (such as lock-screen inline reply).
+ */
+export async function handleQueueFullActionError(
+  error: unknown,
+  runtime: QueueFullAlertRuntime,
+): Promise<boolean> {
+  if (!(error instanceof QueueFullError)) return false;
+  if (runtime.isForeground()) {
+    runtime.alert("Not Sent", error.message);
+  } else {
+    await runtime
+      .scheduleLocalNotification({
+        title: "Not Sent",
+        body: QUEUE_FULL_NOTIFICATION_BODY,
+      })
+      .catch(() => {});
+  }
+  return true;
+}
 
 /** Notification actions that navigate UI and must wait for readiness and be deduplicated. */
 const NAVIGATING_ACTIONS: ReadonlySet<string> = new Set([DEFAULT_ACTION, ESCALATE_ACTION]);
@@ -86,6 +120,7 @@ export interface NotificationTapGate {
 export function createNotificationTapGate(options: {
   handle: (response: Notifications.NotificationResponse) => Promise<void>;
   clearLastNotificationResponse?: () => void | Promise<void>;
+  onError?: (error: unknown, response: Notifications.NotificationResponse) => void | Promise<void>;
   now?: () => number;
 }): NotificationTapGate {
   const dispatch = createNotificationResponseHandler(options.handle, options.now);
@@ -99,7 +134,11 @@ export function createNotificationTapGate(options: {
           return options.clearLastNotificationResponse?.();
         }
       })
-      .catch(() => {});
+      .catch((error: unknown) => {
+        if (options.onError) {
+          void Promise.resolve(options.onError(error, response)).catch(() => {});
+        }
+      });
   };
 
   return {

@@ -17,8 +17,8 @@ import { router } from "expo-router";
 import * as SecureStore from "expo-secure-store";
 import { Linking } from "react-native";
 import { api } from "./api";
-import { ApiError } from "./api-error";
-import { refreshDirectory } from "./app-directory";
+import { ApiError, QueueFullError } from "./api-error";
+import { onDirectoryUserChange, refreshDirectory } from "./app-directory";
 import { getCookie } from "./auth";
 import { readSecure } from "./device-storage";
 import { detailFromNotification, type NotificationDetail } from "./notification-detail";
@@ -31,14 +31,7 @@ export const MAX_QUEUED_RESPONSES = 20;
 /** Upper bound on every queued retry attempt so one hung request cannot stall later answers. */
 export const ATTEMPT_TIMEOUT_MS = 10_000;
 
-export class QueueFullError extends Error {
-  constructor(
-    message = "Too many answers are waiting to be sent. Reconnect to send them before answering more requests.",
-  ) {
-    super(message);
-    this.name = "QueueFullError";
-  }
-}
+export { QueueFullError } from "./api-error";
 
 export type InteractionActionInput =
   | { action: "approve" | "deny" | "yes" | "no"; actionDigest: string }
@@ -54,9 +47,29 @@ export type InteractionActionEvent =
   | { kind: "queued"; interactionId: string; input: InteractionActionInput }
   | { kind: "failed"; interactionId: string; input: InteractionActionInput; error: unknown };
 
+export type PageAckEvent =
+  | { kind: "queued"; pageId: string }
+  | { kind: "failed"; pageId: string; error: unknown };
+
+let queueGeneration = 0;
 let queueMutation = Promise.resolve();
 let flushing: Promise<void> | null = null;
 let flushRequested = false;
+
+/** Current queue generation; incremented on user switch or `clearInteractionResponses`. */
+export function getQueueGeneration(): number {
+  return queueGeneration;
+}
+
+/** Bumps the queue generation so in-flight flushes from an earlier user stop immediately. */
+export function bumpQueueGeneration(): number {
+  queueGeneration += 1;
+  return queueGeneration;
+}
+
+onDirectoryUserChange(() => {
+  bumpQueueGeneration();
+});
 
 /**
  * Answers given in the app whose own first attempt is still out: already in
@@ -136,14 +149,16 @@ async function writeQueue(queue: QueuedResponse[]): Promise<void> {
   await SecureStore.setItemAsync(RETRY_QUEUE_KEY, JSON.stringify(queue));
 }
 
-async function enqueue(response: QueuedResponse): Promise<void> {
+async function enqueue(response: QueuedResponse): Promise<QueuedResponse> {
   flushRequested = true;
-  await withQueueLock(async () => {
+  return withQueueLock(async () => {
     const queue = await readQueue();
-    if (queue.some((item) => item.interactionId === response.interactionId)) return;
+    const existing = queue.find((item) => item.interactionId === response.interactionId);
+    if (existing) return existing;
     if (queue.length >= MAX_QUEUED_RESPONSES) throw new QueueFullError();
     queue.push(response);
     await writeQueue(queue);
+    return response;
   });
 }
 
@@ -166,9 +181,25 @@ function emitActionState(event: InteractionActionEvent): void {
   for (const listener of actionStateListeners) listener(event);
 }
 
+type PageAckStateListener = (event: PageAckEvent) => void;
+const pageAckStateListeners = new Set<PageAckStateListener>();
+
+/** Observes real persistence outcomes of on-call page acknowledgement submissions. */
+export function onPageAckState(listener: PageAckStateListener): () => void {
+  pageAckStateListeners.add(listener);
+  return () => {
+    pageAckStateListeners.delete(listener);
+  };
+}
+
+function emitPageAckState(event: PageAckEvent): void {
+  for (const listener of pageAckStateListeners) listener(event);
+}
+
 async function submitOrQueue(response: QueuedResponse): Promise<void> {
+  let persisted: QueuedResponse;
   try {
-    await enqueue(response);
+    persisted = await enqueue(response);
   } catch (error) {
     emitActionState({
       kind: "failed",
@@ -180,8 +211,8 @@ async function submitOrQueue(response: QueuedResponse): Promise<void> {
   }
   emitActionState({
     kind: "queued",
-    interactionId: response.interactionId,
-    input: response.input,
+    interactionId: persisted.interactionId,
+    input: persisted.input,
   });
   await flushInteractionResponses();
 }
@@ -211,10 +242,17 @@ export async function submitInboxInteraction(
 export async function saveAnswerBeforeSending(
   interactionId: string,
   input: InteractionActionInput,
+  expectedGeneration?: number,
 ): Promise<void> {
+  if (expectedGeneration !== undefined && expectedGeneration !== queueGeneration) {
+    throw new Error("Session changed before answer could be saved.");
+  }
   answering.add(interactionId);
   try {
     await withQueueLock(async () => {
+      if (expectedGeneration !== undefined && expectedGeneration !== queueGeneration) {
+        throw new Error("Session changed before answer could be saved.");
+      }
       const queue = await readQueue();
       const rest = queue.filter((item) => item.interactionId !== interactionId);
       if (rest.length >= MAX_QUEUED_RESPONSES) throw new QueueFullError();
@@ -291,15 +329,30 @@ export async function flushInteractionResponses(): Promise<void> {
   const task = (async () => {
     // Entries that timed out or failed transiently in this flush stay queued
     // for the next flush without blocking or double-retrying within this pass.
-    const failedInFlush = new Set<string>();
+    let failedInFlush = new Set<string>();
+    let lastGeneration = queueGeneration;
     while (true) {
       flushRequested = false;
+      const generation = queueGeneration;
+      if (generation !== lastGeneration) {
+        failedInFlush = new Set();
+        lastGeneration = generation;
+      }
       const deviceId = await readSecure(DEVICE_ID_KEY);
+      if (generation !== queueGeneration) {
+        if (flushRequested) continue;
+        return;
+      }
       if (!deviceId) return;
       const queue = await withQueueLock(() => {
+        if (generation !== queueGeneration) return Promise.resolve<QueuedResponse[] | null>(null);
         removedSinceRead = new Set();
         return readQueue();
       });
+      if (queue === null || generation !== queueGeneration) {
+        if (flushRequested) continue;
+        return;
+      }
       if (queue.length === 0) {
         if (flushRequested) continue;
         return;
@@ -307,8 +360,12 @@ export async function flushInteractionResponses(): Promise<void> {
       const completed = new Set<string>();
       const delivered = new Set<string>();
       const terminalErrors = new Map<string, unknown>();
-      let failedTransiently = false;
+      let abortedByGeneration = false;
       for (const response of queue) {
+        if (generation !== queueGeneration) {
+          abortedByGeneration = true;
+          break;
+        }
         // The app's own attempt is still out, already settled, or already failed this pass.
         if (answering.has(response.interactionId)) continue;
         if (removedSinceRead.has(response.interactionId)) continue;
@@ -327,32 +384,60 @@ export async function flushInteractionResponses(): Promise<void> {
             const input: InteractionResponseInput = { ...response.input, deviceId };
             await withAttemptTimeout(api.respondToInteraction(response.interactionId, input));
           }
+          if (generation !== queueGeneration) {
+            abortedByGeneration = true;
+            break;
+          }
           completed.add(response.interactionId);
           delivered.add(response.interactionId);
         } catch (error) {
+          if (generation !== queueGeneration) {
+            abortedByGeneration = true;
+            break;
+          }
           if (isTerminalApiError(error)) {
             completed.add(response.interactionId);
             terminalErrors.set(response.interactionId, error);
           } else {
-            failedTransiently = true;
             failedInFlush.add(response.interactionId);
           }
         }
       }
-      if (completed.size === 0) {
-        if (flushRequested && !failedTransiently) continue;
+      if (abortedByGeneration || generation !== queueGeneration) {
+        if (flushRequested) continue;
         return;
       }
-      await withQueueLock(async () => {
+      if (completed.size === 0) {
+        // `failedInFlush` prevents double-retrying timed-out entries while letting
+        // answers added during this pass flush immediately instead of waiting 30 s.
+        if (flushRequested) continue;
+        return;
+      }
+      const removed = await withQueueLock(async () => {
+        if (generation !== queueGeneration) return false;
         const current = await readQueue();
         await writeQueue(current.filter((response) => !completed.has(response.interactionId)));
+        return true;
       });
+      if (!removed || generation !== queueGeneration) {
+        if (flushRequested) continue;
+        return;
+      }
       for (const interactionId of completed) {
+        if (generation !== queueGeneration) {
+          if (flushRequested) break;
+          return;
+        }
         const ok = delivered.has(interactionId);
         const error = terminalErrors.get(interactionId);
         for (const listener of queuedResponseListeners) {
+          if (generation !== queueGeneration) break;
           listener(interactionId, ok, error);
         }
+      }
+      if (generation !== queueGeneration) {
+        if (flushRequested) continue;
+        return;
       }
       if (getCookie()) {
         void refreshDirectory().catch(() => {});
@@ -369,6 +454,7 @@ export async function flushInteractionResponses(): Promise<void> {
 }
 
 export async function clearInteractionResponses(): Promise<void> {
+  bumpQueueGeneration();
   await withQueueLock(async () => {
     answering.clear();
     removedSinceRead.clear();
@@ -417,35 +503,91 @@ async function writePageAckQueue(queue: QueuedPageAck[]): Promise<void> {
   await SecureStore.setItemAsync(PAGE_ACK_QUEUE_KEY, JSON.stringify(queue));
 }
 
+let pageFlush: Promise<void> | null = null;
+let pageFlushRequested = false;
+
 /** Sends queued page acknowledgements; 400/404/409 (e.g. already claimed) are final. */
 async function flushPageAcks(): Promise<void> {
-  const queue = await withQueueLock(readPageAckQueue);
-  if (queue.length === 0) return;
-  const completed = new Set<string>();
-  for (const ack of queue) {
-    try {
-      if (ack.responseToken) {
-        await withAttemptTimeout(api.acknowledgePageWithToken(ack.pageId, ack.responseToken));
-      } else {
-        if (!getCookie()) continue;
-        await withAttemptTimeout(api.acknowledgePage(ack.pageId));
-      }
-      completed.add(ack.pageId);
-    } catch (error) {
-      if (isTerminalApiError(error)) completed.add(ack.pageId);
+  let failedInFlush = new Set<string>();
+  let lastGeneration = queueGeneration;
+  while (true) {
+    pageFlushRequested = false;
+    const generation = queueGeneration;
+    if (generation !== lastGeneration) {
+      failedInFlush = new Set();
+      lastGeneration = generation;
     }
+    const queue = await withQueueLock(() => {
+      if (generation !== queueGeneration) return Promise.resolve<QueuedPageAck[] | null>(null);
+      return readPageAckQueue();
+    });
+    if (queue === null || generation !== queueGeneration) {
+      if (pageFlushRequested) continue;
+      return;
+    }
+    if (queue.length === 0) {
+      if (pageFlushRequested) continue;
+      return;
+    }
+    const completed = new Set<string>();
+    let abortedByGeneration = false;
+    for (const ack of queue) {
+      if (generation !== queueGeneration) {
+        abortedByGeneration = true;
+        break;
+      }
+      if (failedInFlush.has(ack.pageId)) continue;
+      try {
+        if (ack.responseToken) {
+          await withAttemptTimeout(api.acknowledgePageWithToken(ack.pageId, ack.responseToken));
+        } else {
+          if (!getCookie()) continue;
+          await withAttemptTimeout(api.acknowledgePage(ack.pageId));
+        }
+        if (generation !== queueGeneration) {
+          abortedByGeneration = true;
+          break;
+        }
+        completed.add(ack.pageId);
+      } catch (error) {
+        if (generation !== queueGeneration) {
+          abortedByGeneration = true;
+          break;
+        }
+        if (isTerminalApiError(error)) completed.add(ack.pageId);
+        else failedInFlush.add(ack.pageId);
+      }
+    }
+    if (abortedByGeneration || generation !== queueGeneration) {
+      if (pageFlushRequested) continue;
+      return;
+    }
+    if (completed.size === 0) {
+      if (pageFlushRequested) continue;
+      return;
+    }
+    const removed = await withQueueLock(async () => {
+      if (generation !== queueGeneration) return false;
+      const current = await readPageAckQueue();
+      await writePageAckQueue(current.filter((ack) => !completed.has(ack.pageId)));
+      return true;
+    });
+    if (!removed || generation !== queueGeneration) {
+      if (pageFlushRequested) continue;
+      return;
+    }
+    if (getCookie()) {
+      void refreshDirectory().catch(() => {});
+    }
+    if (!pageFlushRequested) return;
   }
-  if (completed.size === 0) return;
-  await withQueueLock(async () => {
-    const current = await readPageAckQueue();
-    await writePageAckQueue(current.filter((ack) => !completed.has(ack.pageId)));
-  });
 }
 
-let pageFlush: Promise<void> | null = null;
-
 export async function flushPageAcknowledgements(): Promise<void> {
-  if (pageFlush) return pageFlush;
+  if (pageFlush) {
+    pageFlushRequested = true;
+    return pageFlush;
+  }
   const task = flushPageAcks();
   pageFlush = task;
   try {
@@ -456,15 +598,22 @@ export async function flushPageAcknowledgements(): Promise<void> {
 }
 
 export async function submitPageAcknowledgement(ack: QueuedPageAck): Promise<void> {
-  await withQueueLock(async () => {
-    const queue = await readPageAckQueue();
-    if (queue.some((item) => item.pageId === ack.pageId)) return;
-    if (queue.length >= MAX_QUEUED_RESPONSES) {
-      throw new QueueFullError("Too many page acknowledgements are waiting to be sent.");
-    }
-    queue.push(ack);
-    await writePageAckQueue(queue);
-  });
+  pageFlushRequested = true;
+  try {
+    await withQueueLock(async () => {
+      const queue = await readPageAckQueue();
+      if (queue.some((item) => item.pageId === ack.pageId)) return;
+      if (queue.length >= MAX_QUEUED_RESPONSES) {
+        throw new QueueFullError("Too many page acknowledgements are waiting to be sent.");
+      }
+      queue.push(ack);
+      await writePageAckQueue(queue);
+    });
+  } catch (error) {
+    emitPageAckState({ kind: "failed", pageId: ack.pageId, error });
+    throw error;
+  }
+  emitPageAckState({ kind: "queued", pageId: ack.pageId });
   await flushPageAcknowledgements();
 }
 

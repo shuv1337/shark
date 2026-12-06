@@ -21,6 +21,8 @@ interface RequestRowProps {
   sending: boolean;
   /** Any response is being sent for this row: actions wait. */
   busy: boolean;
+  /** The previous answer could not be saved (e.g. queue full or storage error); distinct from queued. */
+  notSaved?: boolean;
   /**
    * The request stopped waiting while on screen (answered here or on another
    * device, expired, withdrawn): what happened shows where the buttons were.
@@ -43,6 +45,7 @@ export const RequestRow = memo(function RequestRow({
   projectName,
   sending,
   busy,
+  notSaved = false,
   outcome,
   now,
   onRespond,
@@ -73,7 +76,7 @@ export const RequestRow = memo(function RequestRow({
     item.prompt,
     source,
     result ? result.text : spokenTime(formatTimeLeft(item.expiresAt, now)),
-    result?.note,
+    result?.note ?? (notSaved ? "Not saved, try again" : undefined),
   );
   const actions = outcome
     ? undefined
@@ -109,6 +112,21 @@ export const RequestRow = memo(function RequestRow({
       <Text color="tertiaryLabel" tabular variant="footnote">
         {formatTimeLeft(item.expiresAt, now)}
       </Text>
+      {notSaved && !settled ? (
+        <>
+          <Text color="tertiaryLabel" variant="footnote">
+            ·
+          </Text>
+          <SymbolView
+            name="exclamationmark.circle.fill"
+            size={Math.round(12 * scale)}
+            tintColor={colors.danger}
+          />
+          <Text color="danger" variant="footnote" weight="600">
+            Not saved — try again
+          </Text>
+        </>
+      ) : null}
     </View>
   );
   const meta = (

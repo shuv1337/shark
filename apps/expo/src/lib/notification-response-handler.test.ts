@@ -1,15 +1,21 @@
 import type * as Notifications from "expo-notifications";
 import { describe, expect, it, vi } from "vitest";
+import { QueueFullError } from "./api-error";
 import {
   createNotificationResponseHandler,
   createNotificationTapGate,
+  handleQueueFullActionError,
+  QUEUE_FULL_NOTIFICATION_BODY,
   shouldOpenNotificationDestination,
 } from "./notification-response-handler";
 
-function response(actionIdentifier = "expo.modules.notifications.actions.DEFAULT") {
+function response(
+  actionIdentifier = "expo.modules.notifications.actions.DEFAULT",
+  identifier = "synthetic-notification",
+) {
   return {
     actionIdentifier,
-    notification: { date: 1_000, request: { identifier: "synthetic-notification" } },
+    notification: { date: 1_000, request: { identifier } },
   } as Notifications.NotificationResponse;
 }
 
@@ -186,5 +192,44 @@ describe("cold-launch notification tap gate", () => {
     expect(shouldOpenNotificationDestination("/web/app_1", false)).toBe(false);
     expect(shouldOpenNotificationDestination("/join/abc123", false)).toBe(true);
     expect(shouldOpenNotificationDestination("/inbox-detail?id=ibox%3Aevent%3A1", true)).toBe(true);
+  });
+
+  it("posts a local notification on QueueFullError for background inline reply and alerts in foreground for page ack", async () => {
+    const alert = vi.fn();
+    const scheduleLocalNotification = vi.fn(async () => "notif_1");
+    let foreground = false;
+
+    const gate = createNotificationTapGate({
+      handle: async () => {
+        throw new QueueFullError();
+      },
+      onError: async (error) => {
+        await handleQueueFullActionError(error, {
+          isForeground: () => foreground,
+          alert,
+          scheduleLocalNotification,
+        });
+      },
+    });
+
+    // Lock-screen inline Reply handled in background -> schedules local notification, no alert.
+    gate.receiveLive(response("HARK_REPLY", "reply-bg"));
+    await vi.waitFor(() => expect(scheduleLocalNotification).toHaveBeenCalledTimes(1));
+    expect(scheduleLocalNotification).toHaveBeenCalledWith({
+      title: "Not Sent",
+      body: QUEUE_FULL_NOTIFICATION_BODY,
+    });
+    expect(alert).not.toHaveBeenCalled();
+
+    // Background page ack hitting QueueFullError -> also schedules local notification.
+    gate.receiveLive(response("HARK_ACKNOWLEDGE", "ack-bg"));
+    await vi.waitFor(() => expect(scheduleLocalNotification).toHaveBeenCalledTimes(2));
+
+    // Foreground action (Approve/Deny/Yes/No or page ack while active) -> shows app-level alert.
+    foreground = true;
+    gate.receiveLive(response("HARK_ACKNOWLEDGE", "ack-fg"));
+    await vi.waitFor(() => expect(alert).toHaveBeenCalledTimes(1));
+    expect(alert.mock.calls[0]?.[0]).toBe("Not Sent");
+    expect(scheduleLocalNotification).toHaveBeenCalledTimes(2);
   });
 });

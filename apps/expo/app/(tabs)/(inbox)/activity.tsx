@@ -21,6 +21,7 @@ import {
   View,
 } from "react-native";
 import { api } from "../../../src/lib/api";
+import { getDirectoryGeneration, refreshDirectory } from "../../../src/lib/app-directory";
 import { useSession } from "../../../src/lib/auth";
 import { readSecure } from "../../../src/lib/device-storage";
 import {
@@ -82,11 +83,14 @@ export default function ActivityScreen() {
         setError(null);
         return;
       }
+      const directoryGeneration = getDirectoryGeneration();
       const result = await api.listInbox(filter, cursor);
       setItems((current) => (cursor ? [...current, ...result.items] : result.items));
       setNextCursor(result.nextCursor);
       setUnresolvedCount(result.unresolvedCount);
-      void Notifications.setBadgeCountAsync(result.unresolvedCount).catch(() => {});
+      if (directoryGeneration === getDirectoryGeneration()) {
+        void refreshDirectory().catch(() => {});
+      }
       setError(null);
     },
     [filter],

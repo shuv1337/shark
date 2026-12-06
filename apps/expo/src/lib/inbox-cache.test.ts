@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const state = vi.hoisted(() => ({
   deviceId: "dev_1" as string | null,
+  deviceIdRead: undefined as (() => Promise<string | null>) | undefined,
   isDevice: true,
   store: new Map<string, string>(),
   storeReadErrorForKey: undefined as ((key: string) => Error | undefined) | undefined,
@@ -29,7 +30,9 @@ vi.mock("expo-secure-store", () => ({
   getItemAsync: async (key: string) => {
     const err = state.storeReadErrorForKey?.(key);
     if (err) throw err;
-    if (key === "hark.device.serverId") return state.deviceId;
+    if (key === "hark.device.serverId") {
+      return state.deviceIdRead ? state.deviceIdRead() : state.deviceId;
+    }
     return state.store.get(key) ?? null;
   },
   setItemAsync: async (key: string, value: string) => {
@@ -129,6 +132,7 @@ function interaction(
 beforeEach(() => {
   vi.resetModules();
   state.deviceId = "dev_1";
+  state.deviceIdRead = undefined;
   state.isDevice = true;
   state.store.clear();
   state.storeReadErrorForKey = undefined;
@@ -470,6 +474,68 @@ describe("inbox-cache sendAnswer, slow-attempt recovery, and error classificatio
         answer: "reply",
       }),
     );
+
+    // Case 4: 409 terminal body matches text, but respondingDeviceId is missing (e.g. token route)
+    // -> MUST NOT claim "Reply sent"; settles neutrally as "gone" ("No longer waiting").
+    const item4 = interaction("int_reply_missing_device", { kind: "reply", choices: ["reply"] });
+    state.respondError = new TypeError("offline");
+    expect(await cache.sendAnswer(item4, { action: "reply", response: "Ship it" })).toBe("offline");
+    state.respondError = new ApiError("Interaction is already terminal", 409, undefined, {
+      error: "Interaction is already terminal",
+      interaction: {
+        status: "replied",
+        response: "Ship it",
+      },
+    });
+    await interactions.flushInteractionResponses();
+    await vi.waitFor(() =>
+      expect(cache.currentSettledRequests().get(item4.id)?.outcome).toEqual({
+        kind: "gone",
+      }),
+    );
+
+    // Case 5: 409 terminal body matches text, but respondingDeviceId belongs to a DIFFERENT device
+    // -> answeredElsewhere ("Replied"), NOT "Reply sent".
+    const item5 = interaction("int_reply_other_device", { kind: "reply", choices: ["reply"] });
+    state.respondError = new TypeError("offline");
+    expect(await cache.sendAnswer(item5, { action: "reply", response: "Ship it" })).toBe("offline");
+    state.respondError = new ApiError("Interaction is already terminal", 409, undefined, {
+      error: "Interaction is already terminal",
+      interaction: {
+        status: "replied",
+        response: "Ship it",
+        respondingDeviceId: "dev_other",
+      },
+    });
+    await interactions.flushInteractionResponses();
+    await vi.waitFor(() =>
+      expect(cache.currentSettledRequests().get(item5.id)?.outcome).toEqual({
+        kind: "answeredElsewhere",
+        result: "Replied",
+      }),
+    );
+  });
+
+  it("aborts sendAnswer before persisting or posting if sign-out happens while reading device ID", async () => {
+    const cache = await import("./inbox-cache");
+    const item = interaction("int_signout_read");
+    let resolveDeviceRead!: (value: string | null) => void;
+    state.deviceIdRead = () =>
+      new Promise<string | null>((resolve) => {
+        resolveDeviceRead = resolve;
+      });
+
+    const pending = cache.sendAnswer(item, { action: "approve" });
+    await Promise.resolve();
+
+    // User signs out before DEVICE_ID_KEY read resolves.
+    for (const listener of state.userChangeListeners) listener(null);
+    resolveDeviceRead("dev_1");
+
+    await expect(pending).rejects.toThrow(/Session changed/i);
+    expect(state.calls.some((call) => call.startsWith("store:set:"))).toBe(false);
+    expect(state.calls.some((call) => call.startsWith("api:respond"))).toBe(false);
+    expect(state.store.size).toBe(0);
   });
 
   it("surfaces a queued non-terminal 409 digest mismatch via onQueuedAnswerFailure instead of silently restoring buttons", async () => {

@@ -13,6 +13,7 @@ import {
   historyFilterOption,
   mergeHistoryPage,
   slicePreviewHistoryPage,
+  statusAfterRefreshFailure,
 } from "../../../src/lib/history-feed";
 import { isSimulatorPreview, previewActivity } from "../../../src/lib/inbox-preview";
 import { Button } from "../../../src/ui/button";
@@ -36,6 +37,8 @@ export default function HistoryScreen() {
   const safeArea = useHorizontalSafeArea();
   const [filter, setFilter] = useState<HistoryFilter>("all");
   const [items, setItems] = useState<InboxActivityDto[]>([]);
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
   const [total, setTotal] = useState(0);
   const [status, setStatus] = useState<HistoryStatus>("loading");
   const [failure, setFailure] = useState<"network" | "other">("other");
@@ -106,7 +109,11 @@ export default function HistoryScreen() {
           setStatus("idle");
         },
         () => {
-          // Keep the rows already on screen.
+          // Keep the rows already on screen, and restore a retryable status if
+          // this failed refresh superseded an in-flight page load.
+          setStatus((currentStatus) =>
+            statusAfterRefreshFailure(currentStatus, itemsRef.current.length > 0),
+          );
         },
       );
     } finally {

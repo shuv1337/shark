@@ -47,8 +47,12 @@ import {
   previewProjects,
   previewViewer,
 } from "../../../src/lib/inbox-preview";
-import { createFocusRefreshPolicy, createRefreshSequence } from "../../../src/lib/inbox-refresh";
-import { onInteractionActionState } from "../../../src/lib/interactions";
+import {
+  createFocusRefreshPolicy,
+  createRefreshSequence,
+  runGenerationAwareRefresh,
+} from "../../../src/lib/inbox-refresh";
+import { onInteractionActionState, QueueFullError } from "../../../src/lib/interactions";
 import { TabRootToolbar } from "../../../src/ui/account-button";
 import { EmptyState, ErrorState, isNetworkError, LoadingState } from "../../../src/ui/empty-state";
 import { List, Row, Section } from "../../../src/ui/list";
@@ -111,6 +115,7 @@ export default function InboxScreen() {
   const [loadFailure, setLoadFailure] = useState<LoadFailure | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [sendingIds, setSendingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [notSavedIds, setNotSavedIds] = useState<ReadonlySet<string>>(() => new Set());
   const [now, setNow] = useState(() => Date.now());
   const handled = useHandledInteractionIds();
   const settled = useSettledRequests();
@@ -137,119 +142,121 @@ export default function InboxScreen() {
   const sending = useRef(new Set<string>());
   const projectInboxSupported = useRef(true);
   const refreshSequence = useRef(createRefreshSequence()).current;
-  const prevUserId = useRef(userId);
-
-  // Clear local view state whenever the active user changes or signs out.
+  const mounted = useRef(true);
   useEffect(() => {
-    if (prevUserId.current === userId) return;
-    prevUserId.current = userId;
-    refreshSequence.begin();
-    summaryJson.current = "";
-    shown.current = { summary: null, order: null };
-    arrivedAt.current.clear();
-    sending.current.clear();
-    setSendingIds(new Set());
-    setSummary(null);
-    setOrder(null);
-    setLoadFailure(null);
-  }, [refreshSequence, userId]);
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   const refresh = useCallback(async () => {
-    const token = refreshSequence.begin();
-    const cacheGeneration = getInboxCacheGeneration();
-    const directoryGeneration = getDirectoryGeneration();
-    let next: Summary;
-    let totalUnread: number;
-    if (isSimulatorPreview) {
-      next = {
-        pending: previewPending,
-        active: previewActive,
-        projects: previewProjects.projects,
-      };
-      totalUnread = previewProjects.totalUnread;
-    } else {
-      const [interactionResult, activityResult, projectResult] = await Promise.all([
-        api.listPendingInteractions(),
-        api.listActiveActivities(),
-        projectInboxSupported.current
-          ? api.listInboxProjects().catch((error: unknown) => {
-              if (error instanceof ApiError && error.status === 404) {
-                projectInboxSupported.current = false;
-                return null;
-              }
-              throw error;
-            })
-          : Promise.resolve(null),
-      ]);
-      if (!refreshSequence.isCurrent(token) || cacheGeneration !== getInboxCacheGeneration()) {
-        return;
-      }
-      await showQueuedAnswers(interactionResult.interactions, cacheGeneration);
-      if (!refreshSequence.isCurrent(token) || cacheGeneration !== getInboxCacheGeneration()) {
-        return;
-      }
-      next = {
-        pending: interactionResult.interactions,
-        active: activityResult.activities,
-        projects: projectResult?.projects ?? [],
-      };
-      totalUnread = projectResult?.totalUnread ?? 0;
-    }
-    if (!refreshSequence.isCurrent(token) || cacheGeneration !== getInboxCacheGeneration()) {
-      return;
-    }
-    publishInboxCounts({ unread: totalUnread, waiting: next.pending.length }, directoryGeneration);
-    setLoadFailure(null);
-    const visible = !covered.current && AppState.currentState === "active";
-    const atRest = pulling.current || restNext.current;
-    if (visible) restNext.current = false;
-    const json = JSON.stringify(next);
-    if (json === summaryJson.current) return;
-    const before = shown.current;
-    if (visible && atRest) {
-      animateListChange();
-      restOrder();
-    } else if (before.summary && visible) {
-      const open = new Set(next.pending.map((item) => item.id));
-      const vanished = before.summary.pending.filter(
-        (item) =>
-          !open.has(item.id) &&
-          !currentHandledIds().has(item.id) &&
-          !currentSettledRequests().has(item.id),
-      );
-      const outcomes = vanished.length > 0 ? await outcomesOf(vanished, Date.now()) : [];
-      if (!refreshSequence.isCurrent(token) || cacheGeneration !== getInboxCacheGeneration()) {
-        return;
-      }
-      const current = shown.current;
-      const known = new Set(current.summary?.pending.map((item) => item.id));
-      const arrivals = next.pending
-        .filter((item) => !known.has(item.id) && !currentHandledIds().has(item.id))
-        .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
-      if (arrivals.length > 0) {
-        const base =
-          current.order ??
-          requestEntries(
-            current.summary?.pending ?? [],
-            currentSettledRequests(),
-            currentHandledIds(),
-          ).map((entry) => entry.item.id);
-        const arrived = Date.now();
-        for (const item of arrivals) arrivedAt.current.set(item.id, arrived);
-        const placed = new Set(base);
-        const nextOrder = [
-          ...base,
-          ...arrivals.filter((item) => !placed.has(item.id)).map((item) => item.id),
-        ];
-        shown.current = { ...shown.current, order: nextOrder };
-        animateListChange();
-        setOrder(nextOrder);
-      }
-      settleRequests(outcomes, cacheGeneration);
-    }
-    summaryJson.current = json;
-    shown.current = { ...shown.current, summary: next };
-    setSummary(next);
+    await runGenerationAwareRefresh({
+      sequence: refreshSequence,
+      getGeneration: getInboxCacheGeneration,
+      isActive: () => mounted.current,
+      fetch: async (cacheGeneration) => {
+        const directoryGeneration = getDirectoryGeneration();
+        if (isSimulatorPreview) {
+          return {
+            next: {
+              pending: previewPending,
+              active: previewActive,
+              projects: previewProjects.projects,
+            },
+            totalUnread: previewProjects.totalUnread,
+            directoryGeneration,
+          };
+        }
+        const [interactionResult, activityResult, projectResult] = await Promise.all([
+          api.listPendingInteractions(),
+          api.listActiveActivities(),
+          projectInboxSupported.current
+            ? api.listInboxProjects().catch((error: unknown) => {
+                if (error instanceof ApiError && error.status === 404) {
+                  projectInboxSupported.current = false;
+                  return null;
+                }
+                throw error;
+              })
+            : Promise.resolve(null),
+        ]);
+        if (cacheGeneration !== getInboxCacheGeneration()) {
+          return {
+            next: { pending: [], active: [], projects: [] },
+            totalUnread: 0,
+            directoryGeneration,
+          };
+        }
+        await showQueuedAnswers(interactionResult.interactions, cacheGeneration);
+        return {
+          next: {
+            pending: interactionResult.interactions,
+            active: activityResult.activities,
+            projects: projectResult?.projects ?? [],
+          },
+          totalUnread: projectResult?.totalUnread ?? 0,
+          directoryGeneration,
+        };
+      },
+      apply: async ({ next, totalUnread, directoryGeneration }, cacheGeneration, checkStatus) => {
+        if (checkStatus() !== "apply") return false;
+        publishInboxCounts(
+          { unread: totalUnread, waiting: next.pending.length },
+          directoryGeneration,
+        );
+        setLoadFailure(null);
+        const visible = !covered.current && AppState.currentState === "active";
+        const atRest = pulling.current || restNext.current;
+        if (visible) restNext.current = false;
+        const json = JSON.stringify(next);
+        if (json === summaryJson.current) return true;
+        const before = shown.current;
+        if (visible && atRest) {
+          animateListChange();
+          restOrder();
+        } else if (before.summary && visible) {
+          const open = new Set(next.pending.map((item) => item.id));
+          const vanished = before.summary.pending.filter(
+            (item) =>
+              !open.has(item.id) &&
+              !currentHandledIds().has(item.id) &&
+              !currentSettledRequests().has(item.id),
+          );
+          const outcomes = vanished.length > 0 ? await outcomesOf(vanished, Date.now()) : [];
+          if (checkStatus() !== "apply") return false;
+          const current = shown.current;
+          const known = new Set(current.summary?.pending.map((item) => item.id));
+          const arrivals = next.pending
+            .filter((item) => !known.has(item.id) && !currentHandledIds().has(item.id))
+            .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+          if (arrivals.length > 0) {
+            const base =
+              current.order ??
+              requestEntries(
+                current.summary?.pending ?? [],
+                currentSettledRequests(),
+                currentHandledIds(),
+              ).map((entry) => entry.item.id);
+            const arrived = Date.now();
+            for (const item of arrivals) arrivedAt.current.set(item.id, arrived);
+            const placed = new Set(base);
+            const nextOrder = [
+              ...base,
+              ...arrivals.filter((item) => !placed.has(item.id)).map((item) => item.id),
+            ];
+            shown.current = { ...shown.current, order: nextOrder };
+            animateListChange();
+            setOrder(nextOrder);
+          }
+          settleRequests(outcomes, cacheGeneration);
+        }
+        summaryJson.current = json;
+        shown.current = { ...shown.current, summary: next };
+        setSummary(next);
+        return true;
+      },
+    });
   }, [refreshSequence, restOrder]);
 
   const load = useCallback(() => {
@@ -299,18 +306,29 @@ export default function InboxScreen() {
 
   // Reflect real persistence/failure outcomes from live notification actions:
   // never mark "Answer sent" until the queue actually delivers; if persisting
-  // fails (e.g. queue-key storage error), keep buttons intact and alert.
+  // fails (e.g. QueueFullError or storage error), keep buttons intact and mark
+  // the row "Not saved" (distinct from "Will send"). Root tap-gate handles the
+  // foreground alert for `QueueFullError` so we do not double-alert here.
   useEffect(() => {
     const unsubscribeActions = onInteractionActionState((event) => {
       if (covered.current || AppState.currentState !== "active") return;
       const item = shown.current.summary?.pending.find((entry) => entry.id === event.interactionId);
       if (!item) return;
       if (event.kind === "queued") {
+        setNotSavedIds((prev) => {
+          if (!prev.has(event.interactionId)) return prev;
+          const next = new Set(prev);
+          next.delete(event.interactionId);
+          return next;
+        });
         markInteractionQueued(item, event.input.action, "slow", {
           responseText: event.input.action === "reply" ? event.input.response : undefined,
         });
       } else {
-        alertFailure("Couldn’t Send Response", answerFailure(event.error));
+        setNotSavedIds((prev) => new Set([...prev, event.interactionId]));
+        if (!(event.error instanceof QueueFullError)) {
+          alertFailure("Couldn’t Send Response", answerFailure(event.error));
+        }
       }
     });
     const unsubscribeFailures = onQueuedAnswerFailure((error) => {
@@ -359,6 +377,7 @@ export default function InboxScreen() {
     void (async () => {
       setRefreshing(true);
       pulling.current = true;
+      setNotSavedIds(new Set());
       try {
         await refresh();
       } catch (error) {
@@ -379,6 +398,12 @@ export default function InboxScreen() {
       const generation = getInboxCacheGeneration();
       sending.current.add(item.id);
       setSendingIds(new Set(sending.current));
+      setNotSavedIds((prev) => {
+        if (!prev.has(item.id)) return prev;
+        const next = new Set(prev);
+        next.delete(item.id);
+        return next;
+      });
       void (async () => {
         try {
           const sent = isSimulatorPreview ? "sent" : await sendAnswer(item, { action });
@@ -412,6 +437,7 @@ export default function InboxScreen() {
           void refresh().catch(() => {});
         } catch (error) {
           if (generation !== getInboxCacheGeneration()) return;
+          setNotSavedIds((prev) => new Set([...prev, item.id]));
           alertFailure("Couldn’t Send Response", answerFailure(error));
           void refresh().catch(() => {});
         } finally {
@@ -479,6 +505,7 @@ export default function InboxScreen() {
                     busy={sendingIds.has(item.id)}
                     item={item}
                     key={item.id}
+                    notSaved={notSavedIds.has(item.id)}
                     now={now}
                     outcome={outcome}
                     onReply={reply}

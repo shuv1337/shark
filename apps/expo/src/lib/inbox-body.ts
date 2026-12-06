@@ -1,6 +1,8 @@
 import { tapDestinationUrlSchema } from "@hark/contracts";
 import { Alert, Linking } from "react-native";
+import { goTo } from "./navigation";
 import { parseSshuvDestination } from "./sshuv-destination";
+import { joinCodeFromUrl, oncallTeamFromUrl } from "./teams";
 
 /**
  * Plaintext body rendering for notification detail. The body is split into
@@ -90,10 +92,39 @@ export function linkDestinationLabel(value: string): string | null {
   }
 }
 
+export type InternalLinkDestination =
+  | { pathname: "/join/[code]"; params: { code: string } }
+  | { pathname: "/oncall"; params: { team?: string } };
+
+/**
+ * Recognizes allowlisted internal SHark/Hark destinations (`shark://` or
+ * `hark://` team invite join links and on-call override links) via the shared
+ * `joinCodeFromUrl` / `oncallTeamFromUrl` parsers. Arbitrary self-links and
+ * HTTP(S) URLs return `null`.
+ */
+export function internalDestinationForUrl(value: string): InternalLinkDestination | null {
+  let protocol: string;
+  try {
+    protocol = new URL(value).protocol.toLowerCase();
+  } catch {
+    return null;
+  }
+  if (protocol !== "shark:" && protocol !== "hark:") return null;
+  const joinCode = joinCodeFromUrl(value);
+  if (joinCode) return { pathname: "/join/[code]", params: { code: joinCode } };
+  const oncallTeam = oncallTeamFromUrl(value);
+  if (oncallTeam !== null) {
+    return { pathname: "/oncall", params: oncallTeam ? { team: oncallTeam } : {} };
+  }
+  return null;
+}
+
 export interface OpenBodyLinkRuntime {
   openUrl: (url: string) => Promise<unknown>;
   /** Asks before leaving SHark; `label` is the destination host or scheme. */
   confirm?: (url: string, label: string) => Promise<boolean>;
+  /** Dispatches allowlisted internal `shark://` / `hark://` join and on-call links into the router. */
+  openInternal?: (destination: InternalLinkDestination) => void;
 }
 
 async function confirmWithAlert(url: string, label: string): Promise<boolean> {
@@ -109,6 +140,7 @@ async function confirmWithAlert(url: string, label: string): Promise<boolean> {
 const defaultRuntime: OpenBodyLinkRuntime = {
   openUrl: (url) => Linking.openURL(url),
   confirm: confirmWithAlert,
+  openInternal: (destination) => goTo(destination),
 };
 
 export interface OpenExternalLinkOptions {
@@ -167,14 +199,24 @@ export function openBodyLink(
 }
 
 /**
- * Opens the notification's own top-level destination ("Open Link" button) with
- * the same rules as body links.
+ * Opens the notification's own top-level destination ("Open Link" button):
+ * - Recognized internal `shark://` / `hark://` team join and on-call links
+ *   dispatch through `joinCodeFromUrl` / `oncallTeamFromUrl` into the in-app
+ *   router without leaving SHark.
+ * - Arbitrary self-links stay blocked.
+ * - External links follow `openExternalLink` (SSHuv exempt, HTTP(S) prompts
+ *   with "Open Link?").
  */
-export function openTopLevelDestination(
+export async function openTopLevelDestination(
   url: string,
   runtime: OpenBodyLinkRuntime = defaultRuntime,
   options?: OpenExternalLinkOptions,
 ): Promise<boolean> {
+  const internal = internalDestinationForUrl(url);
+  if (internal) {
+    (runtime.openInternal ?? goTo)(internal);
+    return true;
+  }
   return openExternalLink(url, runtime, options);
 }
 
