@@ -3,25 +3,27 @@ import * as Device from "expo-device";
 import { Redirect, Stack, useLocalSearchParams } from "expo-router";
 import * as SecureStore from "expo-secure-store";
 import { StatusBar } from "expo-status-bar";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { StyleSheet, useColorScheme, useWindowDimensions, View } from "react-native";
+import { useCallback, useEffect, useState } from "react";
+import { StyleSheet, useWindowDimensions, View } from "react-native";
 import { ApiError, api } from "../../src/lib/api";
-import { getDirectoryGeneration, refreshDirectory } from "../../src/lib/app-directory";
+import { refreshDirectory, useDirectoryGeneration } from "../../src/lib/app-directory";
 import { useSession } from "../../src/lib/auth";
 import { haptic } from "../../src/lib/haptics";
 import { PREVIEW_TEAM_ID, previewInvite } from "../../src/lib/inbox-preview";
 import { backOr, leaveSheetThenPush } from "../../src/lib/navigation";
+import { runGuardedMutation } from "../../src/lib/request-guard";
 import {
   memberCountLabel,
   PENDING_JOIN_CODE_KEY,
   roleLabel,
   teamInvitePreviewCode,
 } from "../../src/lib/teams";
+import { useRequestGuard } from "../../src/lib/use-request-guard";
 import { Avatar } from "../../src/ui/avatar";
 import { EmptyState, ErrorState, isNetworkError, LoadingState } from "../../src/ui/empty-state";
 import { LabeledRow, List, Row, Section } from "../../src/ui/list";
 import { Text } from "../../src/ui/text";
-import { metrics, paletteForScheme, space } from "../../src/ui/tokens";
+import { colors, metrics, space } from "../../src/ui/tokens";
 
 const simulatorPreview = __DEV__ && !Device.isDevice;
 const AVATAR = 64;
@@ -43,8 +45,7 @@ type LoadFailure = { kind: "unavailable" | "network" | "other"; message?: string
  */
 export default function JoinTeamSheet() {
   const { data: session, isPending } = useSession();
-  const colorScheme = useColorScheme();
-  const activePalette = paletteForScheme(colorScheme);
+  const directoryGeneration = useDirectoryGeneration();
   const { code: rawCode } = useLocalSearchParams<{ code: string }>();
   const code = String(rawCode ?? "");
   const [invite, setInvite] = useState<TeamInvitePreviewDto | null>(null);
@@ -56,52 +57,32 @@ export default function JoinTeamSheet() {
   const previewCode = teamInvitePreviewCode(code, isPending, Boolean(session));
   const short = useWindowDimensions().height < SHORT_SCREEN;
 
-  const mounted = useRef(true);
-  const loadSeq = useRef(0);
-  const currentCodeRef = useRef(code);
-
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-    };
-  }, []);
-
-  useEffect(() => {
-    if (currentCodeRef.current !== code) {
-      currentCodeRef.current = code;
-      loadSeq.current += 1;
-      setInvite(null);
-      setFailure(null);
-      setJoining(false);
-      setJoinError(null);
-      setAlreadyMember(null);
-    }
-  }, [code]);
+  const guard = useRequestGuard(code, () => {
+    setInvite(null);
+    setFailure(null);
+    setJoining(false);
+    setJoinError(null);
+    setAlreadyMember(null);
+  });
 
   useEffect(() => {
     // Remember the invite so it reopens right after sign-in.
     if (signedOut && code) void SecureStore.setItemAsync(PENDING_JOIN_CODE_KEY, code);
   }, [signedOut, code]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: directoryGeneration retries preview when the account scope settles.
   const load = useCallback(() => {
-    const seq = ++loadSeq.current;
-    const generation = getDirectoryGeneration();
-    const targetCode = code;
-    const isCurrent = () =>
-      mounted.current &&
-      seq === loadSeq.current &&
-      generation === getDirectoryGeneration() &&
-      currentCodeRef.current === targetCode;
+    const read = guard.beginRead();
+    const targetCode = read.target;
 
     if (simulatorPreview) {
-      if (!isCurrent()) return;
+      if (!read.isCurrentRead()) return;
       setInvite(previewInvite);
       setFailure(null);
       return;
     }
     if (!targetCode) {
-      if (!isCurrent()) return;
+      if (!read.isCurrentRead()) return;
       setFailure({ kind: "unavailable", message: "This invite link is incomplete." });
       return;
     }
@@ -111,28 +92,31 @@ export default function JoinTeamSheet() {
     void api
       .previewTeamInvite(previewCode)
       .then((result) => {
-        if (!isCurrent()) return;
+        if (!read.isCurrentRead()) return;
         setInvite(result);
         setFailure(null);
       })
       .catch((cause: unknown) => {
-        if (!isCurrent()) return;
+        if (!read.isCurrentRead()) return;
+        if (cause instanceof ApiError && (cause.status === 404 || cause.status === 410)) {
+          setInvite(null);
+          setFailure({
+            kind: "unavailable",
+            message:
+              "This invite has expired or was already used. Ask your teammate for a new link.",
+          });
+          return;
+        }
         setFailure(
-          cause instanceof ApiError && (cause.status === 404 || cause.status === 410)
-            ? {
-                kind: "unavailable",
-                message:
-                  "This invite has expired or was already used. Ask your teammate for a new link.",
-              }
-            : isNetworkError(cause)
-              ? { kind: "network" }
-              : {
-                  kind: "other",
-                  message: cause instanceof Error ? cause.message : undefined,
-                },
+          isNetworkError(cause)
+            ? { kind: "network" }
+            : {
+                kind: "other",
+                message: cause instanceof Error ? cause.message : undefined,
+              },
         );
       });
-  }, [code, previewCode]);
+  }, [code, directoryGeneration, guard, previewCode]);
 
   useEffect(() => {
     if (!signedOut) load();
@@ -148,35 +132,42 @@ export default function JoinTeamSheet() {
 
   const join = async () => {
     if (joining || !invite) return;
-    const targetCode = code;
-    const generation = getDirectoryGeneration();
-    const isCurrent = () =>
-      mounted.current &&
-      generation === getDirectoryGeneration() &&
-      currentCodeRef.current === targetCode;
+    const targetInvite = invite;
+    const scope = guard.captureAction(code);
 
-    setJoining(true);
-    setJoinError(null);
-    try {
-      const result: Pick<TeamJoinResponse, "joined"> & { team: { id: string; name: string } } =
+    await runGuardedMutation({
+      scope,
+      onBeforeSend: () => {
+        setJoining(true);
+        setJoinError(null);
+      },
+      send: async (): Promise<
+        Pick<TeamJoinResponse, "joined"> & { team: { id: string; name: string } }
+      > =>
         simulatorPreview
-          ? { joined: true, team: { id: PREVIEW_TEAM_ID, name: invite.teamName } }
-          : await api.acceptTeamInvite(targetCode);
-      if (!isCurrent()) return;
-      if (!result.joined) {
-        // The server leaves the invite unused when you're already a member.
-        setAlreadyMember(result.team);
-        return;
-      }
-      haptic.success();
-      showTeamApps(result.team.id);
-    } catch (cause) {
-      if (!isCurrent()) return;
-      haptic.error();
-      setJoinError(cause instanceof Error ? cause.message : "Couldn’t join this team.");
-    } finally {
-      if (mounted.current && currentCodeRef.current === targetCode) setJoining(false);
-    }
+          ? { joined: true, team: { id: PREVIEW_TEAM_ID, name: targetInvite.teamName } }
+          : await api.acceptTeamInvite(scope.target),
+      onSharedSuccess: (result) => {
+        if (result.joined) {
+          void refreshDirectory().catch(() => {});
+        }
+      },
+      onScreenSuccess: (result) => {
+        guard.invalidateReads();
+        if (!result.joined) {
+          // The server leaves the invite unused when you're already a member.
+          setAlreadyMember(result.team);
+          return;
+        }
+        haptic.success();
+        leaveSheetThenPush({ pathname: "/apps", params: { team: result.team.id } });
+      },
+      onScreenError: (cause) => {
+        haptic.error();
+        setJoinError(cause instanceof Error ? cause.message : "Couldn’t join this team.");
+      },
+      onFinallyScreen: () => setJoining(false),
+    });
   };
 
   return (
@@ -255,7 +246,7 @@ export default function JoinTeamSheet() {
             <Stack.Toolbar.Button
               accessibilityHint={`Shows ${alreadyMember.name}’s apps`}
               onPress={() => showTeamApps(alreadyMember.id)}
-              tintColor={activePalette.accent}
+              tintColor={colors.prominentAccent}
               variant="prominent"
             >
               Show Apps
@@ -265,7 +256,7 @@ export default function JoinTeamSheet() {
               accessibilityHint={`Adds you to ${invite.teamName}`}
               disabled={joining}
               onPress={() => void join()}
-              tintColor={activePalette.accent}
+              tintColor={colors.prominentAccent}
               variant="prominent"
             >
               {joining ? "Joining…" : `Join ${invite.teamName}`}

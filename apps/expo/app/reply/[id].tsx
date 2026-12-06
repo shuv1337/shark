@@ -269,7 +269,7 @@ export default function ReplySheet() {
             disabled={!response || sending}
             icon="arrow.up"
             onPress={send}
-            tintColor={activePalette.accent}
+            tintColor={colors.prominentAccent}
             variant="prominent"
           />
         </Stack.Toolbar>

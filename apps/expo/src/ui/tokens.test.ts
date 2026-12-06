@@ -43,6 +43,37 @@ import {
   typography,
 } from "./tokens";
 
+function parseColor(color: string): [number, number, number, number] {
+  if (/^#[\da-f]{6}$/i.test(color)) {
+    return [
+      Number.parseInt(color.slice(1, 3), 16),
+      Number.parseInt(color.slice(3, 5), 16),
+      Number.parseInt(color.slice(5, 7), 16),
+      1,
+    ];
+  }
+  const rgba = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+)\s*)?\)$/i.exec(color);
+  if (!rgba) throw new Error(`Unsupported color format: ${color}`);
+  return [
+    Number.parseInt(rgba[1] ?? "0", 10),
+    Number.parseInt(rgba[2] ?? "0", 10),
+    Number.parseInt(rgba[3] ?? "0", 10),
+    rgba[4] === undefined ? 1 : Number.parseFloat(rgba[4]),
+  ];
+}
+
+/** Alpha-composites `foreground` over an opaque `background` hex color. */
+function compositeOver(foreground: string, background: string): string {
+  const [fr, fg, fb, alpha] = parseColor(foreground);
+  const [br, bg, bb] = parseColor(background);
+  const channels = [
+    Math.round(fr * alpha + br * (1 - alpha)),
+    Math.round(fg * alpha + bg * (1 - alpha)),
+    Math.round(fb * alpha + bb * (1 - alpha)),
+  ];
+  return `#${channels.map((c) => c.toString(16).padStart(2, "0")).join("")}`;
+}
+
 function contrastRatio(first: string, second: string): number {
   const luminance = (hex: string) => {
     if (!/^#[\da-f]{6}$/i.test(hex)) throw new Error(`Expected six-digit hex: ${hex}`);
@@ -125,6 +156,46 @@ describe("Liquid Glass design tokens", () => {
         contrastRatio(dynamic.onAccent[variant], dynamic.accent[variant]),
       ).toBeGreaterThanOrEqual(4.5);
     }
+  });
+
+  it("keeps soft-fill pills/capsules and prominent toolbar white labels at >= 4.5:1 across all appearances (items 9 & 10)", () => {
+    const dynamic = colors as unknown as Record<
+      keyof typeof lightPalette,
+      { light: string; dark: string; highContrastLight: string; highContrastDark: string }
+    >;
+
+    for (const variant of ["light", "dark", "highContrastLight", "highContrastDark"] as const) {
+      for (const surface of ["cell", "background", "groupedBackground"] as const) {
+        const surfaceHex = dynamic[surface][variant];
+        expect(
+          contrastRatio(
+            dynamic.accentPressed[variant],
+            compositeOver(dynamic.accentSoft[variant], surfaceHex),
+          ),
+        ).toBeGreaterThanOrEqual(4.5);
+        expect(
+          contrastRatio(
+            dynamic.dangerOnSoft[variant],
+            compositeOver(dynamic.dangerSoft[variant], surfaceHex),
+          ),
+        ).toBeGreaterThanOrEqual(4.5);
+        expect(
+          contrastRatio(
+            dynamic.secondaryLabel[variant],
+            compositeOver(dynamic.fill[variant], surfaceHex),
+          ),
+        ).toBeGreaterThanOrEqual(4.5);
+      }
+
+      // Prominent native toolbar buttons render white labels in both light and dark modes.
+      expect(contrastRatio("#FFFFFF", dynamic.prominentAccent[variant])).toBeGreaterThanOrEqual(
+        4.5,
+      );
+    }
+
+    // Prominent toolbar tint is a DynamicColorIOS honoring Increase Contrast.
+    expect(dynamic.prominentAccent.highContrastLight).not.toBe(dynamic.prominentAccent.light);
+    expect(dynamic.prominentAccent.highContrastDark).not.toBe(dynamic.prominentAccent.dark);
   });
 
   it("uses system font inside the app and Inter for brand variants", () => {

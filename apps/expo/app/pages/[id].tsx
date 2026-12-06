@@ -10,7 +10,6 @@ import {
   type LayoutChangeEvent,
   Text as NativeText,
   StyleSheet,
-  useColorScheme,
   View,
 } from "react-native";
 import { SafeAreaProvider, useSafeAreaInsets } from "react-native-safe-area-context";
@@ -18,10 +17,11 @@ import { AppIcon } from "../../src/components/app-icon";
 import { PageStatusPill } from "../../src/components/teams/page-status";
 import { ApiError, api } from "../../src/lib/api";
 import {
-  getDirectoryGeneration,
-  publishDirectory,
+  evictDirectoryPage,
+  patchDirectoryPage,
   refreshDirectory,
   useDirectory,
+  useDirectoryGeneration,
 } from "../../src/lib/app-directory";
 import { useSession } from "../../src/lib/auth";
 import { formatAgo, formatDateTime, spokenTime } from "../../src/lib/dates";
@@ -32,19 +32,19 @@ import { isPad } from "../../src/lib/layout";
 import { backOr, leaveSheetThenPush } from "../../src/lib/navigation";
 import { dismissNotificationsForPage } from "../../src/lib/notification-withdrawals";
 import {
-  classifyPageActionConflict,
-  escalationLabel,
-  onPageClaimed,
-  pageStatusLabel,
-  unbroken,
-} from "../../src/lib/teams";
+  type ActionScope,
+  canLoadProtectedResource,
+  runPageAction,
+} from "../../src/lib/request-guard";
+import { escalationLabel, onPageClaimed, pageStatusLabel, unbroken } from "../../src/lib/teams";
+import { useRequestGuard } from "../../src/lib/use-request-guard";
 import { hostOf } from "../../src/lib/web-apps";
 import { spoken } from "../../src/ui/a11y";
 import { Button } from "../../src/ui/button";
 import { EmptyState, ErrorState, isNetworkError, LoadingState } from "../../src/ui/empty-state";
 import { ActionRow, Cell, LabeledRow, List, Row, Section, useStackedRows } from "../../src/ui/list";
 import { Text, useFontScale } from "../../src/ui/text";
-import { metrics, paletteForScheme, space } from "../../src/ui/tokens";
+import { colors, metrics, space } from "../../src/ui/tokens";
 
 const simulatorPreview = __DEV__ && !Device.isDevice;
 /** "next in 4 min" and "12 min ago" move on while the page is open. */
@@ -182,12 +182,11 @@ function useToolbarRoom(): { fits: (items: readonly BarItem[]) => boolean; measu
  */
 export default function PageSheet() {
   const { data: session, isPending } = useSession();
-  const colorScheme = useColorScheme();
-  const activePalette = paletteForScheme(colorScheme);
   const stacked = useStackedRows();
   const toolbar = useToolbarRoom();
   const [bottomInset, setBottomInset] = useState(0);
   const directory = useDirectory();
+  const directoryGeneration = useDirectoryGeneration();
   const params = useLocalSearchParams<{ id: string; intent?: string }>();
   const id = String(params.id);
   const [page, setPage] = useState<OncallPageDto | null>(null);
@@ -198,27 +197,13 @@ export default function PageSheet() {
   const directoryRef = useRef(directory);
   const viewerId = simulatorPreview ? previewViewer.userId : session?.user.id;
   const viewerRef = useRef(viewerId);
-  const mounted = useRef(true);
-  const loadSeq = useRef(0);
-  const currentIdRef = useRef(id);
-
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-    };
-  }, []);
-
-  useEffect(() => {
-    if (currentIdRef.current !== id) {
-      currentIdRef.current = id;
-      loadSeq.current += 1;
-      intentHandled.current = false;
-      setPage(null);
-      setFailure(null);
-      setBusy(null);
-    }
-  }, [id]);
+  const readyForLoad = canLoadProtectedResource(isPending, Boolean(session), simulatorPreview);
+  const guard = useRequestGuard(id, () => {
+    intentHandled.current = false;
+    setPage(null);
+    setFailure(null);
+    setBusy(null);
+  });
 
   useEffect(() => {
     directoryRef.current = directory;
@@ -228,26 +213,22 @@ export default function PageSheet() {
     viewerRef.current = viewerId;
   }, [viewerId]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: id and directoryGeneration trigger reloads when target or account scope changes.
   const load = useCallback(async (): Promise<OncallPageDto | null> => {
-    const seq = ++loadSeq.current;
-    const generation = getDirectoryGeneration();
-    const targetId = id;
-    const isCurrent = () =>
-      mounted.current &&
-      seq === loadSeq.current &&
-      generation === getDirectoryGeneration() &&
-      currentIdRef.current === targetId;
+    if (!readyForLoad) return null;
+    const read = guard.beginRead();
+    const targetId = read.target;
 
     if (simulatorPreview) {
       const preview = previewPages.find((item) => item.id === targetId) ?? previewPages[0] ?? null;
-      if (!isCurrent()) return null;
+      if (!read.isCurrentRead()) return null;
       setPage((current) => (current?.id === targetId ? current : preview));
       setFailure(preview ? null : "missing");
       return preview;
     }
     try {
       const result = await api.getPage(targetId);
-      if (!isCurrent()) return null;
+      if (!read.isCurrentRead()) return null;
       setPage(result.page);
       setFailure(null);
       // Keep the Teams badge, pages accessory, and Open Pages aligned.
@@ -257,17 +238,22 @@ export default function PageSheet() {
       }
       return result.page;
     } catch (cause) {
-      if (!isCurrent()) return null;
-      setFailure(
-        cause instanceof ApiError && cause.status === 404
-          ? "missing"
-          : isNetworkError(cause)
-            ? "network"
-            : "other",
-      );
+      if (cause instanceof ApiError && cause.status === 404) {
+        if (read.isSameAccount()) {
+          evictDirectoryPage(targetId, read.generation);
+          void refreshDirectory().catch(() => {});
+        }
+        if (read.isCurrentRead()) {
+          setPage(null);
+          setFailure("missing");
+        }
+        return null;
+      }
+      if (!read.isCurrentRead()) return null;
+      setFailure(isNetworkError(cause) ? "network" : "other");
       return null;
     }
-  }, [id]);
+  }, [directoryGeneration, guard, id, readyForLoad]);
 
   useEffect(() => {
     void load();
@@ -308,86 +294,75 @@ export default function PageSheet() {
     return () => clearTimeout(timer);
   }, [load, nextEscalationAt]);
 
-  /**
-   * Shows a changed page here and in the app directory at once (Teams badge,
-   * pages accessory, Open Pages), dismisses delivered page notifications once
-   * handled, then reloads the directory from the server.
-   */
-  const apply = useCallback((next: OncallPageDto, generation: number) => {
-    if (
-      !mounted.current ||
-      generation !== getDirectoryGeneration() ||
-      currentIdRef.current !== next.id
-    ) {
-      return;
-    }
-    setPage(next);
-    setNow(Date.now());
-    if (next.status !== "triggered") void dismissNotificationsForPage(next.id).catch(() => {});
-    const snapshot = directoryRef.current;
-    if (snapshot?.oncall) {
-      publishDirectory(
-        {
-          ...snapshot,
-          oncall: {
-            ...snapshot.oncall,
-            pages: snapshot.oncall.pages.map((item) => (item.id === next.id ? next : item)),
-          },
+  const performAction = useCallback(
+    (
+      action: Exclude<Busy, null>,
+      errorTitle: string,
+      scope: ActionScope<string>,
+      send: () => Promise<OncallPageDto>,
+    ) => {
+      void runPageAction({
+        scope,
+        invalidateReads: () => {
+          guard.invalidateReads();
         },
-        generation,
-      );
-    }
-    void refreshDirectory().catch(() => {});
-  }, []);
-
-  /**
-   * Handles a 409 conflict by reloading the latest page state. If the page is
-   * still triggered (e.g. everyone in the group was already paged or delivery
-   * is still in flight), returns false so the caller surfaces the real error.
-   */
-  const handleConflict = useCallback(
-    async (generation: number, targetId: string): Promise<boolean> => {
-      const latest = await load();
-      if (
-        !mounted.current ||
-        generation !== getDirectoryGeneration() ||
-        currentIdRef.current !== targetId
-      ) {
-        return true;
-      }
-      if (latest) apply(latest, generation);
-      const outcome = classifyPageActionConflict(latest, viewerRef.current);
-      if (outcome.kind === "still_triggered") return false;
-      if (outcome.kind === "handled_by_self") return true;
-      haptic.warning();
-      if (outcome.kind === "resolved") {
-        Alert.alert(
-          outcome.who ? `Already Resolved by ${outcome.who}` : "Already Resolved",
-          "This page is closed for everyone.",
-        );
-        return true;
-      }
-      Alert.alert(
-        outcome.who ? `Already Acknowledged by ${outcome.who}` : "Already Acknowledged",
-        "Someone else is on it. You can still resolve it from here.",
-      );
-      return true;
+        send,
+        reloadLatest: async (pageId) => {
+          if (simulatorPreview) {
+            const found = previewPages.find((item) => item.id === pageId) ?? previewPages[0];
+            if (!found) throw new ApiError("Page not found", 404, "not_found");
+            return found;
+          }
+          return (await api.getPage(pageId)).page;
+        },
+        dismissNotificationsForPage,
+        patchDirectoryPage,
+        evictDirectoryPage,
+        refreshDirectory,
+        getViewerId: () => viewerRef.current,
+        onBeforeSend: () => setBusy(action),
+        onScreenSuccess: (next) => {
+          haptic.success();
+          setPage(next);
+          setFailure(null);
+          setNow(Date.now());
+        },
+        onScreenSync: (latest) => {
+          setPage(latest);
+          setFailure(null);
+          setNow(Date.now());
+        },
+        onScreenMissing: () => {
+          setPage(null);
+          setFailure("missing");
+        },
+        onScreenConflict: (outcome) => {
+          haptic.warning();
+          if (outcome.kind === "resolved") {
+            Alert.alert(
+              outcome.who ? `Already Resolved by ${outcome.who}` : "Already Resolved",
+              "This page is closed for everyone.",
+            );
+            return;
+          }
+          Alert.alert(
+            outcome.who ? `Already Acknowledged by ${outcome.who}` : "Already Acknowledged",
+            "Someone else is on it. You can still resolve it from here.",
+          );
+        },
+        onScreenError: (cause) => alertFailure(errorTitle, cause),
+        onFinallyScreen: () => setBusy(null),
+      });
     },
-    [apply, load],
+    [guard],
   );
 
-  const acknowledge = async () => {
+  const acknowledge = () => {
     if (!page || busy) return;
     const targetPage = page;
-    const generation = getDirectoryGeneration();
-    const isCurrent = () =>
-      mounted.current &&
-      generation === getDirectoryGeneration() &&
-      currentIdRef.current === targetPage.id;
-
-    setBusy("acknowledge");
-    try {
-      const next = simulatorPreview
+    const scope = guard.captureAction(targetPage.id);
+    performAction("acknowledge", "Couldn’t Acknowledge", scope, async () =>
+      simulatorPreview
         ? {
             ...targetPage,
             status: "acknowledged" as const,
@@ -395,25 +370,13 @@ export default function PageSheet() {
             acknowledgedAt: new Date().toISOString(),
             nextEscalationAt: null,
           }
-        : (await api.acknowledgePage(targetPage.id)).page;
-      if (!isCurrent()) return;
-      haptic.success();
-      apply(next, generation);
-    } catch (cause) {
-      if (!isCurrent()) return;
-      if (cause instanceof ApiError && cause.status === 409) {
-        const handled = await handleConflict(generation, targetPage.id);
-        if (!handled && isCurrent()) alertFailure("Couldn’t Acknowledge", cause);
-      } else {
-        alertFailure("Couldn’t Acknowledge", cause);
-      }
-    } finally {
-      if (mounted.current && currentIdRef.current === targetPage.id) setBusy(null);
-    }
+        : (await api.acknowledgePage(targetPage.id)).page,
+    );
   };
 
   const escalate = useCallback(
     (current: OncallPageDto) => {
+      const scope = guard.captureAction(current.id);
       Alert.alert(
         "Escalate This Page?",
         "SHark notifies the next step in the escalation policy right away.",
@@ -422,38 +385,17 @@ export default function PageSheet() {
           {
             text: "Escalate",
             onPress: () => {
-              const generation = getDirectoryGeneration();
-              const isCurrent = () =>
-                mounted.current &&
-                generation === getDirectoryGeneration() &&
-                currentIdRef.current === current.id;
-              setBusy("escalate");
-              void (async () => {
-                try {
-                  const next = simulatorPreview
-                    ? { ...current, escalationStep: current.escalationStep + 1 }
-                    : (await api.escalatePage(current.id)).page;
-                  if (!isCurrent()) return;
-                  haptic.success();
-                  apply(next, generation);
-                } catch (cause) {
-                  if (!isCurrent()) return;
-                  if (cause instanceof ApiError && cause.status === 409) {
-                    const handled = await handleConflict(generation, current.id);
-                    if (!handled && isCurrent()) alertFailure("Couldn’t Escalate", cause);
-                  } else {
-                    alertFailure("Couldn’t Escalate", cause);
-                  }
-                } finally {
-                  if (mounted.current && currentIdRef.current === current.id) setBusy(null);
-                }
-              })();
+              performAction("escalate", "Couldn’t Escalate", scope, async () =>
+                simulatorPreview
+                  ? { ...current, escalationStep: current.escalationStep + 1 }
+                  : (await api.escalatePage(current.id)).page,
+              );
             },
           },
         ],
       );
     },
-    [apply, handleConflict],
+    [guard, performAction],
   );
 
   // The Escalate notification action lands here and asks once.
@@ -466,6 +408,7 @@ export default function PageSheet() {
   const resolve = () => {
     if (!page || busy) return;
     const targetPage = page;
+    const scope = guard.captureAction(targetPage.id);
     Alert.prompt(
       "Resolve Page",
       "Add an optional note for the team.",
@@ -474,38 +417,17 @@ export default function PageSheet() {
         {
           text: "Resolve",
           onPress: (note?: string) => {
-            const generation = getDirectoryGeneration();
-            const isCurrent = () =>
-              mounted.current &&
-              generation === getDirectoryGeneration() &&
-              currentIdRef.current === targetPage.id;
-            setBusy("resolve");
-            void (async () => {
-              try {
-                const next = simulatorPreview
-                  ? {
-                      ...targetPage,
-                      status: "resolved" as const,
-                      resolvedBy: { ...previewViewer, image: null },
-                      resolvedAt: new Date().toISOString(),
-                      nextEscalationAt: null,
-                    }
-                  : (await api.resolvePage(targetPage.id, note?.trim() || undefined)).page;
-                if (!isCurrent()) return;
-                haptic.success();
-                apply(next, generation);
-              } catch (cause) {
-                if (!isCurrent()) return;
-                if (cause instanceof ApiError && cause.status === 409) {
-                  const handled = await handleConflict(generation, targetPage.id);
-                  if (!handled && isCurrent()) alertFailure("Couldn’t Resolve", cause);
-                } else {
-                  alertFailure("Couldn’t Resolve", cause);
-                }
-              } finally {
-                if (mounted.current && currentIdRef.current === targetPage.id) setBusy(null);
-              }
-            })();
+            performAction("resolve", "Couldn’t Resolve", scope, async () =>
+              simulatorPreview
+                ? {
+                    ...targetPage,
+                    status: "resolved" as const,
+                    resolvedBy: { ...previewViewer, image: null },
+                    resolvedAt: new Date().toISOString(),
+                    nextEscalationAt: null,
+                  }
+                : (await api.resolvePage(targetPage.id, note?.trim() || undefined)).page,
+            );
           },
         },
       ],
@@ -692,7 +614,7 @@ export default function PageSheet() {
                 accessibilityHint="Closes the page for everyone"
                 disabled={busy !== null}
                 onPress={resolve}
-                tintColor={triggered ? undefined : activePalette.accent}
+                tintColor={triggered ? undefined : colors.prominentAccent}
                 variant={triggered ? "plain" : "prominent"}
               >
                 Resolve
@@ -713,8 +635,8 @@ export default function PageSheet() {
               }
               disabled={!triggered || busy !== null}
               hidden={!showAcknowledged}
-              onPress={() => void acknowledge()}
-              tintColor={triggered ? activePalette.accent : undefined}
+              onPress={acknowledge}
+              tintColor={triggered ? colors.prominentAccent : undefined}
               variant={triggered ? "prominent" : "plain"}
             >
               {triggered ? "Acknowledge" : "Acknowledged"}

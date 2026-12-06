@@ -437,9 +437,10 @@ Ported and adapted to SHark:
   `DynamicColorIOS` (with Increase Contrast light/dark overrides) instead of upstream's light-only
   teal; system font throughout the app for Dynamic Type and Inter only on Sign In and Set Up;
   `List`, `Section`, `Cell`, `Row`, `LabeledRow`, `SwitchRow`, `ActionRow`, `Button`, `Avatar`,
-  `EmptyState`/`ErrorState`/`LoadingState`, `StatusDot`, `TabRootToolbar`, and `layout.ts`
-  (`REGULAR_MIN_WIDTH = 700`, `useLayout`, `useHover`, `readingWidth = 680`, `measureWidth = 600`).
-  Legacy `src/components/screen-parts.tsx` and `src/lib/theme.ts` are deleted.
+  `EmptyState`/`ErrorState`/`LoadingState`, `StatusDot`, `TabRootToolbar`, layout metrics in
+  `src/ui/tokens.ts` (`readingWidth = 680`, `measureWidth = 600`), and `src/lib/layout.ts`
+  (`REGULAR_MIN_WIDTH = 700`, `useLayout`, `useHover`). Legacy `src/components/screen-parts.tsx`
+  and `src/lib/theme.ts` are deleted.
 - **Inbox, Apps, Web, Settings, Teams, On Call, Page, Join:** Ported end-state Liquid Glass
   screens and components (`src/components/inbox/*`, `src/components/apps/*`,
   `src/components/web/*`, `src/components/teams/*`), keeping SHark's durable inbox as "All
@@ -464,7 +465,7 @@ Deliberately left out of S2:
 - Asks / attachments / deck screens and supporting dependencies (`inter-tight`, `marked`,
   `expo-video`, `expo-file-system`).
 - Critical Alerts, alarm/time-sensitive paging settings (`OncallSettingsDto`, `app/critical-alerts.tsx`),
-  and page timelines/ringing fields (no server or contract changes).
+  and page `urgency`, `timeline`, and `ringing` fields (no server or contract changes).
 - Seat-limit / billing UI (`SeatLimitNotice`, `isSeatLimitError`, `TEAM_BILLING_URL`) and upstream
   analytics (`src/lib/analytics.ts`).
 - Onboarding rework, Keychain storage migration (`0d85969`), and universal invite links (`698dff9`).

@@ -7,8 +7,8 @@ import { type ColorName, colors, radius, space } from "../../ui/tokens";
 const HEIGHT = 24;
 
 const PILL: Record<OncallPageDto["status"], { fill: ColorName; text: ColorName }> = {
-  triggered: { fill: "dangerSoft", text: "danger" },
-  acknowledged: { fill: "accentSoft", text: "accent" },
+  triggered: { fill: "dangerSoft", text: "dangerOnSoft" },
+  acknowledged: { fill: "accentSoft", text: "accentPressed" },
   resolved: { fill: "fill", text: "secondaryLabel" },
 };
 

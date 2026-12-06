@@ -7,14 +7,15 @@ import { OncallStatusRow, oncallStatus } from "../../../../src/components/teams/
 import { PageRow, sortPages } from "../../../../src/components/teams/page-row";
 import { api } from "../../../../src/lib/api";
 import {
-  getDirectoryGeneration,
   refreshDirectory,
   useDirectory,
   useDirectoryLoadFailed,
 } from "../../../../src/lib/app-directory";
 import { alertFailure } from "../../../../src/lib/haptics";
 import { previewTeams } from "../../../../src/lib/inbox-preview";
+import { type ActionScope, runGuardedMutation } from "../../../../src/lib/request-guard";
 import { memberCountLabel, roleLabel } from "../../../../src/lib/teams";
+import { useRequestGuard } from "../../../../src/lib/use-request-guard";
 import { TabRootToolbar } from "../../../../src/ui/account-button";
 import { Avatar } from "../../../../src/ui/avatar";
 import { EmptyState, ErrorState, LoadingState } from "../../../../src/ui/empty-state";
@@ -50,14 +51,7 @@ export default function TeamsScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const creating = useRef(false);
-  const mounted = useRef(true);
-
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-    };
-  }, []);
+  const guard = useRequestGuard("teams");
 
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), TICK_MS);
@@ -68,39 +62,46 @@ export default function TeamsScreen() {
     setRefreshing(true);
     // A failed refresh keeps the last data on screen.
     await refreshDirectory().catch(() => {});
-    if (mounted.current) setRefreshing(false);
+    if (guard.isMounted()) setRefreshing(false);
   };
 
   const create = useCallback(
-    async (value?: string) => {
+    async (scope: ActionScope<string>, value?: string) => {
       const name = value?.trim();
       if (!name || creating.current) return;
+      if (!scope.isCurrentScreen()) return;
       creating.current = true;
-      const generation = getDirectoryGeneration();
       try {
-        let team: TeamDto;
-        if (simulatorPreview) {
-          team = {
-            id: `team_preview${Date.now().toString(36)}`,
-            name,
-            role: "owner",
-            memberCount: 1,
-            appCount: 0,
-            oncallGroupCount: 0,
-            seats: { used: 1, available: null, billable: 0 },
-            plan: "free",
-            createdAt: new Date().toISOString(),
-          };
-          previewTeams.push(team);
-        } else {
-          team = (await api.createTeam(name)).team;
-        }
-        if (!mounted.current || generation !== getDirectoryGeneration()) return;
-        router.push({ pathname: "/teams/[id]", params: { id: team.id } });
-        void refreshDirectory().catch(() => {});
-      } catch (cause) {
-        if (!mounted.current || generation !== getDirectoryGeneration()) return;
-        alertFailure("Couldn’t Create Team", cause);
+        await runGuardedMutation({
+          scope,
+          send: async () => {
+            if (simulatorPreview) {
+              const team: TeamDto = {
+                id: `team_preview${Date.now().toString(36)}`,
+                name,
+                role: "owner",
+                memberCount: 1,
+                appCount: 0,
+                oncallGroupCount: 0,
+                seats: { used: 1, available: null, billable: 0 },
+                plan: "free",
+                createdAt: new Date().toISOString(),
+              };
+              previewTeams.push(team);
+              return team;
+            }
+            return (await api.createTeam(name)).team;
+          },
+          onSharedSuccess: () => {
+            void refreshDirectory().catch(() => {});
+          },
+          onScreenSuccess: (team) => {
+            router.push({ pathname: "/teams/[id]", params: { id: team.id } });
+          },
+          onScreenError: (cause) => {
+            alertFailure("Couldn’t Create Team", cause);
+          },
+        });
       } finally {
         creating.current = false;
       }
@@ -109,33 +110,37 @@ export default function TeamsScreen() {
   );
 
   const newTeam = useCallback(() => {
+    const scope = guard.captureAction("teams");
     Alert.prompt(
       "New Team",
       "Name your team.",
       [
         { text: "Cancel", style: "cancel" },
-        { text: "Create", onPress: (value?: string) => void create(value) },
+        { text: "Create", onPress: (value?: string) => void create(scope, value) },
       ],
       "plain-text",
     );
-  }, [create]);
+  }, [create, guard]);
 
   const teams = directory?.teams ?? null;
+  const teamsState = directory?.teamsState ?? null;
   const oncall = directory?.oncall ?? null;
+  const oncallState = directory?.oncallState ?? null;
   const pages = useMemo(
     () => sortPages((oncall?.pages ?? []).filter((page) => page.status !== "resolved")),
     [oncall],
   );
   const showOncall =
-    (oncall?.shifts.length ?? 0) > 0 ||
-    pages.length > 0 ||
-    (teams ?? []).some((team) => team.oncallGroupCount > 0);
+    oncallState !== "unsupported" &&
+    ((oncall?.shifts.length ?? 0) > 0 ||
+      pages.length > 0 ||
+      (teams ?? []).some((team) => team.oncallGroupCount > 0));
   const status = oncallStatus(oncall, now);
 
   return (
     <>
       <TabRootToolbar>
-        {teams ? (
+        {teamsState === "ok" && teams ? (
           <Stack.Toolbar.Button accessibilityLabel="New Team" icon="plus" onPress={newTeam} />
         ) : null}
       </TabRootToolbar>
@@ -152,11 +157,16 @@ export default function TeamsScreen() {
           ) : (
             <LoadingState />
           )
-        ) : teams === null ? (
+        ) : teamsState === "unsupported" ? (
           <EmptyState
             message="This SHark server doesn’t support teams yet."
             symbol="person.2"
             title="Teams Aren’t Available"
+          />
+        ) : teamsState === "failed" || teams === null ? (
+          <ErrorState
+            onRetry={() => void refreshDirectory().catch(() => {})}
+            title="Couldn’t Load Teams"
           />
         ) : teams.length === 0 ? (
           <EmptyState
@@ -172,7 +182,18 @@ export default function TeamsScreen() {
           <>
             {showOncall ? (
               <Section prominent title="On Call">
-                <OncallStatusRow onPress={() => router.push("/oncall")} status={status} />
+                {oncallState === "failed" && !oncall ? (
+                  <Row
+                    accessibilityHint="Retries loading your on-call status"
+                    onPress={() => void refreshDirectory().catch(() => {})}
+                    subtitle="Tap to try again."
+                    symbol="exclamationmark.triangle"
+                    symbolColor="secondaryLabel"
+                    title="Couldn’t Load On Call"
+                  />
+                ) : (
+                  <OncallStatusRow onPress={() => router.push("/oncall")} status={status} />
+                )}
               </Section>
             ) : null}
             {pages.length > 0 ? (

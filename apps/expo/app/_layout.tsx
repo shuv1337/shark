@@ -15,6 +15,7 @@ import {
   flushDirectoryNotifications,
   getDirectoryGeneration,
   setDirectoryUser,
+  useDirectoryGeneration,
 } from "../src/lib/app-directory";
 import {
   clearAppleExchangeRolledBack,
@@ -67,6 +68,10 @@ import {
   dismissNotificationsForEvent,
   withdrawalEventId,
 } from "../src/lib/notification-withdrawals";
+import {
+  createPendingInviteReplayer,
+  type PendingInviteReplayer,
+} from "../src/lib/pending-invite-replay";
 import { PENDING_JOIN_CODE_KEY } from "../src/lib/teams";
 import { webAppFromNotificationData } from "../src/lib/web-apps";
 import { useLargeText } from "../src/ui/list";
@@ -460,20 +465,34 @@ function LaunchNotificationResponse({
     return () => gate.setReady(false);
   }, [gate, pathname, ready]);
 
-  // Resume pending invites once sign-in completes and tabs are mounted.
+  // Resume pending invites once per ready account generation.
+  const directoryGeneration = useDirectoryGeneration();
   const signedInReady =
     !cleanupPending && !exchangePending && Boolean(effectiveSession) && inAppReady;
+  const signedInReadyRef = useRef(signedInReady);
+  signedInReadyRef.current = signedInReady;
+  const pathnameRef = useRef(pathname);
+  pathnameRef.current = pathname;
+
+  const inviteReplayer = useRef<PendingInviteReplayer | null>(null);
+  if (!inviteReplayer.current) {
+    inviteReplayer.current = createPendingInviteReplayer({
+      getGeneration: getDirectoryGeneration,
+      isSignedInReady: () => signedInReadyRef.current,
+      readPendingCode: () => readSecure(PENDING_JOIN_CODE_KEY),
+      deletePendingCode: () => SecureStore.deleteItemAsync(PENDING_JOIN_CODE_KEY),
+      openJoin: (code, options) => {
+        setCurrentPath(pathnameRef.current);
+        goTo({ pathname: "/join/[code]", params: { code } }, options);
+      },
+    });
+  }
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: directoryGeneration re-arms replay on account switches.
   useEffect(() => {
     if (!signedInReady) return;
-    void readSecure(PENDING_JOIN_CODE_KEY)
-      .then(async (code) => {
-        if (!code) return;
-        await SecureStore.deleteItemAsync(PENDING_JOIN_CODE_KEY).catch(() => {});
-        setCurrentPath(pathname);
-        goTo({ pathname: "/join/[code]", params: { code } });
-      })
-      .catch(() => {});
-  }, [pathname, signedInReady]);
+    void inviteReplayer.current?.replayIfReady();
+  }, [directoryGeneration, signedInReady]);
 
   return null;
 }

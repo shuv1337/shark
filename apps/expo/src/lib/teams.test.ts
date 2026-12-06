@@ -10,10 +10,13 @@ import {
   groupAppsByTeam,
   isUnsupportedRoute,
   joinCodeFromUrl,
+  oncallGroupAccessibilityLabel,
   oncallTeamFromUrl,
+  openPagesCountLabel,
   pagePushData,
   pagesNeedingResponse,
   pagesNeedYouLabel,
+  resolveScopedOpenPages,
   seatsLabel,
   teamInvitePreviewCode,
   unbroken,
@@ -276,5 +279,90 @@ describe("page pushes", () => {
     expect(pagePushData({ ...push, categoryId: "HARK_APPROVAL_V1" })).toBeNull();
     expect(pagePushData({ ...push, v: 2 })).toBeNull();
     expect(pagePushData(null)).toBeNull();
+  });
+
+  it("includes open-page count in on-call group row accessibility labels at all text sizes (item 8)", () => {
+    expect(openPagesCountLabel(1)).toBe("1 open page");
+    expect(openPagesCountLabel(3)).toBe("3 open pages");
+    expect(oncallGroupAccessibilityLabel("Platform", "Alex Kim until Thu at 5:00 AM", 0)).toBe(
+      "Platform, Alex Kim until Thu at 5:00 AM",
+    );
+    expect(oncallGroupAccessibilityLabel("Platform", "Alex Kim until Thu at 5:00 AM", 1)).toBe(
+      "Platform, Alex Kim until Thu at 5:00 AM, 1 open page",
+    );
+    expect(oncallGroupAccessibilityLabel("Platform", "Nobody on call", 2)).toBe(
+      "Platform, Nobody on call, 2 open pages",
+    );
+  });
+
+  it("never falls back to personal pages when team pages fail or are unsupported (item 5)", () => {
+    const personalPage = { id: "page_personal", status: "triggered" } as OncallPageDto;
+    const teamPage = { id: "page_team", status: "triggered" } as OncallPageDto;
+    const resolvedTeamPage = { id: "page_resolved", status: "resolved" } as OncallPageDto;
+
+    // Team pages failed -> MUST report failed with [] and NEVER leak personalPage.
+    expect(
+      resolveScopedOpenPages({
+        teamId: "team_1",
+        personalPages: [personalPage],
+        personalState: "ok",
+        teamPages: null,
+        teamPagesState: "failed",
+      }),
+    ).toEqual({ state: "failed", pages: [] });
+
+    // Team pages unsupported -> MUST report unsupported with [] and NEVER leak personalPage.
+    expect(
+      resolveScopedOpenPages({
+        teamId: "team_1",
+        personalPages: [personalPage],
+        personalState: "ok",
+        teamPages: null,
+        teamPagesState: "unsupported",
+      }),
+    ).toEqual({ state: "unsupported", pages: [] });
+
+    // Team pages ok + empty -> ok with [] (distinguished from failed/unsupported).
+    expect(
+      resolveScopedOpenPages({
+        teamId: "team_1",
+        personalPages: [personalPage],
+        personalState: "ok",
+        teamPages: [resolvedTeamPage],
+        teamPagesState: "ok",
+      }),
+    ).toEqual({ state: "ok", pages: [] });
+
+    // Team pages ok with open pages -> returns only team open pages.
+    expect(
+      resolveScopedOpenPages({
+        teamId: "team_1",
+        personalPages: [personalPage],
+        personalState: "ok",
+        teamPages: [teamPage, resolvedTeamPage],
+        teamPagesState: "ok",
+      }),
+    ).toEqual({ state: "ok", pages: [teamPage] });
+
+    // Personal scope uses personal pages and respects failed state.
+    expect(
+      resolveScopedOpenPages({
+        teamId: null,
+        personalPages: [personalPage],
+        personalState: "ok",
+        teamPages: [teamPage],
+        teamPagesState: "ok",
+      }),
+    ).toEqual({ state: "ok", pages: [personalPage] });
+
+    expect(
+      resolveScopedOpenPages({
+        teamId: null,
+        personalPages: null,
+        personalState: "failed",
+        teamPages: [teamPage],
+        teamPagesState: "ok",
+      }),
+    ).toEqual({ state: "failed", pages: [] });
   });
 });

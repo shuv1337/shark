@@ -1,12 +1,14 @@
-import type { AppDto } from "@hark/contracts";
+import type { AppDto, OncallPageDto, TeamDto } from "@hark/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { OncallMeDto } from "./api";
+import { ApiError } from "./api-error";
 
 const state = vi.hoisted(() => ({
   listApps: vi.fn<() => Promise<{ apps: AppDto[] }>>(),
   listPendingInteractions: vi.fn(async () => ({ interactions: [] })),
   listInboxProjects: vi.fn(async () => ({ projects: [], totalUnread: 0 })),
-  listTeams: vi.fn(async () => ({ teams: [] })),
-  getMyOncall: vi.fn(async () => null),
+  listTeams: vi.fn<() => Promise<{ teams: TeamDto[] }>>(async () => ({ teams: [] })),
+  getMyOncall: vi.fn<() => Promise<OncallMeDto | null>>(async () => null),
   badgeCounts: [] as number[],
 }));
 
@@ -35,7 +37,9 @@ vi.mock("./api", () => ({
 import {
   clearDirectoryForSignOut,
   evictAppFromDirectory,
+  evictDirectoryPage,
   getDirectoryGeneration,
+  patchDirectoryPage,
   publishDirectory,
   publishInboxCounts,
   refreshDirectory,
@@ -57,9 +61,37 @@ function makeApp(id: string, name: string): AppDto {
   } as unknown as AppDto;
 }
 
+function makePage(id: string, status: OncallPageDto["status"] = "triggered"): OncallPageDto {
+  return {
+    id,
+    teamId: "team_1",
+    groupId: "grp_1",
+    groupName: "Platform",
+    title: `Page ${id}`,
+    body: null,
+    url: null,
+    app: null,
+    source: "pager",
+    dedupKey: null,
+    status,
+    repeatCount: 0,
+    escalationStep: 0,
+    nextEscalationAt: null,
+    notified: [],
+    undelivered: [],
+    acknowledgedBy: null,
+    acknowledgedAt: null,
+    resolvedBy: null,
+    resolvedAt: null,
+    createdAt: "2026-12-01T00:00:00.000Z",
+  } as OncallPageDto;
+}
+
 afterEach(() => {
   setDirectoryUser(null);
   vi.clearAllMocks();
+  state.listTeams.mockImplementation(async () => ({ teams: [] }));
+  state.getMyOncall.mockImplementation(async () => null);
   state.badgeCounts.length = 0;
 });
 
@@ -260,10 +292,119 @@ describe("app-directory user scoping", () => {
     const genB = getDirectoryGeneration();
 
     expect(
-      publishDirectory({ apps: [], teams: [], oncall: null, unread: 0, waiting: 0 }, genA),
+      publishDirectory(
+        {
+          apps: [],
+          teams: [],
+          teamsState: "ok",
+          oncall: null,
+          oncallState: "ok",
+          unread: 0,
+          waiting: 0,
+        },
+        genA,
+      ),
     ).toBe(false);
     expect(
-      publishDirectory({ apps: [], teams: [], oncall: null, unread: 0, waiting: 0 }, genB),
+      publishDirectory(
+        {
+          apps: [],
+          teams: [],
+          teamsState: "ok",
+          oncall: null,
+          oncallState: "ok",
+          unread: 0,
+          waiting: 0,
+        },
+        genB,
+      ),
     ).toBe(true);
+  });
+
+  it("distinguishes bare-404 unsupported, transient failure, and empty teams/oncall sections (item 5)", async () => {
+    state.listApps.mockResolvedValue({ apps: [] });
+
+    // 1. Bare 404 -> unsupported
+    state.listTeams.mockRejectedValueOnce(new ApiError("Not found", 404));
+    state.getMyOncall.mockRejectedValueOnce(new ApiError("Not found", 404));
+    setDirectoryUser("user_unsupported");
+    const unsupported = await refreshDirectory();
+    expect(unsupported?.teams).toBeNull();
+    expect(unsupported?.teamsState).toBe("unsupported");
+    expect(unsupported?.oncall).toBeNull();
+    expect(unsupported?.oncallState).toBe("unsupported");
+
+    // 2. Server 500 / network -> failed (NOT unsupported)
+    state.listTeams.mockRejectedValueOnce(new ApiError("Server error", 500, "internal_error"));
+    state.getMyOncall.mockRejectedValueOnce(new TypeError("Network request failed"));
+    const failedDir = await refreshDirectory();
+    expect(failedDir?.teams).toBeNull();
+    expect(failedDir?.teamsState).toBe("failed");
+    expect(failedDir?.oncall).toBeNull();
+    expect(failedDir?.oncallState).toBe("failed");
+
+    // 3. 200 empty -> ok with empty list
+    state.listTeams.mockResolvedValueOnce({ teams: [] });
+    state.getMyOncall.mockResolvedValueOnce({ shifts: [], pages: [] });
+    const emptyDir = await refreshDirectory();
+    expect(emptyDir?.teams).toEqual([]);
+    expect(emptyDir?.teamsState).toBe("ok");
+    expect(emptyDir?.oncall).toEqual({ shifts: [], pages: [] });
+    expect(emptyDir?.oncallState).toBe("ok");
+  });
+
+  it("patches only the affected page into the CURRENT directory snapshot and blocks older in-flight directory loads (item 4)", async () => {
+    const page1 = makePage("page_1", "triggered");
+    const page2 = makePage("page_2", "triggered");
+    const appInitial = makeApp("app_1", "Initial App");
+    const appUpdated = makeApp("app_2", "Concurrent New App");
+
+    let resolveInFlight!: (value: { apps: AppDto[] }) => void;
+    const inFlightApps = new Promise<{ apps: AppDto[] }>((resolve) => {
+      resolveInFlight = resolve;
+    });
+
+    state.listApps.mockResolvedValueOnce({ apps: [appInitial] }).mockReturnValueOnce(inFlightApps);
+    state.getMyOncall
+      .mockResolvedValueOnce({ shifts: [], pages: [page1, page2] })
+      .mockResolvedValueOnce({ shifts: [], pages: [page1, page2] });
+
+    setDirectoryUser("user_a");
+    const gen = getDirectoryGeneration();
+    await refreshDirectory();
+
+    // Another part of the app updates unread/apps in the store concurrently.
+    publishDirectory(
+      {
+        apps: [appInitial, appUpdated],
+        teams: [],
+        teamsState: "ok",
+        oncall: { shifts: [], pages: [page1, page2] },
+        oncallState: "ok",
+        unread: 7,
+        waiting: 2,
+      },
+      gen,
+    );
+
+    // Start a pre-mutation directory refresh that will return stale "triggered" page1.
+    const staleRefresh = refreshDirectory();
+
+    // Mutation patches ONLY page1 into the CURRENT snapshot.
+    const ackedPage1 = makePage("page_1", "acknowledged");
+    expect(patchDirectoryPage(ackedPage1, gen)).toBe(true);
+    // Stale generation patch is ignored.
+    expect(patchDirectoryPage(makePage("page_2", "resolved"), gen - 1)).toBe(false);
+
+    // Stale pre-mutation refresh settles -> MUST keep ackedPage1 and NOT revert it to "triggered".
+    resolveInFlight({ apps: [appInitial, appUpdated] });
+    const refreshed = await staleRefresh;
+    expect(refreshed?.oncall?.pages.find((p) => p.id === "page_1")?.status).toBe("acknowledged");
+    expect(refreshed?.oncall?.pages.find((p) => p.id === "page_2")?.status).toBe("triggered");
+    expect(refreshed?.apps.map((a) => a.id)).toEqual(["app_1", "app_2"]);
+
+    // Authoritative 404 eviction removes page_2 from the current snapshot.
+    expect(evictDirectoryPage("page_2", gen)).toBe(true);
+    expect(evictDirectoryPage("page_2", gen - 1)).toBe(false);
   });
 });

@@ -106,6 +106,68 @@ export function pagesNeedYouLabel(count: number): string {
   return count === 1 ? "1 page needs you" : `${count} pages need you`;
 }
 
+export function openPagesCountLabel(count: number): string {
+  return count === 1 ? "1 open page" : `${count} open pages`;
+}
+
+/**
+ * Accessibility label for an on-call group row on a Team screen, always
+ * including the open-page count at every text size (whether shown in a trailing
+ * capsule or stacked into the subtitle).
+ */
+export function oncallGroupAccessibilityLabel(
+  name: string,
+  onCallSummary: string,
+  openPageCount: number,
+): string {
+  return [name, onCallSummary, openPageCount > 0 ? openPagesCountLabel(openPageCount) : null]
+    .filter(Boolean)
+    .join(", ");
+}
+
+export type ResourceLoadState = "loading" | "ok" | "unsupported" | "failed";
+
+export interface ScopedPagesView {
+  state: ResourceLoadState;
+  pages: OncallPageDto[];
+}
+
+/**
+ * Selects the open pages for On Call strictly from the active scope.
+ * When `teamId` is set, never falls back to personal `personalPages` on error
+ * or unsupported routes.
+ */
+export function resolveScopedOpenPages(params: {
+  teamId: string | null;
+  personalPages: OncallPageDto[] | null;
+  personalState: ResourceLoadState;
+  teamPages: OncallPageDto[] | null;
+  teamPagesState: ResourceLoadState;
+}): ScopedPagesView {
+  if (params.teamId !== null) {
+    if (params.teamPagesState === "ok" && params.teamPages !== null) {
+      return {
+        state: "ok",
+        pages: params.teamPages.filter((page) => page.status !== "resolved"),
+      };
+    }
+    return {
+      state: params.teamPagesState === "ok" ? "loading" : params.teamPagesState,
+      pages: [],
+    };
+  }
+  if (params.personalState === "ok" && params.personalPages !== null) {
+    return {
+      state: "ok",
+      pages: params.personalPages.filter((page) => page.status !== "resolved"),
+    };
+  }
+  return {
+    state: params.personalState === "ok" ? "loading" : params.personalState,
+    pages: [],
+  };
+}
+
 export function pageStatusLabel(page: Pick<OncallPageDto, "status">): string {
   return page.status === "triggered"
     ? "Open"
