@@ -18,6 +18,7 @@ const state = vi.hoisted(() => ({
   submit: undefined as
     | ((id: string, input: Record<string, unknown>) => Promise<unknown>)
     | undefined,
+  directoryRefreshes: 0,
 }));
 
 vi.mock("expo-device", () => ({
@@ -58,48 +59,55 @@ vi.mock("expo-router", () => ({ router: { push: vi.fn() } }));
 vi.mock("react-native", () => ({ Linking: { openURL: vi.fn() } }));
 
 vi.mock("./auth", () => ({ getCookie: () => state.cookie }));
-vi.mock("./api", () => ({
-  ApiError: class ApiError extends Error {
-    status: number;
-
-    constructor(status: number) {
-      super("API error");
-      this.status = status;
-    }
-  },
-  api: {
-    listInbox: async () => ({ items: [], nextCursor: null, unresolvedCount: 0 }),
-    respondToInteraction: async (id: string, input: Record<string, unknown>) => {
-      state.submissions.push({ id, input });
-      return state.submit?.(id, input);
-    },
-    respondToInteractionWithToken: async (id: string, input: Record<string, unknown>) => {
-      state.submissions.push({ id, input });
-      return state.submit?.(id, input);
-    },
-    acknowledgePage: async (id: string) => {
-      state.pageAcks.push({ id });
-      if (state.pageAckError) throw state.pageAckError;
-      return { page: {} };
-    },
-    acknowledgePageWithToken: async (id: string, responseToken: string) => {
-      state.pageAcks.push({ id, responseToken });
-      if (state.pageAckError) throw state.pageAckError;
-      return { ok: true, status: "acknowledged" };
-    },
+vi.mock("./app-directory", () => ({
+  refreshDirectory: async () => {
+    state.directoryRefreshes += 1;
+    return null;
   },
 }));
+vi.mock("./api", async () => {
+  const { ApiError } = await vi.importActual<typeof import("./api-error")>("./api-error");
+  return {
+    ApiError,
+    api: {
+      listInbox: async () => ({ items: [], nextCursor: null, unresolvedCount: 0 }),
+      respondToInteraction: async (id: string, input: Record<string, unknown>) => {
+        state.submissions.push({ id, input });
+        return state.submit?.(id, input);
+      },
+      respondToInteractionWithToken: async (id: string, input: Record<string, unknown>) => {
+        state.submissions.push({ id, input });
+        return state.submit?.(id, input);
+      },
+      acknowledgePage: async (id: string) => {
+        state.pageAcks.push({ id });
+        if (state.pageAckError) throw state.pageAckError;
+        return { page: {} };
+      },
+      acknowledgePageWithToken: async (id: string, responseToken: string) => {
+        state.pageAcks.push({ id, responseToken });
+        if (state.pageAckError) throw state.pageAckError;
+        return { ok: true, status: "acknowledged" };
+      },
+    },
+  };
+});
 
 import { router } from "expo-router";
-import { ApiError } from "./api";
+import { ApiError } from "./api-error";
 import {
+  ATTEMPT_TIMEOUT_MS,
   clearInteractionResponses,
   DEVICE_ID_KEY,
   flushInteractionResponses,
   flushPageAcknowledgements,
   handleNotificationResponse,
+  type InteractionActionEvent,
   leaveAnswerToQueue,
+  MAX_QUEUED_RESPONSES,
+  onInteractionActionState,
   onQueuedResponseDone,
+  QueueFullError,
   registerInteractionCategories,
   removeQueuedAnswer,
   saveAnswerBeforeSending,
@@ -148,6 +156,7 @@ function credentialResponse(interactionId: string) {
 }
 
 afterEach(async () => {
+  vi.useRealTimers();
   vi.clearAllMocks();
   setNotificationNavigation();
   state.cookie = "session";
@@ -160,6 +169,7 @@ afterEach(async () => {
   state.submissions.length = 0;
   state.pageAcks.length = 0;
   state.pageAckError = undefined;
+  state.directoryRefreshes = 0;
   await clearInteractionResponses();
   state.store.clear();
   vi.mocked(Linking.openURL).mockReset();
@@ -523,7 +533,7 @@ describe("interaction response queue", () => {
   it("notifies queued response listeners with delivered=false on terminal API refusals", async () => {
     state.store.set(DEVICE_ID_KEY, "dev_1");
     state.submit = async () => {
-      throw new (ApiError as unknown as new (status: number) => Error)(409);
+      throw new ApiError("Interaction is already terminal", 409);
     };
     const verdicts: Array<{ id: string; delivered: boolean }> = [];
     const unsubscribe = onQueuedResponseDone((id, delivered) => verdicts.push({ id, delivered }));
@@ -575,6 +585,148 @@ describe("interaction response queue", () => {
     ).rejects.toThrow("Page queue locked");
     expect(state.store.get(pageQueueKey)).toBe(existing);
   });
+
+  it("rejects queue-key-only read failures even in simulator preview mode (no preview null-fallback)", async () => {
+    const pageQueueKey = "hark.page.ackQueue.v1";
+    const existingInteractions = JSON.stringify([
+      { interactionId: "int_preview_err", input: { action: "approve", actionDigest: DIGEST } },
+    ]);
+    const existingPages = JSON.stringify([
+      { pageId: "page_preview_err", responseToken: "p".repeat(43) },
+    ]);
+    state.isDevice = false;
+    state.store.set(DEVICE_ID_KEY, "dev_1");
+    state.store.set(QUEUE_KEY, existingInteractions);
+    state.store.set(pageQueueKey, existingPages);
+
+    state.storeReadErrorForKey = (key) =>
+      key === QUEUE_KEY ? new Error("Preview queue read failed") : undefined;
+    await expect(flushInteractionResponses()).rejects.toThrow("Preview queue read failed");
+    await expect(
+      submitInteractionResponse("int_other", { action: "deny", actionDigest: DIGEST }),
+    ).rejects.toThrow("Preview queue read failed");
+    expect(state.store.get(QUEUE_KEY)).toBe(existingInteractions);
+
+    state.storeReadErrorForKey = (key) =>
+      key === pageQueueKey ? new Error("Preview page queue read failed") : undefined;
+    await expect(flushPageAcknowledgements()).rejects.toThrow("Preview page queue read failed");
+    await expect(
+      submitPageAcknowledgement({ pageId: "page_other", responseToken: "q".repeat(43) }),
+    ).rejects.toThrow("Preview page queue read failed");
+    expect(state.store.get(pageQueueKey)).toBe(existingPages);
+  });
+
+  it("emits real persistence/failure events for live notification actions when only the queue key fails", async () => {
+    const events: InteractionActionEvent[] = [];
+    const unsubscribe = onInteractionActionState((event) => events.push(event));
+    try {
+      state.store.set(DEVICE_ID_KEY, "dev_1");
+      state.storeReadErrorForKey = (key) =>
+        key === QUEUE_KEY ? new Error("Queue key unreadable") : undefined;
+
+      await expect(handleNotificationResponse(approvalResponse("int_live_fail"))).rejects.toThrow(
+        "Queue key unreadable",
+      );
+      expect(events).toEqual([
+        expect.objectContaining({
+          kind: "failed",
+          interactionId: "int_live_fail",
+          input: { action: "approve", actionDigest: DIGEST },
+        }),
+      ]);
+      expect(state.submissions).toHaveLength(0);
+
+      // Once readable, live action emits queued first, then flush delivers and refreshes directory.
+      events.length = 0;
+      state.storeReadErrorForKey = undefined;
+      const verdicts: Array<{ id: string; delivered: boolean }> = [];
+      const unsubDone = onQueuedResponseDone((id, delivered) => verdicts.push({ id, delivered }));
+      try {
+        await handleNotificationResponse(approvalResponse("int_live_ok"));
+        expect(events).toEqual([
+          {
+            kind: "queued",
+            interactionId: "int_live_ok",
+            input: { action: "approve", actionDigest: DIGEST },
+          },
+        ]);
+        expect(verdicts).toEqual([{ id: "int_live_ok", delivered: true }]);
+        expect(state.directoryRefreshes).toBe(1);
+      } finally {
+        unsubDone();
+      }
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("bounds each retry attempt with ATTEMPT_TIMEOUT_MS so a hung retry never blocks later answers", async () => {
+    vi.useFakeTimers();
+    state.store.set(DEVICE_ID_KEY, "dev_1");
+    state.store.set(
+      QUEUE_KEY,
+      JSON.stringify([
+        { interactionId: "int_hung", input: { action: "approve", actionDigest: DIGEST } },
+        { interactionId: "int_second", input: { action: "yes", actionDigest: DIGEST } },
+      ]),
+    );
+    state.submit = (id) =>
+      id === "int_hung" ? new Promise<void>(() => {}) : Promise.resolve({ ok: true });
+
+    const verdicts: Array<{ id: string; delivered: boolean }> = [];
+    const unsub = onQueuedResponseDone((id, delivered) => verdicts.push({ id, delivered }));
+    try {
+      const flush = flushInteractionResponses();
+      await vi.advanceTimersByTimeAsync(ATTEMPT_TIMEOUT_MS);
+      await flush;
+
+      expect(state.submissions.map(({ id }) => id)).toEqual(["int_hung", "int_second"]);
+      expect(verdicts).toEqual([{ id: "int_second", delivered: true }]);
+      // Uncertain hung entry stays queued while the second answer drained cleanly.
+      expect(JSON.parse(state.store.get(QUEUE_KEY) ?? "[]")).toEqual([
+        { interactionId: "int_hung", input: { action: "approve", actionDigest: DIGEST } },
+      ]);
+      expect(state.directoryRefreshes).toBe(1);
+    } finally {
+      unsub();
+    }
+  });
+
+  it("refuses the 21st entry with QueueFullError instead of evicting accepted entries, surviving reload", async () => {
+    state.store.set(DEVICE_ID_KEY, "dev_1");
+    const twenty = Array.from({ length: MAX_QUEUED_RESPONSES }, (_, index) => ({
+      interactionId: `int_q_${index}`,
+      input: { action: "approve" as const, actionDigest: DIGEST },
+    }));
+    state.store.set(QUEUE_KEY, JSON.stringify(twenty));
+
+    await expect(
+      submitInteractionResponse("int_q_21", { action: "deny", actionDigest: DIGEST }),
+    ).rejects.toBeInstanceOf(QueueFullError);
+    await expect(
+      saveAnswerBeforeSending("int_q_21", { action: "yes", actionDigest: DIGEST }),
+    ).rejects.toBeInstanceOf(QueueFullError);
+
+    // Every previously accepted entry survives reload untouched.
+    vi.resetModules();
+    const reloaded = await import("./interactions");
+    const seen: string[] = [];
+    await reloaded.visitQueuedAnswers((answers) => {
+      for (const item of answers) seen.push(item.interactionId);
+    });
+    expect(seen).toEqual(twenty.map((item) => item.interactionId));
+  });
+
+  it("refreshes the directory/badge after a flush completes with a cookie and skips when signed out", async () => {
+    state.store.set(DEVICE_ID_KEY, "dev_1");
+    state.cookie = undefined;
+    await handleNotificationResponse(credentialResponse("int_no_cookie"));
+    expect(state.directoryRefreshes).toBe(0);
+
+    state.cookie = "session";
+    await submitInteractionResponse("int_with_cookie", { action: "approve", actionDigest: DIGEST });
+    expect(state.directoryRefreshes).toBe(1);
+  });
 });
 
 describe("on-call pages", () => {
@@ -625,7 +777,7 @@ describe("on-call pages", () => {
       { pageId: "page_1", responseToken: TOKEN },
     ]);
 
-    state.pageAckError = new (ApiError as unknown as new (status: number) => Error)(409);
+    state.pageAckError = new ApiError("Already claimed", 409);
     await flushPageAcknowledgements();
     expect(state.pageAcks).toHaveLength(2);
     expect(state.store.get("hark.page.ackQueue.v1")).toBeUndefined();

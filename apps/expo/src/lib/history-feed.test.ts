@@ -1,7 +1,8 @@
 import type { InboxActivityDto } from "@hark/contracts";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   canLoadMoreHistory,
+  createHistoryPageLoader,
   HISTORY_PAGE_SIZE,
   historyFilterOption,
   mergeHistoryPage,
@@ -80,5 +81,34 @@ describe("history filter and paging logic", () => {
     const responsesToken = seq.begin();
     expect(seq.isCurrent(allToken)).toBe(false);
     expect(seq.isCurrent(responsesToken)).toBe(true);
+  });
+
+  it("ignores a stale filter rejection that arrives after a newer filter succeeded", async () => {
+    let rejectOld: ((err: Error) => void) | undefined;
+    const loader = createHistoryPageLoader(
+      (filter) =>
+        new Promise((resolve, reject) => {
+          if (filter === "all") {
+            rejectOld = reject;
+          } else {
+            resolve({ items: sampleFeed(2), total: 2 });
+          }
+        }),
+    );
+
+    const onSuccess = vi.fn();
+    const onError = vi.fn();
+
+    const first = loader.load("all", 0, onSuccess, onError);
+    const second = loader.load("response", 0, onSuccess, onError);
+    await second;
+    expect(onSuccess).toHaveBeenCalledTimes(1);
+    expect(onError).not.toHaveBeenCalled();
+
+    // Old request rejects AFTER the new filter already succeeded.
+    rejectOld?.(new Error("stale network failure"));
+    await first;
+    expect(onError).not.toHaveBeenCalled();
+    expect(onSuccess).toHaveBeenCalledTimes(1);
   });
 });

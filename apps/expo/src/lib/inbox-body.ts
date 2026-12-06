@@ -112,7 +112,10 @@ const defaultRuntime: OpenBodyLinkRuntime = {
 };
 
 export interface OpenExternalLinkOptions {
-  /** Prompt before opening http(s) links too (SSHuv destinations stay exempt). */
+  /**
+   * Prompt before opening http(s) links (defaults to `true` for notification-
+   * supplied links; validated SSHuv handoff destinations stay exempt).
+   */
   confirmHttp?: boolean;
   /** Override operator-configured SSHuv prefix (defaults to EXPO_PUBLIC_SSHUV_LINK_PREFIX). */
   sshuvLinkPrefix?: string;
@@ -122,8 +125,9 @@ export interface OpenExternalLinkOptions {
  * The one policy for every link that leaves SHark (body links, the "Open Link"
  * button, and web-app navigations). The URL is revalidated at tap time;
  * dangerous schemes stay blocked, links back into SHark are dropped, configured
- * SSHuv handoff destinations are exempt from confirmation, http(s) confirms
- * when `confirmHttp` is set, and any other scheme requires confirmation.
+ * SSHuv handoff destinations are exempt from confirmation, and every other
+ * external link confirms with "Open Link?" unless `confirmHttp: false` is
+ * explicitly passed for a static in-app link.
  */
 export async function openExternalLink(
   url: string,
@@ -143,7 +147,8 @@ export async function openExternalLink(
       ? options.sshuvLinkPrefix
       : process.env.EXPO_PUBLIC_SSHUV_LINK_PREFIX;
   const isSshuv = Boolean(parseSshuvDestination(validated.data, sshuvPrefix));
-  if (!isSshuv && (options.confirmHttp || !isHttpUrl(validated.data))) {
+  const shouldConfirmHttp = options.confirmHttp ?? true;
+  if (!isSshuv && (shouldConfirmHttp || !isHttpUrl(validated.data))) {
     const confirm = runtime.confirm ?? confirmWithAlert;
     const approved = await confirm(validated.data, label);
     if (!approved) return false;

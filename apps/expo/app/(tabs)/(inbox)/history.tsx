@@ -6,6 +6,7 @@ import { HISTORY_AVATAR, HistoryRow } from "../../../src/components/inbox/histor
 import { api } from "../../../src/lib/api";
 import {
   canLoadMoreHistory,
+  createHistoryPageLoader,
   HISTORY_FILTERS,
   type HistoryFilter,
   type HistoryStatus,
@@ -14,7 +15,6 @@ import {
   slicePreviewHistoryPage,
 } from "../../../src/lib/history-feed";
 import { isSimulatorPreview, previewActivity } from "../../../src/lib/inbox-preview";
-import { createRefreshSequence } from "../../../src/lib/inbox-refresh";
 import { Button } from "../../../src/ui/button";
 import { EmptyState, ErrorState, isNetworkError, LoadingState } from "../../../src/ui/empty-state";
 import {
@@ -41,32 +41,33 @@ export default function HistoryScreen() {
   const [failure, setFailure] = useState<"network" | "other">("other");
   const [refreshing, setRefreshing] = useState(false);
   const page = useRef(0);
-  const sequence = useRef(createRefreshSequence()).current;
-
-  const loadPage = useCallback(
-    async (target: HistoryFilter, pageIndex: number) => {
-      const token = sequence.begin();
-      const result = isSimulatorPreview
+  const loader = useRef(
+    createHistoryPageLoader(async (target, pageIndex) =>
+      isSimulatorPreview
         ? slicePreviewHistoryPage(previewActivity, target, pageIndex)
-        : await api.listActivityFeed(target, pageIndex);
-      if (!sequence.isCurrent(token)) return;
-      page.current = pageIndex;
-      setItems((current) => mergeHistoryPage(current, result.items, pageIndex));
-      setTotal(result.total);
-      setStatus("idle");
-    },
-    [sequence],
-  );
+        : api.listActivityFeed(target, pageIndex),
+    ),
+  ).current;
 
   const reload = useCallback(
     (target: HistoryFilter) => {
       setStatus("loading");
-      void loadPage(target, 0).catch((error: unknown) => {
-        setFailure(isNetworkError(error) ? "network" : "other");
-        setStatus("error");
-      });
+      void loader.load(
+        target,
+        0,
+        (result) => {
+          page.current = 0;
+          setItems(mergeHistoryPage([], result.items, 0));
+          setTotal(result.total);
+          setStatus("idle");
+        },
+        (error) => {
+          setFailure(isNetworkError(error) ? "network" : "other");
+          setStatus("error");
+        },
+      );
     },
-    [loadPage],
+    [loader],
   );
 
   useEffect(() => {
@@ -76,15 +77,38 @@ export default function HistoryScreen() {
   const loadMore = (retry = false) => {
     if (!canLoadMoreHistory(items.length, total, status, retry)) return;
     setStatus("more");
-    void loadPage(filter, page.current + 1).catch(() => setStatus("moreFailed"));
+    const nextPage = page.current + 1;
+    void loader.load(
+      filter,
+      nextPage,
+      (result) => {
+        page.current = nextPage;
+        setItems((current) => mergeHistoryPage(current, result.items, nextPage));
+        setTotal(result.total);
+        setStatus("idle");
+      },
+      () => {
+        setStatus("moreFailed");
+      },
+    );
   };
 
   const onRefresh = async () => {
     setRefreshing(true);
     try {
-      await loadPage(filter, 0);
-    } catch {
-      // Keep the rows already on screen.
+      await loader.load(
+        filter,
+        0,
+        (result) => {
+          page.current = 0;
+          setItems(mergeHistoryPage([], result.items, 0));
+          setTotal(result.total);
+          setStatus("idle");
+        },
+        () => {
+          // Keep the rows already on screen.
+        },
+      );
     } finally {
       setRefreshing(false);
     }

@@ -8,7 +8,6 @@ import {
   ActivityIndicator,
   Alert,
   Image,
-  Linking,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -17,6 +16,7 @@ import {
   View,
 } from "react-native";
 import { ApiError, api } from "../../../src/lib/api";
+import { openTopLevelDestination } from "../../../src/lib/inbox-body";
 import { isSimulatorPreview, previewInboxDetailForId } from "../../../src/lib/inbox-preview";
 import { submitInboxInteraction } from "../../../src/lib/interactions";
 import { colors, fonts, tightTracking } from "../../../src/lib/theme";
@@ -187,7 +187,7 @@ export default function InboxDetailScreen() {
           {detail.item.url ? (
             <Pressable
               accessibilityRole="link"
-              onPress={() => void Linking.openURL(detail.item.url ?? "")}
+              onPress={() => void openTopLevelDestination(detail.item.url ?? "")}
               style={({ pressed }) => [styles.linkButton, pressed && styles.pressed]}
             >
               <Text style={styles.linkText}>Open link</Text>

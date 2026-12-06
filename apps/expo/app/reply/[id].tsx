@@ -1,4 +1,4 @@
-import { Stack, useLocalSearchParams, useNavigation, useRouter } from "expo-router";
+import { Redirect, Stack, useLocalSearchParams, useNavigation, useRouter } from "expo-router";
 import {
   type NavigationAction,
   useHeaderHeight,
@@ -18,11 +18,13 @@ import {
 } from "react-native";
 import { projectNameFor } from "../../src/components/inbox/format";
 import { api } from "../../src/lib/api";
+import { useSession } from "../../src/lib/auth";
 import { alertFailure, haptic } from "../../src/lib/haptics";
 import {
   answerFailure,
   type CachedInteraction,
   cachedInteraction,
+  getInboxCacheGeneration,
   markInteractionHandled,
   markInteractionQueued,
   outcomesOf,
@@ -58,10 +60,12 @@ const CLOSED_MESSAGES = {
 
 /**
  * Reply to a request: a form sheet at half height opened from the Inbox.
- * Cancel leads, Send Reply is the prominent trailing item. Unsaved drafts are
- * protected by `usePreventRemove` and `setLeaveGuard`.
+ * Requires an active session before reading cached interactions or drafts, and
+ * synchronizes in-flight sends with `LeaveGuard` so the sheet closes at most once.
  */
 export default function ReplySheet() {
+  const { data: session, isPending } = useSession();
+  const signedIn = Boolean(session || isSimulatorPreview);
   const router = useRouter();
   const { regular } = useLayout();
   const colorScheme = useColorScheme();
@@ -74,10 +78,21 @@ export default function ReplySheet() {
   const navigation = useNavigation();
   const { id } = useLocalSearchParams<{ id: string }>();
   const requestId = String(id);
-  const [loaded, setLoaded] = useState<Loaded>(() => cachedInteraction(requestId) ?? "loading");
-  const cached = typeof loaded === "string" ? null : loaded;
+  const [loaded, setLoaded] = useState<Loaded>(() =>
+    signedIn ? (cachedInteraction(requestId) ?? "loading") : "loading",
+  );
+  const cached = signedIn && typeof loaded !== "string" ? loaded : null;
 
   useEffect(() => {
+    if (!signedIn) {
+      setLoaded("loading");
+      return;
+    }
+    const existing = cachedInteraction(requestId);
+    if (existing) {
+      setLoaded(existing);
+      return;
+    }
     if (loaded !== "loading") return;
     if (isSimulatorPreview) {
       const interaction = previewPending.find((item) => item.id === requestId);
@@ -89,28 +104,34 @@ export default function ReplySheet() {
       setLoaded(cachedInteraction(requestId) ?? "missing");
       return;
     }
+    const generation = getInboxCacheGeneration();
     let current = true;
     void Promise.all([
       api.listPendingInteractions(),
       api.listInboxProjects().catch(() => null),
     ]).then(
       ([{ interactions }, projects]) => {
-        if (!current) return;
+        if (!current || generation !== getInboxCacheGeneration()) return;
         const interaction = interactions.find((item) => item.id === requestId);
         if (!interaction) return setLoaded("missing");
         rememberInteraction(interaction, projectNameFor(interaction, projects?.projects ?? []));
         setLoaded(cachedInteraction(requestId) ?? "missing");
       },
       (error: unknown) => {
-        if (current) setLoaded(isNetworkError(error) ? "network" : "failed");
+        if (!current || generation !== getInboxCacheGeneration()) return;
+        setLoaded(isNetworkError(error) ? "network" : "failed");
       },
     );
     return () => {
       current = false;
     };
-  }, [loaded, requestId]);
+  }, [loaded, requestId, signedIn]);
 
-  const [text, setText] = useState(() => replyDraft(requestId));
+  const [text, setText] = useState(() => (signedIn ? replyDraft(requestId) : ""));
+  useEffect(() => {
+    setText(signedIn ? replyDraft(requestId) : "");
+  }, [requestId, signedIn]);
+
   const [sending, setSending] = useState(false);
   const response = text.trim();
   const busy = useRef(false);
@@ -136,6 +157,7 @@ export default function ReplySheet() {
         clearDraft: () => saveReplyDraft(requestId, ""),
         close: () => navigation.goBack(),
         dispatch: (action) => navigation.dispatch(action as NavigationAction),
+        isFocused: () => navigation.isFocused(),
       }),
     [navigation, requestId],
   );
@@ -149,58 +171,67 @@ export default function ReplySheet() {
     return setLeaveGuard(route.key, guardController.leaveGuard);
   }, [guardController, hasDraft, route.key]);
 
+  if (!isPending && !signedIn) return <Redirect href="/" />;
+
   const edit = (value: string) => {
     setText(value);
-    saveReplyDraft(requestId, value);
+    if (signedIn) saveReplyDraft(requestId, value);
   };
 
-  const send = async () => {
-    if (!cached || busy.current || !response) return;
+  const send = () => {
+    if (!cached || !signedIn || busy.current || !response) return;
+    const generation = getInboxCacheGeneration();
     busy.current = true;
-    guardController.setBusy(true);
     setSending(true);
-    try {
-      const { interaction } = cached;
-      const sent = isSimulatorPreview
-        ? "sent"
-        : await sendAnswer(interaction, { action: "reply", response });
-      if (sent === "taken") {
-        const [closed] = await outcomesOf([interaction], Date.now());
-        if (closed) settleRequests([closed]);
-        haptic.warning();
-        saveReplyDraft(requestId, "");
-        guardController.markLeaving();
-        Alert.alert(
-          "Reply Not Sent",
-          CLOSED_MESSAGES[
-            closed?.outcome.kind === "answered" || closed?.outcome.kind === "queued"
-              ? "gone"
-              : (closed?.outcome.kind ?? "gone")
-          ],
-          [{ text: "OK", onPress: () => router.back() }],
-        );
-        return;
+    const task = (async () => {
+      try {
+        const { interaction } = cached;
+        const sent = isSimulatorPreview
+          ? "sent"
+          : await sendAnswer(interaction, { action: "reply", response });
+        if (generation !== getInboxCacheGeneration()) return;
+        if (sent === "taken") {
+          const [closed] = await outcomesOf([interaction], Date.now());
+          if (generation !== getInboxCacheGeneration()) return;
+          if (closed) settleRequests([closed], generation);
+          haptic.warning();
+          saveReplyDraft(requestId, "");
+          guardController.markLeaving();
+          Alert.alert(
+            "Reply Not Sent",
+            CLOSED_MESSAGES[
+              closed?.outcome.kind === "answered" || closed?.outcome.kind === "queued"
+                ? "gone"
+                : (closed?.outcome.kind ?? "gone")
+            ],
+            [{ text: "OK", onPress: () => guardController.closeAfterSend() }],
+          );
+          return;
+        }
+        if (sent === "offline" || sent === "slow") {
+          haptic.warning();
+          markInteractionQueued(interaction, "reply", sent, {
+            responseText: response,
+            expectedGeneration: generation,
+          });
+          AccessibilityInfo.announceForAccessibility(
+            sent === "offline"
+              ? "Reply will send when you’re back online"
+              : "Reply will send when the connection responds",
+          );
+        } else {
+          haptic.success();
+          markInteractionHandled(interaction, "reply", generation);
+        }
+        guardController.closeAfterSend();
+      } catch (error) {
+        if (generation !== getInboxCacheGeneration()) return;
+        alertFailure("Couldn’t Send Reply", answerFailure(error));
+        busy.current = false;
+        setSending(false);
       }
-      if (sent === "offline" || sent === "slow") {
-        haptic.warning();
-        markInteractionQueued(interaction, "reply", sent);
-        AccessibilityInfo.announceForAccessibility(
-          sent === "offline"
-            ? "Reply will send when you’re back online"
-            : "Reply will send when the connection responds",
-        );
-      } else {
-        haptic.success();
-        markInteractionHandled(interaction, "reply");
-      }
-      guardController.markLeaving();
-      router.back();
-    } catch (error) {
-      alertFailure("Couldn’t Send Reply", answerFailure(error));
-      busy.current = false;
-      guardController.setBusy(false);
-      setSending(false);
-    }
+    })();
+    void guardController.trackSend(task);
   };
 
   return (
@@ -237,7 +268,7 @@ export default function ReplySheet() {
             accessibilityLabel={sending ? "Sending Reply" : "Send Reply"}
             disabled={!response || sending}
             icon="arrow.up"
-            onPress={() => void send()}
+            onPress={send}
             tintColor={activePalette.accent}
             variant="prominent"
           />

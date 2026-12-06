@@ -81,3 +81,38 @@ export function mergeHistoryPage(
 ): InboxActivityDto[] {
   return pageIndex === 0 ? [...incoming] : [...current, ...incoming];
 }
+
+export interface HistoryPageLoader {
+  load: (
+    filter: HistoryFilter,
+    pageIndex: number,
+    onSuccess: (result: { items: InboxActivityDto[]; total: number }) => void,
+    onError: (error: unknown) => void,
+  ) => Promise<void>;
+}
+
+/**
+ * Serializes History page loads so BOTH stale successes and stale rejections
+ * from superseded filters/refreshes are ignored.
+ */
+export function createHistoryPageLoader(
+  fetchPage: (
+    filter: HistoryFilter,
+    pageIndex: number,
+  ) => Promise<{ items: InboxActivityDto[]; total: number }>,
+): HistoryPageLoader {
+  let latest = 0;
+  return {
+    async load(filter, pageIndex, onSuccess, onError) {
+      const token = ++latest;
+      try {
+        const result = await fetchPage(filter, pageIndex);
+        if (token !== latest) return;
+        onSuccess(result);
+      } catch (error) {
+        if (token !== latest) return;
+        onError(error);
+      }
+    },
+  };
+}

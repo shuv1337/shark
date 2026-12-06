@@ -16,7 +16,9 @@ import * as Notifications from "expo-notifications";
 import { router } from "expo-router";
 import * as SecureStore from "expo-secure-store";
 import { Linking } from "react-native";
-import { ApiError, api } from "./api";
+import { api } from "./api";
+import { ApiError } from "./api-error";
+import { refreshDirectory } from "./app-directory";
 import { getCookie } from "./auth";
 import { readSecure } from "./device-storage";
 import { detailFromNotification, type NotificationDetail } from "./notification-detail";
@@ -25,7 +27,18 @@ import { joinCodeFromUrl, oncallTeamFromUrl, pagePushData } from "./teams";
 
 export const DEVICE_ID_KEY = "hark.device.serverId";
 const RETRY_QUEUE_KEY = "hark.interaction.responseQueue.v1";
-const MAX_QUEUED_RESPONSES = 20;
+export const MAX_QUEUED_RESPONSES = 20;
+/** Upper bound on every queued retry attempt so one hung request cannot stall later answers. */
+export const ATTEMPT_TIMEOUT_MS = 10_000;
+
+export class QueueFullError extends Error {
+  constructor(
+    message = "Too many answers are waiting to be sent. Reconnect to send them before answering more requests.",
+  ) {
+    super(message);
+    this.name = "QueueFullError";
+  }
+}
 
 export type InteractionActionInput =
   | { action: "approve" | "deny" | "yes" | "no"; actionDigest: string }
@@ -36,6 +49,10 @@ interface QueuedResponse {
   input: InteractionActionInput;
   responseToken?: string;
 }
+
+export type InteractionActionEvent =
+  | { kind: "queued"; interactionId: string; input: InteractionActionInput }
+  | { kind: "failed"; interactionId: string; input: InteractionActionInput; error: unknown };
 
 let queueMutation = Promise.resolve();
 let flushing: Promise<void> | null = null;
@@ -63,14 +80,35 @@ function withQueueLock<T>(operation: () => Promise<T>): Promise<T> {
   return result;
 }
 
+class AttemptTimeoutError extends Error {
+  constructor() {
+    super("Request timed out");
+    this.name = "AttemptTimeoutError";
+  }
+}
+
+async function withAttemptTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs = ATTEMPT_TIMEOUT_MS,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new AttemptTimeoutError()), timeoutMs);
+  });
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
- * Reads the persisted interaction queue. Distinguishes storage read failures
- * (which propagate from `readSecure` so callers never overwrite entries or
- * falsely report a successful flush) from missing or malformed stored data
- * (which return `[]`).
+ * Reads the persisted interaction queue. Never falls back to `null` on storage
+ * read errors (even in simulator preview mode), distinguishing storage
+ * failures from missing or malformed JSON (`[]`).
  */
 async function readQueue(): Promise<QueuedResponse[]> {
-  const value = await readSecure(RETRY_QUEUE_KEY);
+  const value = await readSecure(RETRY_QUEUE_KEY, false);
   if (!value) return [];
   let parsed: unknown;
   try {
@@ -95,10 +133,7 @@ async function writeQueue(queue: QueuedResponse[]): Promise<void> {
     await SecureStore.deleteItemAsync(RETRY_QUEUE_KEY);
     return;
   }
-  await SecureStore.setItemAsync(
-    RETRY_QUEUE_KEY,
-    JSON.stringify(queue.slice(-MAX_QUEUED_RESPONSES)),
-  );
+  await SecureStore.setItemAsync(RETRY_QUEUE_KEY, JSON.stringify(queue));
 }
 
 async function enqueue(response: QueuedResponse): Promise<void> {
@@ -106,6 +141,7 @@ async function enqueue(response: QueuedResponse): Promise<void> {
   await withQueueLock(async () => {
     const queue = await readQueue();
     if (queue.some((item) => item.interactionId === response.interactionId)) return;
+    if (queue.length >= MAX_QUEUED_RESPONSES) throw new QueueFullError();
     queue.push(response);
     await writeQueue(queue);
   });
@@ -115,8 +151,38 @@ function isTerminalApiError(error: unknown): boolean {
   return error instanceof ApiError && [400, 404, 409].includes(error.status);
 }
 
+type ActionStateListener = (event: InteractionActionEvent) => void;
+const actionStateListeners = new Set<ActionStateListener>();
+
+/** Observes real persistence outcomes of notification-action submissions. */
+export function onInteractionActionState(listener: ActionStateListener): () => void {
+  actionStateListeners.add(listener);
+  return () => {
+    actionStateListeners.delete(listener);
+  };
+}
+
+function emitActionState(event: InteractionActionEvent): void {
+  for (const listener of actionStateListeners) listener(event);
+}
+
 async function submitOrQueue(response: QueuedResponse): Promise<void> {
-  await enqueue(response);
+  try {
+    await enqueue(response);
+  } catch (error) {
+    emitActionState({
+      kind: "failed",
+      interactionId: response.interactionId,
+      input: response.input,
+      error,
+    });
+    throw error;
+  }
+  emitActionState({
+    kind: "queued",
+    interactionId: response.interactionId,
+    input: response.input,
+  });
   await flushInteractionResponses();
 }
 
@@ -138,8 +204,9 @@ export async function submitInboxInteraction(
 /**
  * An answer given in the app, saved in the queue before it is sent so it
  * survives the app being closed or killed while the request is out. It
- * replaces any answer queued earlier for the same request. Flushes leave it
- * alone until `leaveAnswerToQueue` or `removeQueuedAnswer`.
+ * replaces any answer queued earlier for the same request, and rejects with
+ * `QueueFullError` instead of evicting an earlier accepted entry. Flushes
+ * leave it alone until `leaveAnswerToQueue` or `removeQueuedAnswer`.
  */
 export async function saveAnswerBeforeSending(
   interactionId: string,
@@ -150,6 +217,7 @@ export async function saveAnswerBeforeSending(
     await withQueueLock(async () => {
       const queue = await readQueue();
       const rest = queue.filter((item) => item.interactionId !== interactionId);
+      if (rest.length >= MAX_QUEUED_RESPONSES) throw new QueueFullError();
       await writeQueue([...rest, { interactionId, input }]);
     });
   } catch (error) {
@@ -202,11 +270,10 @@ export async function visitQueuedAnswers(
 }
 
 /**
- * In memory only: the queue's verdict on each response it finishes, the server
- * took it (`delivered`) or refused it for good (400/404/409), so the Inbox can
- * show what happened to an answer it queued.
+ * In memory only: the queue's verdict on each response it finishes — the server
+ * took it (`delivered`), or refused it with a terminal error (`error`).
  */
-type QueuedResponseListener = (interactionId: string, delivered: boolean) => void;
+type QueuedResponseListener = (interactionId: string, delivered: boolean, error?: unknown) => void;
 const queuedResponseListeners = new Set<QueuedResponseListener>();
 
 export function onQueuedResponseDone(listener: QueuedResponseListener): () => void {
@@ -222,6 +289,9 @@ export async function flushInteractionResponses(): Promise<void> {
     return flushing;
   }
   const task = (async () => {
+    // Entries that timed out or failed transiently in this flush stay queued
+    // for the next flush without blocking or double-retrying within this pass.
+    const failedInFlush = new Set<string>();
     while (true) {
       flushRequested = false;
       const deviceId = await readSecure(DEVICE_ID_KEY);
@@ -236,28 +306,37 @@ export async function flushInteractionResponses(): Promise<void> {
       }
       const completed = new Set<string>();
       const delivered = new Set<string>();
+      const terminalErrors = new Map<string, unknown>();
       let failedTransiently = false;
       for (const response of queue) {
-        // The app's own attempt is still out, or the answer already settled.
+        // The app's own attempt is still out, already settled, or already failed this pass.
         if (answering.has(response.interactionId)) continue;
         if (removedSinceRead.has(response.interactionId)) continue;
+        if (failedInFlush.has(response.interactionId)) continue;
         try {
           if (response.responseToken) {
-            await api.respondToInteractionWithToken(response.interactionId, {
-              ...response.input,
-              responseToken: response.responseToken,
-              deviceId,
-            });
+            await withAttemptTimeout(
+              api.respondToInteractionWithToken(response.interactionId, {
+                ...response.input,
+                responseToken: response.responseToken,
+                deviceId,
+              }),
+            );
           } else {
             if (!getCookie()) continue;
             const input: InteractionResponseInput = { ...response.input, deviceId };
-            await api.respondToInteraction(response.interactionId, input);
+            await withAttemptTimeout(api.respondToInteraction(response.interactionId, input));
           }
           completed.add(response.interactionId);
           delivered.add(response.interactionId);
         } catch (error) {
-          if (isTerminalApiError(error)) completed.add(response.interactionId);
-          else failedTransiently = true;
+          if (isTerminalApiError(error)) {
+            completed.add(response.interactionId);
+            terminalErrors.set(response.interactionId, error);
+          } else {
+            failedTransiently = true;
+            failedInFlush.add(response.interactionId);
+          }
         }
       }
       if (completed.size === 0) {
@@ -269,9 +348,14 @@ export async function flushInteractionResponses(): Promise<void> {
         await writeQueue(current.filter((response) => !completed.has(response.interactionId)));
       });
       for (const interactionId of completed) {
+        const ok = delivered.has(interactionId);
+        const error = terminalErrors.get(interactionId);
         for (const listener of queuedResponseListeners) {
-          listener(interactionId, delivered.has(interactionId));
+          listener(interactionId, ok, error);
         }
+      }
+      if (getCookie()) {
+        void refreshDirectory().catch(() => {});
       }
       // Continue immediately so work enqueued during this pass cannot be stranded.
     }
@@ -303,11 +387,12 @@ interface QueuedPageAck {
 }
 
 /**
- * Reads the persisted page acknowledgement queue. Propagates storage read
- * failures while treating missing or malformed stored data as empty.
+ * Reads the persisted page acknowledgement queue. Never falls back to `null`
+ * on storage read errors (even in simulator preview mode), while treating
+ * missing or malformed stored data as empty.
  */
 async function readPageAckQueue(): Promise<QueuedPageAck[]> {
-  const value = await readSecure(PAGE_ACK_QUEUE_KEY);
+  const value = await readSecure(PAGE_ACK_QUEUE_KEY, false);
   if (!value) return [];
   let parsed: unknown;
   try {
@@ -329,10 +414,7 @@ async function writePageAckQueue(queue: QueuedPageAck[]): Promise<void> {
     await SecureStore.deleteItemAsync(PAGE_ACK_QUEUE_KEY);
     return;
   }
-  await SecureStore.setItemAsync(
-    PAGE_ACK_QUEUE_KEY,
-    JSON.stringify(queue.slice(-MAX_QUEUED_RESPONSES)),
-  );
+  await SecureStore.setItemAsync(PAGE_ACK_QUEUE_KEY, JSON.stringify(queue));
 }
 
 /** Sends queued page acknowledgements; 400/404/409 (e.g. already claimed) are final. */
@@ -343,10 +425,10 @@ async function flushPageAcks(): Promise<void> {
   for (const ack of queue) {
     try {
       if (ack.responseToken) {
-        await api.acknowledgePageWithToken(ack.pageId, ack.responseToken);
+        await withAttemptTimeout(api.acknowledgePageWithToken(ack.pageId, ack.responseToken));
       } else {
         if (!getCookie()) continue;
-        await api.acknowledgePage(ack.pageId);
+        await withAttemptTimeout(api.acknowledgePage(ack.pageId));
       }
       completed.add(ack.pageId);
     } catch (error) {
@@ -377,6 +459,9 @@ export async function submitPageAcknowledgement(ack: QueuedPageAck): Promise<voi
   await withQueueLock(async () => {
     const queue = await readPageAckQueue();
     if (queue.some((item) => item.pageId === ack.pageId)) return;
+    if (queue.length >= MAX_QUEUED_RESPONSES) {
+      throw new QueueFullError("Too many page acknowledgements are waiting to be sent.");
+    }
     queue.push(ack);
     await writePageAckQueue(queue);
   });

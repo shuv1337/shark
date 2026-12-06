@@ -1,7 +1,9 @@
 import type { InboxInteractionDto } from "@hark/contracts";
 import { useSyncExternalStore } from "react";
 import { ANSWER_LABELS } from "../components/inbox/format";
-import { ApiError, api } from "./api";
+import { api } from "./api";
+import { ApiError, isDeviceNotFoundError } from "./api-error";
+import { onDirectoryUserChange } from "./app-directory";
 import { readSecure } from "./device-storage";
 import {
   DEVICE_ID_KEY,
@@ -14,12 +16,11 @@ import {
 } from "./interactions";
 
 /**
- * Hands a request from the Inbox to the Reply sheet and remembers which
- * requests stopped waiting while the Inbox showed them (answered here,
- * answered elsewhere, expired, withdrawn), so they stay in place with what
- * happened instead of vanishing under a finger. In memory only: a relaunch
- * starts empty (the sheet then loads from the server or shows "Request
- * Unavailable").
+ * Per-user in-memory inbox cache: hands a request from the Inbox to the Reply
+ * sheet, holds unsent reply drafts, and remembers which requests stopped
+ * waiting while the Inbox showed them so rows settle in place. Scoped by user
+ * and generation so sign-out or account switches never leak or apply stale
+ * async results.
  */
 
 export interface CachedInteraction {
@@ -39,9 +40,8 @@ export type QueueReason = "offline" | "slow";
 /**
  * Why a request the Inbox shows stopped waiting: answered here, answered here
  * without a connection (the answer waits in the retry queue), answered on
- * another device (with History's word for the answer, "Approved", when the
- * server gave it), past its expiry, withdrawn by whoever asked, or gone for a
- * reason the app could not learn.
+ * another device, past its expiry, withdrawn by whoever asked (when confirmed
+ * by a terminal status), or gone/unknown.
  */
 export type RequestOutcome =
   | { kind: "answered"; answer: RequestAnswer }
@@ -57,20 +57,90 @@ export interface SettledRequest {
   outcome: RequestOutcome;
 }
 
+export interface TerminalInteractionRecord {
+  status: string;
+  response?: string | null;
+  respondingDeviceId?: string | null;
+}
+
+interface QueuedAnswerEntry {
+  interaction: InboxInteractionDto;
+  answer: RequestAnswer;
+  responseText?: string;
+  deviceId?: string;
+}
+
 const interactions = new Map<string, CachedInteraction>();
 /** Answers given here that wait in the retry queue, until it sends or drops them. */
-const queuedAnswers = new Map<
-  string,
-  { interaction: InboxInteractionDto; answer: RequestAnswer }
->();
+const queuedAnswers = new Map<string, QueuedAnswerEntry>();
+/** Metadata for the latest in-app send attempt per interaction (payload + device). */
+const attemptMeta = new Map<string, { responseText?: string; deviceId?: string }>();
+/** Known terminal interaction records returned in 409 bodies. */
+const terminalRecords = new Map<string, TerminalInteractionRecord>();
 const drafts = new Map<string, string>();
 let handled: ReadonlySet<string> = new Set();
 let settled: ReadonlyMap<string, SettledRequest> = new Map();
 const listeners = new Set<() => void>();
+const failureListeners = new Set<(error: unknown) => void>();
+
+/**
+ * Answers whose first attempt got no response within `ANSWER_WAIT_MS`: the
+ * request is still out and may yet arrive; resolves true if it did.
+ */
+const lateAttempts = new Map<string, Promise<boolean>>();
+
+/** How long a refused retry waits for a late first attempt to finish. */
+export const LATE_ATTEMPT_WAIT_MS = 30_000;
+
+let activeUserId: string | null = null;
+let cacheGeneration = 0;
 
 function notify() {
   for (const listener of listeners) listener();
 }
+
+function emitQueuedFailure(error: unknown) {
+  for (const listener of failureListeners) listener(error);
+}
+
+/** Subscribes to non-terminal queued answer failures (e.g. digest mismatch 409, unregistered device 404). */
+export function onQueuedAnswerFailure(listener: (error: unknown) => void): () => void {
+  failureListeners.add(listener);
+  return () => {
+    failureListeners.delete(listener);
+  };
+}
+
+/** Current cache generation; incremented whenever the active user changes or cache resets. */
+export function getInboxCacheGeneration(): number {
+  return cacheGeneration;
+}
+
+/**
+ * Clears every module-level inbox map/set and bumps the generation so any
+ * outstanding refresh/send/retry callbacks from an earlier session are ignored.
+ */
+export function resetInboxCache(): void {
+  cacheGeneration += 1;
+  interactions.clear();
+  queuedAnswers.clear();
+  attemptMeta.clear();
+  terminalRecords.clear();
+  drafts.clear();
+  lateAttempts.clear();
+  handled = new Set();
+  settled = new Map();
+  notify();
+}
+
+/** Switches the active user scope, resetting the cache whenever the user changes. */
+export function setInboxCacheUser(userId: string | null): void {
+  if (userId === activeUserId) return;
+  activeUserId = userId;
+  resetInboxCache();
+}
+
+onDirectoryUserChange(setInboxCacheUser);
 
 /** Called by the Inbox right before it opens the Reply sheet. */
 export function rememberInteraction(
@@ -92,115 +162,233 @@ export function cachedInteraction(id: string): CachedInteraction | null {
 export function markInteractionHandled(
   interaction: InboxInteractionDto,
   answer: RequestAnswer,
+  expectedGeneration?: number,
 ): void {
+  if (expectedGeneration !== undefined && expectedGeneration !== cacheGeneration) return;
   const { id } = interaction;
   if (handled.has(id)) return;
   handled = new Set([...handled, id]);
   settled = new Map([...settled, [id, { interaction, outcome: { kind: "answered", answer } }]]);
   interactions.delete(id);
   drafts.delete(id);
+  attemptMeta.delete(id);
   notify();
 }
 
 /**
- * Called when an answer given here got no response from the server and waits
- * in the retry queue: the row keeps its place and says it will be sent; once
- * the queue sends it (or the server refuses it) the row shows what really
- * happened (`onQueuedResponseDone` below).
+ * Called when an answer given here got no response from the server (or was
+ * queued by a notification action) and waits in the retry queue: the row keeps
+ * its place and says it will be sent; once the queue sends or refuses it, the
+ * row shows the real outcome.
  */
 export function markInteractionQueued(
   interaction: InboxInteractionDto,
   answer: RequestAnswer,
   reason: QueueReason,
+  meta?: { responseText?: string; deviceId?: string; expectedGeneration?: number },
 ): void {
+  if (meta?.expectedGeneration !== undefined && meta.expectedGeneration !== cacheGeneration) return;
   const { id } = interaction;
   if (handled.has(id)) return;
+  const recorded = attemptMeta.get(id);
   handled = new Set([...handled, id]);
   settled = new Map([
     ...settled,
     [id, { interaction, outcome: { kind: "queued", answer, reason } }],
   ]);
-  queuedAnswers.set(id, { interaction, answer });
+  queuedAnswers.set(id, {
+    interaction,
+    answer,
+    responseText: meta?.responseText ?? recorded?.responseText,
+    deviceId: meta?.deviceId ?? recorded?.deviceId,
+  });
   interactions.delete(id);
   drafts.delete(id);
   notify();
 }
 
 /** A row still on screen takes its real outcome (a queued answer resolved). */
-function resettle(request: SettledRequest): void {
+function resettle(request: SettledRequest, generation: number): void {
+  if (generation !== cacheGeneration) return;
   if (!settled.has(request.interaction.id)) return;
   settled = new Map([...settled, [request.interaction.id, request]]);
   notify();
 }
 
+function restoreButtons(interactionId: string, generation: number): void {
+  if (generation !== cacheGeneration) return;
+  handled = new Set([...handled].filter((id) => id !== interactionId));
+  settled = new Map([...settled].filter(([id]) => id !== interactionId));
+  attemptMeta.delete(interactionId);
+  notify();
+}
+
+function terminalFromError(error: unknown): TerminalInteractionRecord | null {
+  if (!(error instanceof ApiError) || !error.body) return null;
+  const raw = error.body.interaction;
+  if (typeof raw !== "object" || raw === null) {
+    if (typeof error.body.status === "string") {
+      return { status: error.body.status };
+    }
+    return null;
+  }
+  const record = raw as Record<string, unknown>;
+  if (typeof record.status !== "string") return null;
+  return {
+    status: record.status,
+    response:
+      typeof record.response === "string" || record.response === null ? record.response : undefined,
+    respondingDeviceId:
+      typeof record.respondingDeviceId === "string" || record.respondingDeviceId === null
+        ? record.respondingDeviceId
+        : undefined,
+  };
+}
+
+function statusToAnswer(status: string): RequestAnswer | null {
+  switch (status) {
+    case "approved":
+      return "approve";
+    case "denied":
+      return "deny";
+    case "yes":
+      return "yes";
+    case "no":
+      return "no";
+    case "replied":
+      return "reply";
+    default:
+      return null;
+  }
+}
+
+/** Converts a known server terminal interaction record into a `RequestOutcome`. */
+export function outcomeFromTerminal(terminal: TerminalInteractionRecord): RequestOutcome {
+  const answer = statusToAnswer(terminal.status);
+  if (answer) return { kind: "answeredElsewhere", result: ANSWER_LABELS[answer] };
+  if (terminal.status === "expired") return { kind: "expired" };
+  if (terminal.status === "canceled" || terminal.status === "withdrawn") {
+    return { kind: "withdrawn" };
+  }
+  return { kind: "gone" };
+}
+
+function terminalMatchesQueued(
+  terminal: TerminalInteractionRecord,
+  queued: QueuedAnswerEntry,
+): boolean {
+  if (statusToAnswer(terminal.status) !== queued.answer) return false;
+  if (
+    queued.deviceId &&
+    terminal.respondingDeviceId &&
+    terminal.respondingDeviceId !== queued.deviceId
+  ) {
+    return false;
+  }
+  if (queued.answer === "reply") {
+    if (queued.responseText === undefined || terminal.response === undefined) return false;
+    return terminal.response === queued.responseText;
+  }
+  return true;
+}
+
+function isDigestMismatch409(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 409 && !/terminal/i.test(error.message);
+}
+
 /**
- * The server refused a queued answer (or the queue no longer has it): if the
- * request still waits, the answer didn't count and its buttons come back; else
- * the row says how it closed (answered here or on another device, expired,
- * withdrawn).
+ * The server refused a queued answer (or the queue no longer has it):
+ * - For a non-terminal 409 (digest mismatch / changed request) or unregistered
+ *   device 404, restore buttons and surface an `answerFailure` alert instead
+ *   of failing silently.
+ * - If the request still waits, restore its buttons.
+ * - Otherwise, settle using the server's terminal record when available (never
+ *   claiming "Reply sent" from History's generic "Replied" label alone).
  */
 async function settleRefused(
-  interaction: InboxInteractionDto,
-  mayHaveArrived: RequestAnswer,
+  queued: QueuedAnswerEntry,
+  generation: number,
+  error?: unknown,
 ): Promise<void> {
+  if (generation !== cacheGeneration) return;
+  const { interaction, answer: mayHaveArrived } = queued;
+
+  if (isDigestMismatch409(error) || isDeviceNotFoundError(error)) {
+    restoreButtons(interaction.id, generation);
+    emitQueuedFailure(error);
+    return;
+  }
+
+  const terminal = terminalFromError(error);
+  if (terminal) {
+    if (terminalMatchesQueued(terminal, queued)) {
+      resettle({ interaction, outcome: { kind: "answered", answer: mayHaveArrived } }, generation);
+    } else {
+      resettle({ interaction, outcome: outcomeFromTerminal(terminal) }, generation);
+    }
+    return;
+  }
+
   const open = await api.listPendingInteractions().then(
     (result) => result.interactions,
     () => null,
   );
+  if (generation !== cacheGeneration) return;
   if (open?.some((item) => item.id === interaction.id)) {
-    handled = new Set([...handled].filter((id) => id !== interaction.id));
-    settled = new Map([...settled].filter(([id]) => id !== interaction.id));
-    notify();
+    restoreButtons(interaction.id, generation);
     return;
   }
+
   const [closed] = await outcomesOf([interaction], Date.now());
-  if (!closed) return;
-  // An earlier attempt may have reached the server after all (one that timed
-  // out, lost its response, or was out when the app was closed or killed), and
-  // the queue's retry was then refused as already answered: a request that
-  // closed with exactly this answer got this answer.
+  if (generation !== cacheGeneration || !closed) return;
+  // Never claim "Reply sent" from History's generic "Replied" label alone:
+  // History omits reply text and responding device, so two devices replying
+  // with different text cannot be distinguished without the terminal record.
   const ours =
+    mayHaveArrived !== "reply" &&
     closed.outcome.kind === "answeredElsewhere" &&
     closed.outcome.result === ANSWER_LABELS[mayHaveArrived];
-  resettle(ours ? { interaction, outcome: { kind: "answered", answer: mayHaveArrived } } : closed);
+  resettle(
+    ours ? { interaction, outcome: { kind: "answered", answer: mayHaveArrived } } : closed,
+    generation,
+  );
 }
 
-/**
- * Answers whose first attempt got no response within `ANSWER_WAIT_MS`: the
- * request is still out and may yet arrive; resolves true if it did.
- */
-const lateAttempts = new Map<string, Promise<boolean>>();
-
-/** How long a refused retry waits for a late first attempt to finish. */
-const LATE_ATTEMPT_WAIT_MS = 30_000;
-
 /** A late first attempt arrived: the answer counted, so the queued retry isn't needed. */
-function lateAttemptArrived(id: string): void {
+function lateAttemptArrived(id: string, generation: number): void {
+  if (generation !== cacheGeneration) return;
   lateAttempts.delete(id);
   void removeQueuedAnswer(id).catch(() => {});
   const queued = queuedAnswers.get(id);
   if (!queued) return;
   queuedAnswers.delete(id);
-  resettle({
-    interaction: queued.interaction,
-    outcome: { kind: "answered", answer: queued.answer },
-  });
+  resettle(
+    {
+      interaction: queued.interaction,
+      outcome: { kind: "answered", answer: queued.answer },
+    },
+    generation,
+  );
 }
 
-onQueuedResponseDone((id, delivered) => {
+onQueuedResponseDone((id, delivered, error) => {
+  const generation = cacheGeneration;
   const queued = queuedAnswers.get(id);
   if (!queued) return;
   queuedAnswers.delete(id);
   if (delivered) {
     lateAttempts.delete(id);
-    resettle({
-      interaction: queued.interaction,
-      outcome: { kind: "answered", answer: queued.answer },
-    });
+    resettle(
+      {
+        interaction: queued.interaction,
+        outcome: { kind: "answered", answer: queued.answer },
+      },
+      generation,
+    );
     return;
   }
-  // Refused (already answered, withdrawn, expired, changed). If the first
-  // attempt is still out, it may be the answer the server already has.
+  // Refused (already answered, withdrawn, expired, changed, or device missing).
+  // If the first attempt is still out, it may be the answer the server took.
   const late = lateAttempts.get(id);
   lateAttempts.delete(id);
   const arrived = late
@@ -209,35 +397,47 @@ onQueuedResponseDone((id, delivered) => {
         new Promise<boolean>((resolve) => setTimeout(() => resolve(false), LATE_ATTEMPT_WAIT_MS)),
       ])
     : Promise.resolve(false);
-  void arrived.then((yes) =>
-    yes
-      ? resettle({
+  void arrived.then((yes) => {
+    if (generation !== cacheGeneration) return;
+    if (yes) {
+      resettle(
+        {
           interaction: queued.interaction,
           outcome: { kind: "answered", answer: queued.answer },
-        })
-      : settleRefused(queued.interaction, queued.answer),
-  );
+        },
+        generation,
+      );
+    } else {
+      void settleRefused(queued, generation, error);
+    }
+  });
 });
 
 /**
  * Open requests that already have an answer waiting in the retry queue (given
- * in the app before it was closed or killed, or from a notification without a
- * connection): their rows say it will be sent instead of offering the buttons
- * again, and settle when the queue sends it. And a row that says its answer
- * waits when the queue no longer has it takes the server's real outcome, so no
- * row stays on "Will send" forever. Called with each list the Inbox loads.
+ * before the app was closed/killed or from a notification without a
+ * connection): their rows say it will be sent instead of offering buttons
+ * again, and settle when the queue finishes.
  */
-export async function showQueuedAnswers(open: readonly InboxInteractionDto[]): Promise<void> {
+export async function showQueuedAnswers(
+  open: readonly InboxInteractionDto[],
+  expectedGeneration = cacheGeneration,
+): Promise<void> {
+  if (expectedGeneration !== cacheGeneration) return;
   const byId = new Map(open.map((item) => [item.id, item]));
   let found = false;
-  const orphans: { interaction: InboxInteractionDto; answer: RequestAnswer }[] = [];
+  const orphans: QueuedAnswerEntry[] = [];
   try {
     await visitQueuedAnswers((answers) => {
+      if (expectedGeneration !== cacheGeneration) return;
       const waiting = new Set(answers.map((item) => item.interactionId));
       for (const { interactionId, input } of answers) {
         const interaction = byId.get(interactionId);
         if (!interaction || handled.has(interactionId)) continue;
-        markInteractionQueued(interaction, input.action, "slow");
+        markInteractionQueued(interaction, input.action, "slow", {
+          responseText: input.action === "reply" ? input.response : undefined,
+          expectedGeneration,
+        });
         found = true;
       }
       for (const [id, queued] of queuedAnswers) {
@@ -247,19 +447,23 @@ export async function showQueuedAnswers(open: readonly InboxInteractionDto[]): P
       }
     });
   } catch {
-    // Transient storage read error: keep current in-memory queued rows intact.
+    // Storage read error: keep current in-memory queued rows intact.
     return;
   }
+  if (expectedGeneration !== cacheGeneration) return;
   if (found) void flushInteractionResponses().catch(() => {});
-  for (const { interaction, answer } of orphans) void settleRefused(interaction, answer);
+  for (const queued of orphans) void settleRefused(queued, expectedGeneration);
 }
 
 /**
- * Requests that left the server's open list while the Inbox showed them
- * (answered on another device, expired, withdrawn): they stay in place like
- * the ones answered here, with what happened.
+ * Requests that left the server's open list while the Inbox showed them:
+ * they stay in place with what happened.
  */
-export function settleRequests(requests: readonly SettledRequest[]): void {
+export function settleRequests(
+  requests: readonly SettledRequest[],
+  expectedGeneration?: number,
+): void {
+  if (expectedGeneration !== undefined && expectedGeneration !== cacheGeneration) return;
   const fresh = requests.filter(({ interaction }) => !settled.has(interaction.id));
   if (fresh.length === 0) return;
   settled = new Map([
@@ -274,9 +478,6 @@ export function settleRequests(requests: readonly SettledRequest[]): void {
  * Inbox is out of sight, or after a pull to refresh.
  */
 export function clearSettledRequests(): void {
-  // An answer still waiting in the retry queue stays, so the person can see it
-  // hasn't been sent yet; it settles once the queue sends it or the server
-  // refuses it, and goes with the next tidy after that.
   const waiting = new Map([...settled].filter(([, request]) => request.outcome.kind === "queued"));
   if (waiting.size === settled.size) return;
   settled = waiting;
@@ -290,29 +491,38 @@ export function clearSettledRequests(): void {
 const EXPIRY_SLACK_MS = 60_000;
 
 /**
- * What happened to requests that left the server's open list: past their
- * expiry, answered (History's response feed has the answer, but not where it
- * was given), else withdrawn by whoever asked. Without the feed it can't tell
- * answered from withdrawn.
+ * What happened to requests that left the server's open list:
+ * 1. If the server gave us a terminal interaction status (e.g. via a 409 body
+ *    or explicit `knownTerminals`), use that exact status (including `withdrawn`
+ *    for `canceled`/`withdrawn`).
+ * 2. Otherwise consult History's response feed page 0 for answered items and
+ *    the expiry timestamp for expired items.
+ * 3. Never infer `withdrawn` from mere absence on page 0 (an older answer may
+ *    sit on page 2+); fall back to `gone` ("No longer waiting") instead.
  */
 export async function outcomesOf(
   vanished: readonly InboxInteractionDto[],
   now: number,
+  knownTerminals?: ReadonlyMap<string, TerminalInteractionRecord>,
 ): Promise<SettledRequest[]> {
   const expired = (item: InboxInteractionDto) =>
     Date.parse(item.expiresAt) <= now + EXPIRY_SLACK_MS;
+  const terminalFor = (id: string) => knownTerminals?.get(id) ?? terminalRecords.get(id);
+
   let answers: Map<string, string | null> | null = new Map();
-  if (vanished.some((item) => !expired(item))) {
+  if (vanished.some((item) => !terminalFor(item.id) && !expired(item))) {
     answers = await api.listActivityFeed("response", 0).then(
       (page) => new Map(page.items.map((entry) => [entry.id, entry.result])),
       () => null,
     );
   }
   return vanished.map((interaction): SettledRequest => {
+    const known = terminalFor(interaction.id);
+    if (known) return { interaction, outcome: outcomeFromTerminal(known) };
     const result = answers?.get(`response:${interaction.id}`);
     if (result) return { interaction, outcome: { kind: "answeredElsewhere", result } };
     if (expired(interaction)) return { interaction, outcome: { kind: "expired" } };
-    return { interaction, outcome: { kind: answers ? "withdrawn" : "gone" } };
+    return { interaction, outcome: { kind: "gone" } };
   });
 }
 
@@ -323,21 +533,26 @@ export async function outcomesOf(
 export const ANSWER_WAIT_MS = 10_000;
 
 /**
- * Sends an answer given in the app (the Inbox's buttons, the Reply sheet)
- * straight to the server so the person learns at once whether it counted.
- * Saved in the retry queue first so it survives the app being closed or killed
- * while the request is out; the queue leaves it alone while this attempt is in
- * flight. Resolves "sent"; "taken" when the server says the request already
- * closed; "offline" on no HTTP response; "slow" after `ANSWER_WAIT_MS`.
+ * Sends an answer given in the app straight to the server after persisting it
+ * to the retry queue first (kill survival). Resolves `"sent"`, `"taken"` when
+ * the request already closed (storing any server terminal record for
+ * `outcomesOf`), `"offline"` on no HTTP response, or `"slow"` after
+ * `ANSWER_WAIT_MS`. Rejects on registration errors (`Device not found` 404),
+ * digest mismatches (non-terminal 409), queue-full errors, or storage errors.
  */
 export async function sendAnswer(
   interaction: InboxInteractionDto,
   answer: { action: Exclude<RequestAnswer, "reply"> } | { action: "reply"; response: string },
 ): Promise<"sent" | "taken" | QueueReason> {
+  const generation = cacheGeneration;
   const deviceId = await readSecure(DEVICE_ID_KEY);
   if (!deviceId) throw new Error("This device isn’t registered with SHark.");
   const input = { ...answer, actionDigest: interaction.actionDigest };
   await saveAnswerBeforeSending(interaction.id, input);
+  attemptMeta.set(interaction.id, {
+    deviceId,
+    responseText: answer.action === "reply" ? answer.response : undefined,
+  });
   const attempt = api.respondToInteraction(interaction.id, { ...input, deviceId });
   let timer: ReturnType<typeof setTimeout> | undefined;
   const wait = new Promise<"slow">((resolve) => {
@@ -349,15 +564,22 @@ export async function sendAnswer(
       await removeQueuedAnswer(interaction.id).catch(() => {});
       return "sent";
     }
-    lateAttempts.set(
-      interaction.id,
-      attempt.then(
-        () => true,
-        () => false,
-      ),
-    );
+    if (generation === cacheGeneration) {
+      lateAttempts.set(
+        interaction.id,
+        attempt.then(
+          () => true,
+          () => false,
+        ),
+      );
+      markInteractionQueued(interaction, answer.action, "slow", {
+        deviceId,
+        responseText: answer.action === "reply" ? answer.response : undefined,
+        expectedGeneration: generation,
+      });
+    }
     attempt.then(
-      () => lateAttemptArrived(interaction.id),
+      () => lateAttemptArrived(interaction.id, generation),
       () => {},
     );
     leaveAnswerToQueue(interaction.id);
@@ -365,14 +587,30 @@ export async function sendAnswer(
   } catch (error) {
     // No HTTP response (an ApiError always has one): keep the answer.
     if (!(error instanceof ApiError)) {
+      if (generation === cacheGeneration) {
+        markInteractionQueued(interaction, answer.action, "offline", {
+          deviceId,
+          responseText: answer.action === "reply" ? answer.response : undefined,
+          expectedGeneration: generation,
+        });
+      }
       leaveAnswerToQueue(interaction.id);
       return "offline";
     }
-    // Any response settles it here; the queue must not send it again.
+    // Any HTTP response settles this attempt; the queue must not send it again.
     await removeQueuedAnswer(interaction.id).catch(() => {});
-    // 409 "already terminal" (the other 409 is a changed request, an error).
+    // Distinguish unregistered-device 404 from a closed/missing request.
+    if (isDeviceNotFoundError(error)) {
+      throw error;
+    }
     const taken = error.status === 404 || (error.status === 409 && /terminal/i.test(error.message));
-    if (taken) return "taken";
+    if (taken) {
+      const terminal = terminalFromError(error);
+      if (terminal && generation === cacheGeneration) {
+        terminalRecords.set(interaction.id, terminal);
+      }
+      return "taken";
+    }
     throw error;
   } finally {
     clearTimeout(timer);
@@ -380,12 +618,17 @@ export async function sendAnswer(
 }
 
 /**
- * Why an answer wasn't sent, in words for an alert: a request that changed
- * since it appeared (a conflict that isn't "already answered") gets a plain
- * sentence instead of the server's "Interaction action digest mismatch".
+ * Why an answer wasn't sent, in plain words for an alert:
+ * - Unregistered device (404 "Device not found")
+ * - Changed request (non-terminal 409 digest mismatch)
  */
 export function answerFailure(error: unknown): unknown {
-  if (error instanceof ApiError && error.status === 409) {
+  if (isDeviceNotFoundError(error)) {
+    return new Error(
+      "This device is no longer registered with SHark. Re-register it in Settings and try again.",
+    );
+  }
+  if (error instanceof ApiError && error.status === 409 && !/terminal/i.test(error.message)) {
     return new Error(
       "The request changed after it appeared, so your answer wasn’t sent. Check the new version and answer again.",
     );

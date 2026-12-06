@@ -13,6 +13,8 @@ export class ApiError extends Error {
      * bare 404 and no structured body, so `code` stays undefined for them.
      */
     readonly code?: string,
+    /** Parsed JSON error body when available (e.g. terminal `interaction` on 409). */
+    readonly body?: Record<string, unknown>,
   ) {
     super(message);
   }
@@ -20,10 +22,18 @@ export class ApiError extends Error {
 
 /** Builds the ApiError for a non-OK or unparsable response body. */
 export function apiErrorFromBody(status: number, body: unknown): ApiError {
-  const record = typeof body === "object" && body !== null ? (body as Record<string, unknown>) : {};
-  const message = typeof record.error === "string" ? record.error : `Request failed (${status})`;
-  const code = typeof record.code === "string" ? record.code : undefined;
-  return new ApiError(message, status, code);
+  const record =
+    typeof body === "object" && body !== null ? (body as Record<string, unknown>) : undefined;
+  const message = typeof record?.error === "string" ? record.error : `Request failed (${status})`;
+  const code = typeof record?.code === "string" ? record.code : undefined;
+  return new ApiError(message, status, code, record);
+}
+
+/** True when the server rejected the request because this device ID is not registered. */
+export function isDeviceNotFoundError(error: unknown): boolean {
+  return (
+    error instanceof ApiError && error.status === 404 && /device not found/i.test(error.message)
+  );
 }
 
 export type NotificationDetailFailure = "not_found" | "unsupported_server" | "transient";

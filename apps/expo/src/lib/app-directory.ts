@@ -41,6 +41,15 @@ let queued: { generation: number; task: Promise<Directory | null> } | null = nul
 let lastRefreshAt = 0;
 let loadsStarted = 0;
 const listeners = new Set<() => void>();
+const userChangeListeners = new Set<(userId: string | null) => void>();
+
+/** Subscribes to active user changes (`setDirectoryUser`) without creating import cycles. */
+export function onDirectoryUserChange(listener: (userId: string | null) => void): () => void {
+  userChangeListeners.add(listener);
+  return () => {
+    userChangeListeners.delete(listener);
+  };
+}
 
 interface UnreadChange {
   delta: number;
@@ -86,7 +95,12 @@ export function setDirectoryUser(userId: string | null): void {
   lastRefreshAt = 0;
   unreadChanges.clear();
   clearCachedApps();
+  for (const listener of userChangeListeners) listener(userId);
   notify();
+}
+
+export function getDirectoryGeneration(): number {
+  return scopeGeneration;
 }
 
 export function publishDirectory(directory: Directory): void {
@@ -100,7 +114,11 @@ export function publishDirectory(directory: Directory): void {
   if (changed) notify();
 }
 
-export function publishInboxCounts(counts: { unread: number; waiting: number }): void {
+export function publishInboxCounts(
+  counts: { unread: number; waiting: number },
+  expectedGeneration?: number,
+): void {
+  if (expectedGeneration !== undefined && expectedGeneration !== scopeGeneration) return;
   if (!current) return;
   const unread = unreadChanges.size > 0 ? current.unread : counts.unread;
   if (current.unread === unread && current.waiting === counts.waiting) return;

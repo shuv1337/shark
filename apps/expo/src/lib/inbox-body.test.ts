@@ -62,64 +62,71 @@ describe("linkifyBody", () => {
   });
 });
 
-describe("openExternalLink", () => {
+describe("openExternalLink, openBodyLink, and openTopLevelDestination", () => {
   const sshuvPrefix = "https://app.example.test/conversation/v1/";
   const sshuvUrl = `${sshuvPrefix}synthetic_reference_1234567890`;
 
-  it("opens http(s) links directly when confirmHttp is unset", async () => {
+  it.each([
+    ["openBodyLink", openBodyLink],
+    ["openTopLevelDestination", openTopLevelDestination],
+  ])("%s confirms http(s) links by default (cancel blocks, confirm opens)", async (_name, open) => {
     const openUrl = vi.fn(async () => undefined);
-    const confirm = vi.fn(async () => true);
-    expect(await openExternalLink("https://example.com/x", { openUrl, confirm })).toBe(true);
-    expect(openUrl).toHaveBeenCalledWith("https://example.com/x");
-    expect(confirm).not.toHaveBeenCalled();
-  });
-
-  it("confirms http(s) links when confirmHttp is enabled", async () => {
-    const openUrl = vi.fn(async () => undefined);
-    const deny = vi.fn(async () => false);
-    expect(
-      await openExternalLink(
-        "https://example.com/x",
-        { openUrl, confirm: deny },
-        { confirmHttp: true },
-      ),
-    ).toBe(false);
-    expect(deny).toHaveBeenCalledWith("https://example.com/x", "example.com");
+    const cancel = vi.fn(async () => false);
+    expect(await open("https://example.com/x", { openUrl, confirm: cancel })).toBe(false);
+    expect(cancel).toHaveBeenCalledWith("https://example.com/x", "example.com");
     expect(openUrl).not.toHaveBeenCalled();
 
     const approve = vi.fn(async () => true);
-    expect(
-      await openExternalLink(
-        "https://example.com/x",
-        { openUrl, confirm: approve },
-        { confirmHttp: true },
-      ),
-    ).toBe(true);
+    expect(await open("https://example.com/x", { openUrl, confirm: approve })).toBe(true);
+    expect(approve).toHaveBeenCalledWith("https://example.com/x", "example.com");
     expect(openUrl).toHaveBeenCalledWith("https://example.com/x");
   });
 
-  it("exempts configured SSHuv destinations from Open Link confirmation", async () => {
+  it.each([
+    ["openBodyLink", openBodyLink],
+    ["openTopLevelDestination", openTopLevelDestination],
+  ])(
+    "%s exempts validated SSHuv destinations while prompting for near-match SSHuv URLs",
+    async (_name, open) => {
+      const openUrl = vi.fn(async () => undefined);
+      const confirm = vi.fn(async () => false);
+      expect(await open(sshuvUrl, { openUrl, confirm }, { sshuvLinkPrefix: sshuvPrefix })).toBe(
+        true,
+      );
+      expect(confirm).not.toHaveBeenCalled();
+      expect(openUrl).toHaveBeenCalledWith(sshuvUrl);
+
+      for (const nearMatch of [
+        `${sshuvUrl}?extra=1`,
+        `${sshuvUrl}#frag`,
+        sshuvUrl.replace("/v1/", "/v2/"),
+        sshuvUrl.replace("app.example.test", "evil.example.test"),
+        `${sshuvPrefix}shortref`,
+      ]) {
+        confirm.mockClear();
+        openUrl.mockClear();
+        expect(
+          await open(nearMatch, { openUrl, confirm }, { sshuvLinkPrefix: sshuvPrefix }),
+          nearMatch,
+        ).toBe(false);
+        expect(confirm, nearMatch).toHaveBeenCalledTimes(1);
+        expect(openUrl, nearMatch).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it("allows explicit confirmHttp: false only when callers opt out for static app links", async () => {
     const openUrl = vi.fn(async () => undefined);
     const confirm = vi.fn(async () => false);
     expect(
       await openExternalLink(
-        sshuvUrl,
+        "https://shark.shuv.dev/docs",
         { openUrl, confirm },
-        { confirmHttp: true, sshuvLinkPrefix: sshuvPrefix },
+        { confirmHttp: false },
       ),
     ).toBe(true);
     expect(confirm).not.toHaveBeenCalled();
-    expect(openUrl).toHaveBeenCalledWith(sshuvUrl);
-
-    // Non-SSHuv URLs on another host or invalid paths still confirm.
-    expect(
-      await openExternalLink(
-        `${sshuvUrl}?extra=1`,
-        { openUrl, confirm },
-        { confirmHttp: true, sshuvLinkPrefix: sshuvPrefix },
-      ),
-    ).toBe(false);
-    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(openUrl).toHaveBeenCalledWith("https://shark.shuv.dev/docs");
   });
 
   it("drops links back into SHark or the Expo dev launcher without asking", async () => {

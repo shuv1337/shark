@@ -1,12 +1,7 @@
-import {
-  HARK_APPROVE_ACTION_ID,
-  HARK_DENY_ACTION_ID,
-  HARK_NO_ACTION_ID,
-  HARK_REPLY_ACTION_ID,
-  HARK_YES_ACTION_ID,
-  type InboxInteractionDto,
-  type InboxLiveActivityDto,
-  type InboxProjectSummaryDto,
+import type {
+  InboxInteractionDto,
+  InboxLiveActivityDto,
+  InboxProjectSummaryDto,
 } from "@hark/contracts";
 import * as Notifications from "expo-notifications";
 import {
@@ -22,7 +17,7 @@ import { LiveActivityRow } from "../../../src/components/inbox/live-activity-row
 import { ProjectRow } from "../../../src/components/inbox/project-row";
 import { type RequestAction, RequestRow } from "../../../src/components/inbox/request-row";
 import { ApiError, api } from "../../../src/lib/api";
-import { publishInboxCounts } from "../../../src/lib/app-directory";
+import { getDirectoryGeneration, publishInboxCounts } from "../../../src/lib/app-directory";
 import { API_URL, useSession } from "../../../src/lib/auth";
 import { alertFailure, haptic } from "../../../src/lib/haptics";
 import { openExternalLink } from "../../../src/lib/inbox-body";
@@ -31,10 +26,11 @@ import {
   clearSettledRequests,
   currentHandledIds,
   currentSettledRequests,
+  getInboxCacheGeneration,
   markInteractionHandled,
   markInteractionQueued,
+  onQueuedAnswerFailure,
   outcomesOf,
-  type RequestAnswer,
   type RequestOutcome,
   rememberInteraction,
   type SettledRequest,
@@ -49,8 +45,10 @@ import {
   previewActive,
   previewPending,
   previewProjects,
+  previewViewer,
 } from "../../../src/lib/inbox-preview";
 import { createFocusRefreshPolicy, createRefreshSequence } from "../../../src/lib/inbox-refresh";
+import { onInteractionActionState } from "../../../src/lib/interactions";
 import { TabRootToolbar } from "../../../src/ui/account-button";
 import { EmptyState, ErrorState, isNetworkError, LoadingState } from "../../../src/ui/empty-state";
 import { List, Row, Section } from "../../../src/ui/list";
@@ -67,14 +65,6 @@ const DOCS_URL = `${API_URL.replace(/\/$/, "")}/docs`;
  * answers until it has faded in and been on screen long enough to be seen.
  */
 const ARRIVAL_GUARD_MS = 1_000;
-/** The notification actions that answer a request, as the Inbox words them. */
-const PUSH_ANSWERS: Record<string, RequestAnswer> = {
-  [HARK_APPROVE_ACTION_ID]: "approve",
-  [HARK_DENY_ACTION_ID]: "deny",
-  [HARK_YES_ACTION_ID]: "yes",
-  [HARK_NO_ACTION_ID]: "no",
-  [HARK_REPLY_ACTION_ID]: "reply",
-};
 
 interface Summary {
   pending: InboxInteractionDto[];
@@ -113,9 +103,10 @@ function requestEntries(
  */
 export default function InboxScreen() {
   const { data: session } = useSession();
+  const userId = session?.user.id ?? (isSimulatorPreview ? previewViewer.userId : null);
   const router = useRouter();
   const navigation = useNavigation<NativeStackNavigationProp<Record<string, object | undefined>>>();
-  const ready = Boolean(session || isSimulatorPreview);
+  const ready = Boolean(userId);
   const [summary, setSummary] = useState<Summary | null>(null);
   const [loadFailure, setLoadFailure] = useState<LoadFailure | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -146,9 +137,27 @@ export default function InboxScreen() {
   const sending = useRef(new Set<string>());
   const projectInboxSupported = useRef(true);
   const refreshSequence = useRef(createRefreshSequence()).current;
+  const prevUserId = useRef(userId);
+
+  // Clear local view state whenever the active user changes or signs out.
+  useEffect(() => {
+    if (prevUserId.current === userId) return;
+    prevUserId.current = userId;
+    refreshSequence.begin();
+    summaryJson.current = "";
+    shown.current = { summary: null, order: null };
+    arrivedAt.current.clear();
+    sending.current.clear();
+    setSendingIds(new Set());
+    setSummary(null);
+    setOrder(null);
+    setLoadFailure(null);
+  }, [refreshSequence, userId]);
 
   const refresh = useCallback(async () => {
     const token = refreshSequence.begin();
+    const cacheGeneration = getInboxCacheGeneration();
+    const directoryGeneration = getDirectoryGeneration();
     let next: Summary;
     let totalUnread: number;
     if (isSimulatorPreview) {
@@ -172,9 +181,13 @@ export default function InboxScreen() {
             })
           : Promise.resolve(null),
       ]);
-      if (!refreshSequence.isCurrent(token)) return;
-      await showQueuedAnswers(interactionResult.interactions);
-      if (!refreshSequence.isCurrent(token)) return;
+      if (!refreshSequence.isCurrent(token) || cacheGeneration !== getInboxCacheGeneration()) {
+        return;
+      }
+      await showQueuedAnswers(interactionResult.interactions, cacheGeneration);
+      if (!refreshSequence.isCurrent(token) || cacheGeneration !== getInboxCacheGeneration()) {
+        return;
+      }
       next = {
         pending: interactionResult.interactions,
         active: activityResult.activities,
@@ -182,7 +195,10 @@ export default function InboxScreen() {
       };
       totalUnread = projectResult?.totalUnread ?? 0;
     }
-    publishInboxCounts({ unread: totalUnread, waiting: next.pending.length });
+    if (!refreshSequence.isCurrent(token) || cacheGeneration !== getInboxCacheGeneration()) {
+      return;
+    }
+    publishInboxCounts({ unread: totalUnread, waiting: next.pending.length }, directoryGeneration);
     setLoadFailure(null);
     const visible = !covered.current && AppState.currentState === "active";
     const atRest = pulling.current || restNext.current;
@@ -202,7 +218,9 @@ export default function InboxScreen() {
           !currentSettledRequests().has(item.id),
       );
       const outcomes = vanished.length > 0 ? await outcomesOf(vanished, Date.now()) : [];
-      if (!refreshSequence.isCurrent(token)) return;
+      if (!refreshSequence.isCurrent(token) || cacheGeneration !== getInboxCacheGeneration()) {
+        return;
+      }
       const current = shown.current;
       const known = new Set(current.summary?.pending.map((item) => item.id));
       const arrivals = next.pending
@@ -227,7 +245,7 @@ export default function InboxScreen() {
         animateListChange();
         setOrder(nextOrder);
       }
-      settleRequests(outcomes);
+      settleRequests(outcomes, cacheGeneration);
     }
     summaryJson.current = json;
     shown.current = { ...shown.current, summary: next };
@@ -235,7 +253,9 @@ export default function InboxScreen() {
   }, [refreshSequence, restOrder]);
 
   const load = useCallback(() => {
+    const generation = getInboxCacheGeneration();
     void refresh().catch((error: unknown) => {
+      if (generation !== getInboxCacheGeneration()) return;
       setLoadFailure(isNetworkError(error) ? "network" : "other");
     });
   }, [refresh]);
@@ -277,18 +297,32 @@ export default function InboxScreen() {
     };
   }, [navigation, restOrder]);
 
+  // Reflect real persistence/failure outcomes from live notification actions:
+  // never mark "Answer sent" until the queue actually delivers; if persisting
+  // fails (e.g. queue-key storage error), keep buttons intact and alert.
   useEffect(() => {
-    const subscription = Notifications.addNotificationResponseReceivedListener((response) => {
-      const answer = PUSH_ANSWERS[response.actionIdentifier];
-      const data = response.notification.request.content.data as { interactionId?: unknown };
-      if (!answer || typeof data?.interactionId !== "string") return;
-      if (answer === "reply" && !response.userText?.trim()) return;
+    const unsubscribeActions = onInteractionActionState((event) => {
       if (covered.current || AppState.currentState !== "active") return;
-      const item = shown.current.summary?.pending.find((entry) => entry.id === data.interactionId);
-      if (item) markInteractionHandled(item, answer);
+      const item = shown.current.summary?.pending.find((entry) => entry.id === event.interactionId);
+      if (!item) return;
+      if (event.kind === "queued") {
+        markInteractionQueued(item, event.input.action, "slow", {
+          responseText: event.input.action === "reply" ? event.input.response : undefined,
+        });
+      } else {
+        alertFailure("Couldn’t Send Response", answerFailure(event.error));
+      }
     });
-    return () => subscription.remove();
-  }, []);
+    const unsubscribeFailures = onQueuedAnswerFailure((error) => {
+      if (covered.current || AppState.currentState !== "active") return;
+      alertFailure("Couldn’t Send Response", answerFailure(error));
+      void refresh().catch(() => {});
+    });
+    return () => {
+      unsubscribeActions();
+      unsubscribeFailures();
+    };
+  }, [refresh]);
 
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), TICK_MS);
@@ -321,13 +355,16 @@ export default function InboxScreen() {
   }, [refreshing, restOrder]);
 
   const onRefresh = useCallback(() => {
+    const generation = getInboxCacheGeneration();
     void (async () => {
       setRefreshing(true);
       pulling.current = true;
       try {
         await refresh();
       } catch (error) {
-        if (!summaryJson.current) setLoadFailure(isNetworkError(error) ? "network" : "other");
+        if (generation === getInboxCacheGeneration() && !summaryJson.current) {
+          setLoadFailure(isNetworkError(error) ? "network" : "other");
+        }
       } finally {
         pulling.current = false;
         tidyAfterRefresh.current = true;
@@ -339,26 +376,29 @@ export default function InboxScreen() {
   const respond = useCallback(
     (item: InboxInteractionDto, action: RequestAction) => {
       if (sending.current.has(item.id) || arrivedJustNow(item.id)) return;
+      const generation = getInboxCacheGeneration();
       sending.current.add(item.id);
       setSendingIds(new Set(sending.current));
       void (async () => {
         try {
           const sent = isSimulatorPreview ? "sent" : await sendAnswer(item, { action });
+          if (generation !== getInboxCacheGeneration()) return;
           if (sent === "sent") {
             haptic.success();
-            markInteractionHandled(item, action);
+            markInteractionHandled(item, action, generation);
             AccessibilityInfo.announceForAccessibility(ANSWER_LABELS[action]);
           } else if (sent === "offline" || sent === "slow") {
             haptic.warning();
-            markInteractionQueued(item, action, sent);
+            markInteractionQueued(item, action, sent, { expectedGeneration: generation });
             AccessibilityInfo.announceForAccessibility(
               `${ANSWER_LABELS[action]}, ${sent === "offline" ? "will send when you’re back online" : "will send when the connection responds"}`,
             );
           } else {
             const [settledHere] = await outcomesOf([item], Date.now());
+            if (generation !== getInboxCacheGeneration()) return;
             haptic.warning();
             if (settledHere) {
-              settleRequests([settledHere]);
+              settleRequests([settledHere], generation);
               const { outcome } = settledHere;
               AccessibilityInfo.announceForAccessibility(
                 outcome.kind === "answeredElsewhere"
@@ -371,6 +411,7 @@ export default function InboxScreen() {
           }
           void refresh().catch(() => {});
         } catch (error) {
+          if (generation !== getInboxCacheGeneration()) return;
           alertFailure("Couldn’t Send Response", answerFailure(error));
           void refresh().catch(() => {});
         } finally {
@@ -466,7 +507,7 @@ export default function InboxScreen() {
               <EmptyState
                 actionTitle="How to Connect a Service"
                 message="Requests, progress and notifications from your agents and scripts show up here."
-                onAction={() => void openExternalLink(DOCS_URL)}
+                onAction={() => void openExternalLink(DOCS_URL, undefined, { confirmHttp: false })}
                 symbol="tray"
                 title="Your Inbox Is Empty"
               />
