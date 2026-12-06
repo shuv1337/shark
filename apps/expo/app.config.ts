@@ -5,7 +5,6 @@ const SHARK_EAS_PROJECT_ID = "af59c084-62af-40bd-b679-2d05bafa4746";
 export default ({ config: _config }: ConfigContext): ExpoConfig => {
   const configuredEasProjectId = process.env.EAS_PROJECT_ID?.trim();
   const appleTeamId = process.env.APPLE_TEAM_ID?.trim();
-  const supportsTablet = process.env.SHARK_IPAD === "1";
   if (configuredEasProjectId && configuredEasProjectId !== SHARK_EAS_PROJECT_ID) {
     throw new Error("EAS_PROJECT_ID must match SHark's operator-owned Expo project.");
   }
@@ -30,7 +29,7 @@ export default ({ config: _config }: ConfigContext): ExpoConfig => {
       ...(appleTeamId ? { appleTeamId } : {}),
       usesAppleSignIn: true,
       icon: "./assets/icon.png",
-      supportsTablet,
+      supportsTablet: true,
       // Communication Notifications + SiriKit. EAS capability sync manages
       // aps-environment; signed artifacts remain the source of truth.
       entitlements: {
@@ -40,16 +39,12 @@ export default ({ config: _config }: ConfigContext): ExpoConfig => {
       infoPlist: {
         ITSAppUsesNonExemptEncryption: false,
         NSUserActivityTypes: ["INSendMessageIntent"],
-        ...(supportsTablet
-          ? {
-              "UISupportedInterfaceOrientations~ipad": [
-                "UIInterfaceOrientationPortrait",
-                "UIInterfaceOrientationPortraitUpsideDown",
-                "UIInterfaceOrientationLandscapeLeft",
-                "UIInterfaceOrientationLandscapeRight",
-              ],
-            }
-          : {}),
+        "UISupportedInterfaceOrientations~ipad": [
+          "UIInterfaceOrientationPortrait",
+          "UIInterfaceOrientationPortraitUpsideDown",
+          "UIInterfaceOrientationLandscapeLeft",
+          "UIInterfaceOrientationLandscapeRight",
+        ],
       },
     },
     plugins: [

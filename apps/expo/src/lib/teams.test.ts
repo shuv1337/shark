@@ -1,20 +1,22 @@
 import type { AppDto, OncallPageDto } from "@hark/contracts";
 import { describe, expect, it } from "vitest";
 import { ApiError } from "./api-error";
+import { formatUpcoming } from "./dates";
 import {
+  classifyPageActionConflict,
   currentShift,
   escalationLabel,
-  formatHandoff,
+  escalationPolicySummary,
   groupAppsByTeam,
   isUnsupportedRoute,
   joinCodeFromUrl,
-  onCallSummary,
   oncallTeamFromUrl,
   pagePushData,
   pagesNeedingResponse,
   pagesNeedYouLabel,
   seatsLabel,
   teamInvitePreviewCode,
+  unbroken,
 } from "./teams";
 
 function app(id: string, team?: { id: string; name: string }): AppDto {
@@ -61,6 +63,7 @@ describe("seats", () => {
     expect(seatsLabel({ used: 3, available: 5, billable: 2 })).toBe("3 of 5 seats");
     expect(seatsLabel({ used: 1, available: 1, billable: 0 })).toBe("1 of 1 seat");
     expect(seatsLabel({ used: 7, available: null, billable: 6 })).toBe("7 seats");
+    expect(seatsLabel({ used: 1, available: null, billable: 0 })).toBe("1 seat");
   });
 });
 
@@ -77,16 +80,18 @@ describe("on-call formatting", () => {
   const now = new Date(2026, 9, 8, 13, 0).getTime();
 
   it("formats handoffs relative to today", () => {
-    expect(formatHandoff(new Date(2026, 9, 8, 17, 30).toISOString(), now, "en-US")).toBe("5:30 PM");
-    expect(formatHandoff(new Date(2026, 9, 12, 9, 0).toISOString(), now, "en-US")).toBe(
-      "Mon 9:00 AM",
+    expect(formatUpcoming(new Date(2026, 9, 8, 17, 30).toISOString(), now, "en-US")).toBe(
+      "5:30 PM",
     );
-    expect(formatHandoff(new Date(2026, 9, 20, 9, 0).toISOString(), now, "en-US")).toBe(
-      "Oct 20, 9:00 AM",
+    expect(formatUpcoming(new Date(2026, 9, 12, 9, 0).toISOString(), now, "en-US")).toBe(
+      "Mon at 9:00 AM",
+    );
+    expect(formatUpcoming(new Date(2026, 9, 20, 9, 0).toISOString(), now, "en-US")).toBe(
+      "Oct 20 at 9:00 AM",
     );
   });
 
-  it("finds the current shift and summarizes it", () => {
+  it("finds the current shift", () => {
     const person = { userId: "u", name: "Ryan", image: null };
     const shifts = [
       {
@@ -106,8 +111,6 @@ describe("on-call formatting", () => {
     ];
     const shift = currentShift(shifts, now);
     expect(shift?.groupName).toBe("Platform");
-    if (!shift) throw new Error("expected a shift");
-    expect(onCallSummary(shift, now, "en-US")).toBe("On call for Platform until Mon 9:00 AM");
     expect(currentShift(shifts, new Date(2026, 9, 14).getTime())).toBeNull();
   });
 
@@ -123,7 +126,7 @@ describe("on-call formatting", () => {
     expect(pagesNeedYouLabel(2)).toBe("2 pages need you");
   });
 
-  it("describes escalation state", () => {
+  it("describes escalation state and policies", () => {
     const base = {
       status: "triggered" as const,
       escalationStep: 0,
@@ -145,6 +148,54 @@ describe("on-call formatting", () => {
         now,
       ),
     ).toBe("Acknowledged by Maya");
+
+    expect(
+      escalationPolicySummary({
+        escalation: [
+          { afterMinutes: 5, target: "next" },
+          { afterMinutes: 10, target: "group" },
+        ],
+      }),
+    ).toBe("On call → 5 min → Next in rotation → 10 min → Everyone in the group");
+    expect(escalationPolicySummary({ escalation: [] })).toBe("On call");
+    expect(unbroken("Priya Shah")).toBe("Priya\u00A0Shah");
+  });
+
+  it("classifies 409 page conflicts without misreporting still-triggered escalation errors", () => {
+    const maya = { userId: "user_maya", name: "Maya", image: null };
+    const self = { userId: "user_self", name: "Self", image: null };
+
+    expect(
+      classifyPageActionConflict(
+        { status: "triggered", acknowledgedBy: null, resolvedBy: null },
+        self.userId,
+      ),
+    ).toEqual({ kind: "still_triggered" });
+    expect(classifyPageActionConflict(null, self.userId)).toEqual({ kind: "still_triggered" });
+    expect(
+      classifyPageActionConflict(
+        { status: "acknowledged", acknowledgedBy: self, resolvedBy: null },
+        self.userId,
+      ),
+    ).toEqual({ kind: "handled_by_self" });
+    expect(
+      classifyPageActionConflict(
+        { status: "resolved", acknowledgedBy: maya, resolvedBy: self },
+        self.userId,
+      ),
+    ).toEqual({ kind: "handled_by_self" });
+    expect(
+      classifyPageActionConflict(
+        { status: "acknowledged", acknowledgedBy: maya, resolvedBy: null },
+        self.userId,
+      ),
+    ).toEqual({ kind: "acknowledged", who: "Maya" });
+    expect(
+      classifyPageActionConflict(
+        { status: "resolved", acknowledgedBy: null, resolvedBy: maya },
+        self.userId,
+      ),
+    ).toEqual({ kind: "resolved", who: "Maya" });
   });
 });
 

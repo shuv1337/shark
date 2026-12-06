@@ -160,7 +160,8 @@ export function getDirectoryGeneration(): number {
   return scopeGeneration;
 }
 
-export function publishDirectory(directory: Directory): void {
+export function publishDirectory(directory: Directory, expectedGeneration?: number): boolean {
+  if (expectedGeneration !== undefined && expectedGeneration !== scopeGeneration) return false;
   const json = JSON.stringify(directory);
   const changed = json !== currentJson || failed;
   failed = false;
@@ -169,6 +170,7 @@ export function publishDirectory(directory: Directory): void {
     currentJson = json;
   }
   if (changed) notify();
+  return true;
 }
 
 /**

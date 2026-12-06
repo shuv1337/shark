@@ -92,6 +92,7 @@ export const WebBarItems = memo(function WebBarItems({
   const directory = useDirectory();
   const apps = orderedApps(directory);
   const groups = groupAppsByTeam(directory?.apps ?? [], directory?.teams ?? []);
+  const teamGroupsWithApps = groups.teams.filter((group) => group.apps.length > 0);
   const switchTo = (id: string) => {
     if (app && id !== app.id) openWebApp(id);
   };
@@ -139,18 +140,23 @@ export const WebBarItems = memo(function WebBarItems({
               icon="square.grid.2x2"
               title="Switch App"
             >
-              <Stack.Toolbar.Menu inline title={groups.teams.length > 0 ? "Yours" : undefined}>
-                {groups.personal.map((item) => (
-                  <Stack.Toolbar.MenuAction
-                    isOn={item.id === app.id}
-                    key={item.id}
-                    onPress={() => switchTo(item.id)}
-                  >
-                    {item.name}
-                  </Stack.Toolbar.MenuAction>
-                ))}
-              </Stack.Toolbar.Menu>
-              {groups.teams.map((group) => (
+              {groups.personal.length > 0 ? (
+                <Stack.Toolbar.Menu
+                  inline
+                  title={teamGroupsWithApps.length > 0 ? "Yours" : undefined}
+                >
+                  {groups.personal.map((item) => (
+                    <Stack.Toolbar.MenuAction
+                      isOn={item.id === app.id}
+                      key={item.id}
+                      onPress={() => switchTo(item.id)}
+                    >
+                      {item.name}
+                    </Stack.Toolbar.MenuAction>
+                  ))}
+                </Stack.Toolbar.Menu>
+              ) : null}
+              {teamGroupsWithApps.map((group) => (
                 <Stack.Toolbar.Menu inline key={group.team.id} title={group.team.name}>
                   {group.apps.map((item) => (
                     <Stack.Toolbar.MenuAction

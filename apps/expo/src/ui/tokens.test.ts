@@ -88,7 +88,7 @@ describe("Liquid Glass design tokens", () => {
     });
   });
 
-  it("keeps primary labels, footnote timestamps, and accent text at >= 4.5:1 contrast in light and dark", () => {
+  it("keeps primary labels, footnote timestamps, and accent text at >= 4.5:1 contrast in light, dark, and Increase Contrast", () => {
     for (const active of [lightPalette, darkPalette]) {
       expect(contrastRatio(active.label, active.background)).toBeGreaterThanOrEqual(4.5);
       expect(contrastRatio(active.secondaryLabel, active.background)).toBeGreaterThanOrEqual(4.5);
@@ -99,6 +99,31 @@ describe("Liquid Glass design tokens", () => {
       expect(contrastRatio(active.danger, active.cell)).toBeGreaterThanOrEqual(4.5);
       expect(contrastRatio(active.danger, active.background)).toBeGreaterThanOrEqual(4.5);
       expect(contrastRatio(active.onAccent, active.accent)).toBeGreaterThanOrEqual(4.5);
+    }
+
+    const dynamic = colors as unknown as Record<
+      keyof typeof lightPalette,
+      { highContrastLight: string; highContrastDark: string }
+    >;
+    for (const variant of ["highContrastLight", "highContrastDark"] as const) {
+      expect(
+        contrastRatio(dynamic.label[variant], dynamic.background[variant]),
+      ).toBeGreaterThanOrEqual(7);
+      expect(
+        contrastRatio(dynamic.secondaryLabel[variant], dynamic.background[variant]),
+      ).toBeGreaterThanOrEqual(4.5);
+      expect(
+        contrastRatio(dynamic.tertiaryLabel[variant], dynamic.cell[variant]),
+      ).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(dynamic.accent[variant], dynamic.cell[variant])).toBeGreaterThanOrEqual(
+        4.5,
+      );
+      expect(contrastRatio(dynamic.danger[variant], dynamic.cell[variant])).toBeGreaterThanOrEqual(
+        4.5,
+      );
+      expect(
+        contrastRatio(dynamic.onAccent[variant], dynamic.accent[variant]),
+      ).toBeGreaterThanOrEqual(4.5);
     }
   });
 

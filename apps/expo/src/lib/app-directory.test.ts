@@ -36,6 +36,7 @@ import {
   clearDirectoryForSignOut,
   evictAppFromDirectory,
   getDirectoryGeneration,
+  publishDirectory,
   publishInboxCounts,
   refreshDirectory,
   setDirectoryUser,
@@ -249,5 +250,20 @@ describe("app-directory user scoping", () => {
     const secondResult = await refreshDirectory();
     expect(secondResult?.apps.map((a) => a.id)).toEqual(["app_evicted", "app_kept"]);
     expect(cachedApp("app_evicted")?.name).toBe("Evicted App");
+  });
+
+  it("drops stale publishDirectory writes from a previous user generation", () => {
+    setDirectoryUser("user_a");
+    const genA = getDirectoryGeneration();
+
+    setDirectoryUser("user_b");
+    const genB = getDirectoryGeneration();
+
+    expect(
+      publishDirectory({ apps: [], teams: [], oncall: null, unread: 0, waiting: 0 }, genA),
+    ).toBe(false);
+    expect(
+      publishDirectory({ apps: [], teams: [], oncall: null, unread: 0, waiting: 0 }, genB),
+    ).toBe(true);
   });
 });

@@ -1,21 +1,18 @@
 import type { OncallGroupDto, OncallPageDto } from "@hark/contracts";
 import * as Device from "expo-device";
-import { Redirect, Stack, useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
-import { StatusBar } from "expo-status-bar";
-import { SymbolView } from "expo-symbols";
-import { useCallback, useEffect, useState } from "react";
-import {
-  ActivityIndicator,
-  Pressable,
-  RefreshControl,
-  ScrollView,
-  StyleSheet,
-  Text,
-  View,
-} from "react-native";
-import { PersonAvatar, SectionLabel, ui } from "../../../src/components/screen-parts";
+import { Stack, useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { StyleSheet, View } from "react-native";
+import { OncallStatusRow, oncallStatus } from "../../../src/components/teams/oncall-status";
+import { PageRow, sortPages } from "../../../src/components/teams/page-row";
 import { api, type OncallMeDto } from "../../../src/lib/api";
+import {
+  getDirectoryGeneration,
+  refreshDirectory,
+  useDirectory,
+} from "../../../src/lib/app-directory";
 import { useSession } from "../../../src/lib/auth";
+import { formatHandoffClock, formatUpcoming } from "../../../src/lib/dates";
 import {
   previewOncallGroups,
   previewOncallMe,
@@ -23,323 +20,356 @@ import {
   previewTeams,
   previewViewer,
 } from "../../../src/lib/inbox-preview";
-import {
-  currentShift,
-  formatHandoff,
-  isUnsupportedRoute,
-  onPageClaimed,
-  pageStatusLabel,
-  timeAgo,
-} from "../../../src/lib/teams";
-import { colors, fonts, tightTracking } from "../../../src/lib/theme";
+import { escalationPolicySummary, isUnsupportedRoute, onPageClaimed } from "../../../src/lib/teams";
+import { spoken } from "../../../src/ui/a11y";
+import { Avatar } from "../../../src/ui/avatar";
+import { EmptyState, ErrorState, isNetworkError, LoadingState } from "../../../src/ui/empty-state";
+import { Cell, List, Row, Section, useStackedRows, useTextMeasure } from "../../../src/ui/list";
+import { Text } from "../../../src/ui/text";
+import { space } from "../../../src/ui/tokens";
 
+const simulatorPreview = __DEV__ && !Device.isDevice;
+/** Relative times and "until" lines move on once a minute. */
+const TICK_MS = 60_000;
+const TEAM_AVATAR = 36;
+const SHIFT_AVATAR = 22;
+
+type LoadFailure = "network" | "other";
+
+/**
+ * On Call, pushed from Teams: your status and open pages, then either a team's
+ * rotations (`?team=`) or your own shortcuts to every team's rotations and
+ * your next shifts. Every load guards against stale or cross-account results.
+ */
 export default function OncallScreen() {
-  const { data: session, isPending } = useSession();
+  const { data: session } = useSession();
   const router = useRouter();
-  const params = useLocalSearchParams<{ team?: string }>();
+  const directory = useDirectory();
+  const params = useLocalSearchParams<{ team?: string; name?: string }>();
   const teamId = typeof params.team === "string" && params.team ? params.team : null;
-  const simulatorPreview = __DEV__ && !Device.isDevice;
+  const paramTeamName = typeof params.name === "string" && params.name ? params.name : null;
   const viewerId = simulatorPreview ? previewViewer.userId : session?.user.id;
   const [me, setMe] = useState<OncallMeDto | null>(null);
-  const [teamName, setTeamName] = useState<string | null>(null);
+  const [teamName, setTeamName] = useState<string | null>(paramTeamName);
   const [groups, setGroups] = useState<OncallGroupDto[] | null>(null);
   const [teamPages, setTeamPages] = useState<OncallPageDto[] | null>(null);
   const [unsupported, setUnsupported] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [failure, setFailure] = useState<LoadFailure | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
+
+  const mounted = useRef(true);
+  const loadSeq = useRef(0);
+  const currentTeamIdRef = useRef<string | null>(teamId);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (currentTeamIdRef.current !== teamId) {
+      currentTeamIdRef.current = teamId;
+      loadSeq.current += 1;
+      setTeamName(paramTeamName);
+      setGroups(null);
+      setTeamPages(null);
+      setFailure(null);
+    }
+  }, [paramTeamName, teamId]);
 
   const load = useCallback(async () => {
+    const seq = ++loadSeq.current;
+    const generation = getDirectoryGeneration();
+    const targetTeamId = teamId;
+    const isCurrent = () =>
+      mounted.current &&
+      seq === loadSeq.current &&
+      generation === getDirectoryGeneration() &&
+      currentTeamIdRef.current === targetTeamId;
+
     if (simulatorPreview) {
+      if (!isCurrent()) return;
       setMe(previewOncallMe);
-      if (teamId) {
-        setTeamName(previewTeams.find((team) => team.id === teamId)?.name ?? null);
-        setGroups(previewOncallGroups.filter((group) => group.teamId === teamId));
-        setTeamPages(previewPages.filter((page) => page.teamId === teamId));
+      if (targetTeamId) {
+        setTeamName(previewTeams.find((team) => team.id === targetTeamId)?.name ?? null);
+        setGroups(previewOncallGroups.filter((group) => group.teamId === targetTeamId));
+        setTeamPages(previewPages.filter((page) => page.teamId === targetTeamId));
+      } else {
+        setTeamName(null);
+        setGroups(null);
+        setTeamPages(null);
       }
+      setFailure(null);
       return;
     }
     try {
       const [mine, team, groupResult, pageResult] = await Promise.all([
         api.getMyOncall(),
-        teamId ? api.getTeam(teamId).catch(() => null) : null,
-        teamId ? api.listOncallGroups(teamId).catch(() => null) : null,
-        teamId ? api.listTeamPages(teamId, { status: "open" }).catch(() => null) : null,
+        targetTeamId ? api.getTeam(targetTeamId).catch(() => null) : null,
+        targetTeamId ? api.listOncallGroups(targetTeamId).catch(() => null) : null,
+        targetTeamId ? api.listTeamPages(targetTeamId, { status: "open" }).catch(() => null) : null,
       ]);
+      if (!isCurrent()) return;
       setMe(mine);
-      setTeamName(team?.team.name ?? null);
+      if (team) setTeamName(team.team.name);
+      else if (!targetTeamId) setTeamName(null);
       setGroups(groupResult?.groups ?? null);
       setTeamPages(pageResult?.pages ?? null);
-      setError(null);
+      setUnsupported(false);
+      setFailure(null);
     } catch (cause) {
+      if (!isCurrent()) return;
       if (isUnsupportedRoute(cause)) setUnsupported(true);
-      else setError(cause instanceof Error ? cause.message : "Couldn’t load on-call.");
+      else setFailure(isNetworkError(cause) ? "network" : "other");
     }
-  }, [simulatorPreview, teamId]);
+  }, [teamId]);
+
+  /**
+   * Reloads this screen together with the app directory, so the Teams badge,
+   * pages accessory, and these lists always agree.
+   */
+  const reload = useCallback(
+    () => Promise.all([load(), refreshDirectory().catch(() => {})]),
+    [load],
+  );
 
   useFocusEffect(
     useCallback(() => {
-      void load();
-    }, [load]),
+      void reload();
+    }, [reload]),
   );
 
-  useEffect(() => onPageClaimed(() => void load()), [load]);
+  // Someone else claimed a page.
+  useEffect(() => onPageClaimed(() => void reload()), [reload]);
 
-  if (!isPending && !session && !simulatorPreview) return <Redirect href="/" />;
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), TICK_MS);
+    return () => clearInterval(timer);
+  }, []);
 
   const onRefresh = async () => {
     setRefreshing(true);
-    await load();
-    setRefreshing(false);
+    await reload();
+    if (mounted.current) setRefreshing(false);
   };
 
-  const now = Date.now();
-  const shift = me ? currentShift(me.shifts, now) : null;
-  const upcoming = me?.shifts.filter((item) => Date.parse(item.startsAt) > now) ?? [];
-  const pages = (teamPages ?? me?.pages ?? []).filter((page) => page.status !== "resolved");
+  const status = oncallStatus(me, now);
+  const upcoming = useMemo(
+    () => (me?.shifts ?? []).filter((item) => Date.parse(item.startsAt) > now),
+    [me, now],
+  );
+  const pages = useMemo(
+    () => sortPages((teamPages ?? me?.pages ?? []).filter((page) => page.status !== "resolved")),
+    [me, teamPages],
+  );
+  const rotationTeams = (directory?.teams ?? []).filter((team) => team.oncallGroupCount > 0);
+  const title = teamId ? (teamName ? `${teamName} On Call` : "On Call") : "On Call";
 
   return (
-    <View style={ui.container}>
-      <StatusBar style="auto" />
-      <Stack.Screen options={{ title: teamName ? `${teamName} on call` : "On Call" }} />
-      {unsupported ? (
-        <ScrollView contentInsetAdjustmentBehavior="automatic">
-          <Text style={[ui.message, { paddingHorizontal: 24 }]}>
-            This SHark server doesn’t support on-call yet.
-          </Text>
-        </ScrollView>
-      ) : !me ? (
-        error ? (
-          <ScrollView contentInsetAdjustmentBehavior="automatic">
-            <Text style={[ui.message, { paddingHorizontal: 24 }]}>{error}</Text>
-          </ScrollView>
-        ) : (
-          <ActivityIndicator color={colors.accent} style={ui.loading} />
-        )
-      ) : (
-        <ScrollView
-          contentContainerStyle={ui.scroll}
-          contentInsetAdjustmentBehavior="automatic"
-          refreshControl={
-            <RefreshControl
-              onRefresh={() => void onRefresh()}
-              refreshing={refreshing}
-              tintColor={colors.accent}
+    <>
+      <Stack.Screen options={{ title }} />
+      <List onRefresh={me || failure ? () => void onRefresh() : undefined} refreshing={refreshing}>
+        {unsupported ? (
+          <EmptyState
+            message="This SHark server doesn’t support on-call yet."
+            symbol="bell.slash"
+            title="On Call Isn’t Available"
+          />
+        ) : !me ? (
+          failure ? (
+            <ErrorState
+              network={failure === "network"}
+              onRetry={() => {
+                setFailure(null);
+                void reload();
+              }}
+              title="Couldn’t Load On Call"
             />
-          }
-        >
-          <View
-            accessibilityLabel={
-              shift
-                ? `You’re on call for ${shift.groupName} until ${formatHandoff(shift.endsAt, now)}`
-                : "You’re not on call right now"
-            }
-            accessible
-            style={[styles.status, shift && styles.statusOn]}
-          >
-            <View style={[styles.statusDot, shift && styles.statusDotOn]} />
-            <View style={ui.rowCopy}>
-              <Text style={styles.statusTitle}>
-                {shift ? "You’re on call" : "You’re not on call"}
-              </Text>
-              <Text style={ui.muted}>
-                {shift
-                  ? `${shift.groupName} · ${shift.teamName} · until ${formatHandoff(shift.endsAt, now)}`
-                  : upcoming[0]
-                    ? `Next: ${upcoming[0].groupName} from ${formatHandoff(upcoming[0].startsAt, now)}`
-                    : "No shifts scheduled for you."}
-              </Text>
-            </View>
-          </View>
-
-          <SectionLabel detail={pages.length > 0 ? `${pages.length} open` : undefined}>
-            {teamId ? "Open pages" : "Your pages"}
-          </SectionLabel>
-          {pages.length === 0 ? (
-            <Text style={[ui.muted, { paddingBottom: 4 }]}>All quiet. No open pages.</Text>
           ) : (
-            pages.map((page, index) => (
-              <PageRow
-                key={page.id}
-                last={index === pages.length - 1}
-                onPress={() => router.push({ pathname: "/pages/[id]", params: { id: page.id } })}
-                page={page}
-              />
-            ))
-          )}
+            <LoadingState />
+          )
+        ) : (
+          <>
+            <Section footer={pages.length === 0 ? "All quiet. No open pages." : undefined}>
+              <OncallStatusRow status={status} tinted />
+            </Section>
 
-          {groups && groups.length > 0 ? (
-            <>
-              <SectionLabel>Rotations</SectionLabel>
-              {groups.map((group, index) => (
-                <View
-                  key={group.id}
-                  style={[
-                    ui.row,
-                    { alignItems: "flex-start", paddingVertical: 14 },
-                    index === groups.length - 1 && ui.lastRow,
-                  ]}
-                >
-                  <View style={[ui.rowCopy, { gap: 8 }]}>
-                    <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
-                      <Text style={ui.rowLabel}>{group.name}</Text>
-                      <Text style={ui.rowTrailing}>
-                        {group.rotation.period === "weekly" ? "Weekly" : "Daily"} ·{" "}
-                        {group.rotation.handoffAt}
-                      </Text>
-                    </View>
-                    {group.upcoming.slice(0, 4).map((item, shiftIndex) => {
-                      const live = shiftIndex === 0 && group.current !== null;
-                      const you = item.person.userId === viewerId;
-                      return (
-                        <View
-                          accessibilityLabel={`${live ? "Now" : formatHandoff(item.startsAt, now)}: ${you ? "you" : item.person.name}${item.override ? ", covering" : ""}`}
-                          accessible
-                          key={`${item.startsAt}-${item.person.userId}`}
-                          style={styles.shiftLine}
-                        >
-                          <PersonAvatar
-                            image={item.person.image}
-                            name={item.person.name}
-                            size={22}
-                          />
-                          <Text
-                            numberOfLines={1}
-                            style={[styles.shiftName, live && styles.shiftNameLive]}
-                          >
-                            {you ? "You" : item.person.name}
-                            {item.override ? " (cover)" : ""}
-                          </Text>
-                          <Text style={ui.rowTrailing}>
-                            {live
-                              ? `Now – ${formatHandoff(item.endsAt, now)}`
-                              : formatHandoff(item.startsAt, now)}
-                          </Text>
-                        </View>
-                      );
-                    })}
-                  </View>
-                </View>
-              ))}
-            </>
-          ) : null}
+            {pages.length > 0 ? (
+              <Section detail={String(pages.length)} prominent title="Open Pages">
+                {pages.map((page) => (
+                  <PageRow key={page.id} now={now} page={page} />
+                ))}
+              </Section>
+            ) : null}
 
-          {!teamId && upcoming.length > 0 ? (
-            <>
-              <SectionLabel>Your next shifts</SectionLabel>
-              {upcoming.map((item, index) => (
-                <View
-                  key={`${item.groupId}-${item.startsAt}`}
-                  style={[ui.row, index === upcoming.length - 1 && ui.lastRow]}
-                >
-                  <View style={ui.rowCopy}>
-                    <Text style={ui.rowLabel}>{item.groupName}</Text>
-                    <Text style={ui.rowValue}>{item.teamName}</Text>
-                  </View>
-                  <Text style={ui.rowTrailing}>
-                    {formatHandoff(item.startsAt, now)} – {formatHandoff(item.endsAt, now)}
-                  </Text>
-                </View>
-              ))}
-            </>
-          ) : null}
-        </ScrollView>
-      )}
-    </View>
+            {teamId && groups && groups.length > 0 ? (
+              <Section prominent title="Rotations">
+                {groups.map((group) => (
+                  <RotationRow group={group} key={group.id} now={now} viewerId={viewerId} />
+                ))}
+              </Section>
+            ) : null}
+
+            {!teamId && rotationTeams.length > 0 ? (
+              <Section prominent title="Team Rotations">
+                {rotationTeams.map((team) => (
+                  <Row
+                    accessibilityHint="Shows the team’s rotations and open pages"
+                    chevron
+                    key={team.id}
+                    leading={<Avatar name={team.name} size={TEAM_AVATAR} />}
+                    leadingWidth={TEAM_AVATAR}
+                    onPress={() =>
+                      router.push({
+                        pathname: "/oncall",
+                        params: { team: team.id, name: team.name },
+                      })
+                    }
+                    subtitle={
+                      team.oncallGroupCount === 1
+                        ? "1 on-call group"
+                        : `${team.oncallGroupCount} on-call groups`
+                    }
+                    title={team.name}
+                  />
+                ))}
+              </Section>
+            ) : null}
+
+            {!teamId && upcoming.length > 0 ? (
+              <Section prominent title="Your Next Shifts">
+                {upcoming.map((item) => (
+                  <Row
+                    key={`${item.groupId}-${item.startsAt}`}
+                    subtitle={`${item.teamName}\n${formatUpcoming(item.startsAt, now)} – ${formatUpcoming(item.endsAt, now)}`}
+                    title={item.groupName}
+                  />
+                ))}
+              </Section>
+            ) : null}
+          </>
+        )}
+      </List>
+    </>
   );
 }
 
-function PageRow({
-  page,
-  last,
-  onPress,
+/**
+ * One on-call group of a team: name and handoff, its escalation policy, and
+ * the next four shifts with who covers them.
+ */
+function RotationRow({
+  group,
+  now,
+  viewerId,
 }: {
-  page: OncallPageDto;
-  last: boolean;
-  onPress: () => void;
+  group: OncallGroupDto;
+  now: number;
+  viewerId: string | undefined;
 }) {
-  const open = page.status === "triggered";
+  const stacked = useStackedRows();
+  const measure = useTextMeasure();
+  // The handoff on this device's clock, like the shifts under it.
+  const handoff = formatHandoffClock(group.rotation.handoffAt, group.rotation.timezone, now);
+  const schedule = `${group.rotation.period === "weekly" ? "Weekly" : "Daily"} · ${handoff}`;
+  const chain = escalationPolicySummary(group);
+  // Keep each arrow attached to the step before it so wrapped lines never start with "→".
+  const flow = chain.replace(/ →/g, "\u00A0→");
   return (
-    <Pressable
-      accessibilityHint="Opens the page"
-      accessibilityLabel={`${page.title}, ${pageStatusLabel(page)}, ${page.groupName}, ${timeAgo(page.createdAt)}`}
-      accessibilityRole="button"
-      onPress={onPress}
-      style={({ pressed }) => [ui.row, last && ui.lastRow, pressed && ui.rowPressed]}
-    >
-      <View style={[styles.pageDot, open ? styles.pageDotOpen : styles.pageDotAck]} />
-      <View style={ui.rowCopy}>
-        <Text numberOfLines={1} style={ui.rowLabel}>
-          {page.title}
-        </Text>
-        <Text numberOfLines={1} style={ui.rowValue}>
-          {page.groupName} · {timeAgo(page.createdAt)} ·{" "}
-          {open
-            ? "Needs a responder"
-            : `${pageStatusLabel(page)}${page.acknowledgedBy ? ` by ${page.acknowledgedBy.name}` : ""}`}
+    <Cell style={styles.rotation}>
+      <View
+        accessibilityLabel={spoken(group.name, schedule, chain)}
+        accessible
+        style={styles.rotationCopy}
+      >
+        <View style={[styles.rotationHeader, stacked && styles.stacked]}>
+          <Text style={styles.flex} variant="body" weight="600">
+            {group.name}
+          </Text>
+          <Text color="secondaryLabel" tabular variant="subheadline">
+            {schedule}
+          </Text>
+        </View>
+        <Text color="secondaryLabel" style={measure} variant="subheadline">
+          {flow}
         </Text>
       </View>
-      <SymbolView name="chevron.right" size={12} tintColor={colors.soft} />
-    </Pressable>
+      {group.upcoming.slice(0, 4).map((item, index) => {
+        const live = index === 0 && group.current !== null;
+        const you = item.person.userId === viewerId;
+        const name = `${you ? "You" : item.person.name}${item.override ? " (cover)" : ""}`;
+        const when = live
+          ? `Now – ${formatUpcoming(item.endsAt, now)}`
+          : formatUpcoming(item.startsAt, now);
+        return (
+          <View
+            accessibilityLabel={`${when}: ${you ? "you" : item.person.name}${item.override ? ", covering" : ""}`}
+            accessible
+            key={`${item.startsAt}-${item.person.userId}`}
+            style={[styles.shift, stacked && styles.stacked]}
+          >
+            <View style={styles.shiftPerson}>
+              <Avatar image={item.person.image} name={item.person.name} size={SHIFT_AVATAR} />
+              <Text
+                color={live ? "label" : "secondaryLabel"}
+                numberOfLines={stacked ? undefined : 1}
+                style={styles.flex}
+                variant="subheadline"
+                weight={live ? "600" : undefined}
+              >
+                {name}
+              </Text>
+            </View>
+            <Text color="secondaryLabel" tabular variant="subheadline">
+              {when}
+            </Text>
+          </View>
+        );
+      })}
+    </Cell>
   );
 }
 
 const styles = StyleSheet.create({
-  status: {
+  rotation: {
+    flexDirection: "column",
+    alignItems: "stretch",
+    gap: space.xs,
+    paddingVertical: space.s,
+  },
+  rotationCopy: {
+    gap: 2,
+    marginBottom: space.xxs,
+  },
+  rotationHeader: {
+    flexDirection: "row",
+    alignItems: "baseline",
+    gap: space.xs,
+  },
+  shift: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 12,
-    marginTop: 4,
-    padding: 16,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.line,
-    borderRadius: 14,
-    backgroundColor: colors.surface,
+    gap: space.xs,
   },
-  statusOn: {
-    borderColor: "#C9DDD6",
-    backgroundColor: colors.accentSoft,
-  },
-  statusDot: {
-    width: 10,
-    height: 10,
-    borderRadius: 5,
-    backgroundColor: colors.soft,
-  },
-  statusDotOn: {
-    backgroundColor: colors.accent,
-  },
-  statusTitle: {
-    color: colors.ink,
-    fontFamily: fonts.semibold,
-    fontSize: 17,
-    letterSpacing: tightTracking(17),
-  },
-  pageDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-  },
-  pageDotOpen: {
-    backgroundColor: colors.danger,
-  },
-  pageDotAck: {
-    backgroundColor: colors.accent,
-  },
-  shiftLine: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-  },
-  shiftName: {
+  shiftPerson: {
     minWidth: 0,
-    flex: 1,
-    color: colors.muted,
-    fontFamily: fonts.regular,
-    fontSize: 13,
-    letterSpacing: tightTracking(13),
+    flexGrow: 1,
+    flexShrink: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.xs,
   },
-  shiftNameLive: {
-    color: colors.ink,
-    fontFamily: fonts.medium,
+  stacked: {
+    flexDirection: "column",
+    alignItems: "flex-start",
+    gap: 2,
+  },
+  flex: {
+    minWidth: 0,
+    flexGrow: 1,
+    flexShrink: 1,
   },
 });

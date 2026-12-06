@@ -416,6 +416,71 @@ Deferred on purpose:
     not adopted because SHark keeps one product version.
   - Not ported: landing, Halloween, dashboard, and AWS changes from the same window.
 
+## Liquid Glass and iPad port (S2), 2026-12
+
+End-state selective port of upstream `aa6a046..b348b880` (PR #16 Liquid Glass + Nov 1 iPad), plus
+the Delete Account ordering and Apps-scroll fixes from `0450441`, landed across five slices (A:
+shell, B1: primitives + Inbox root, B2: rest of Inbox stack, C: Apps/web/account, D: Teams + iPad
+finish) with zero server, contract, or API changes.
+
+Ported and adapted to SHark:
+
+- **Shell & targets:** iOS 26.0 deployment target (`ios.deploymentTarget` and
+  `expo-build-properties`), `expo-haptics` ~57.0.3, direct `expo-glass-effect` 57.0.1, native
+  `NativeTabs` (`Inbox` / `Apps` / `Teams`, launch screen `Inbox`, `sidebarAdaptable` on iPad),
+  `PagesAccessory`, `SharkKeyCommands`, route moves with `+native-intent` (`/projects` → `/inbox`,
+  `shark://` and legacy `hark://` links), and unconditional `supportsTablet: true` with all four
+  iPad orientations in PR D. Extensions stay on iOS 16.4 (`dev.shuv.shark.notification-service`)
+  and watchOS 9.4 (`dev.shuv.shark.watchkitapp`), and SHark keeps its newer SDK 57 patch line and
+  operator-owned `expo-widgets` patch.
+- **Design tokens & primitives (`src/ui/`):** Adaptive light/dark SHark navy and warm red via
+  `DynamicColorIOS` (with Increase Contrast light/dark overrides) instead of upstream's light-only
+  teal; system font throughout the app for Dynamic Type and Inter only on Sign In and Set Up;
+  `List`, `Section`, `Cell`, `Row`, `LabeledRow`, `SwitchRow`, `ActionRow`, `Button`, `Avatar`,
+  `EmptyState`/`ErrorState`/`LoadingState`, `StatusDot`, `TabRootToolbar`, and `layout.ts`
+  (`REGULAR_MIN_WIDTH = 700`, `useLayout`, `useHover`, `readingWidth = 680`, `measureWidth = 600`).
+  Legacy `src/components/screen-parts.tsx` and `src/lib/theme.ts` are deleted.
+- **Inbox, Apps, Web, Settings, Teams, On Call, Page, Join:** Ported end-state Liquid Glass
+  screens and components (`src/components/inbox/*`, `src/components/apps/*`,
+  `src/components/web/*`, `src/components/teams/*`), keeping SHark's durable inbox as "All
+  Activity" (`(tabs)/(inbox)/activity.tsx`), `inbox-detail` and `notification-detail` as cold/warm
+  notification-tap landings, `/apps/enter` + `X-Shark-Entry: 1` + `credentials: "omit"` on web
+  views, iPad native web bar, Apple-only Sign In, Set Up (`app/home.tsx`), Settings sheet (App
+  Icon, Recent Deliveries, Delete Account ordering from `0450441`), link confirmation (`Open
+  Link?` on external links with SSHuv exempt on notification taps and dedicated `openWebExitLink`
+  on web views), session-gated invite preview (`teamInvitePreviewCode`), `PENDING_JOIN_CODE_KEY`
+  replay, `dismissNotificationsForPage`, and SHark's server-aligned 409 escalation conflict
+  handling.
+- **Preserved fork invariants:** Root `_layout` withdrawal `setNotificationHandler`, single
+  `createNotificationResponseHandler` with readiness gate (including Apple-exchange and local
+  cleanup holds), inbox-first routing, SSHuv order (`join → on-call → SSHuv fail-closed → detail`),
+  `startLiveActivityTokenSync`, epoch-keyed root `<Stack>`, per-user generation-scoped caches and
+  single badge path through `app-directory.ts`, `QueueFullError` handling, and stale/cross-account
+  result dropping across every async load and mutation. `scripts/check-fork-boundaries.mjs` enforces
+  forbidden upstream domains, team IDs, EAS project IDs, and `harkctl` under `apps/expo`.
+
+Deliberately left out of S2:
+
+- Asks / attachments / deck screens and supporting dependencies (`inter-tight`, `marked`,
+  `expo-video`, `expo-file-system`).
+- Critical Alerts, alarm/time-sensitive paging settings (`OncallSettingsDto`, `app/critical-alerts.tsx`),
+  and page timelines/ringing fields (no server or contract changes).
+- Seat-limit / billing UI (`SeatLimitNotice`, `isSeatLimitError`, `TEAM_BILLING_URL`) and upstream
+  analytics (`src/lib/analytics.ts`).
+- Onboarding rework, Keychain storage migration (`0d85969`), and universal invite links (`698dff9`).
+- `ea5835fd` (Xcode-archive release path; signing is held, EAS owns build numbers, and the product
+  version stays `1.0.0`).
+- `hark-website-data` (web-data clearing remains stubbed in `src/lib/website-data.ts`) and
+  `hark-menu-gate` (`expo-modules-core` 57.0.16 ships `SystemMenuTouchGate`).
+
+Tracked server follow-ups from S2:
+
+- [#184](https://github.com/shuv1337/shark/issues/184) — Delete Account fails for sessions older
+  than 24h because `apps/website/src/server/auth.ts` uses Better Auth's default `freshAge`
+  (upstream paired `0450441` with server `07c28ed`).
+- [#185](https://github.com/shuv1337/shark/issues/185) — Device unregister needs a token-scoped
+  path that works without a session when sign-out happens offline.
+
 ## Upstream review
 
 Before importing upstream changes, fetch upstream, inspect commits and the full diff, resolve the
