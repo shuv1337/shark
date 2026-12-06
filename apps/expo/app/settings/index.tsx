@@ -1,76 +1,80 @@
-import {
-  getAppIconName,
-  setAlternateAppIcon,
-  supportsAlternateIcons,
-} from "expo-alternate-app-icons";
+import { getAppIconName } from "expo-alternate-app-icons";
+import Constants from "expo-constants";
 import * as Device from "expo-device";
 import * as Notifications from "expo-notifications";
-import { Redirect, Stack } from "expo-router";
-import * as SecureStore from "expo-secure-store";
+import { Redirect, Stack, useFocusEffect, useRouter } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { SymbolView } from "expo-symbols";
-import { useEffect, useState } from "react";
-import {
-  ActivityIndicator,
-  Alert,
-  Image,
-  Linking,
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  Text,
-  View,
-} from "react-native";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { AppState, Linking, StyleSheet, View } from "react-native";
+import { confirmDeleteAccount, confirmSignOut } from "../../src/lib/account";
 import { api } from "../../src/lib/api";
-import { setDirectoryUser } from "../../src/lib/app-directory";
-import { type AppIconOption, appIconLabel, appIconOptions } from "../../src/lib/app-icons";
-import { authClient, useSession } from "../../src/lib/auth";
-import { APNS_TOKEN_KEY, EXPO_TOKEN_KEY, readSecure } from "../../src/lib/device-storage";
-import { resetInboxCache } from "../../src/lib/inbox-cache";
-import { previewTeams } from "../../src/lib/inbox-preview";
-import { clearInteractionResponses, DEVICE_ID_KEY } from "../../src/lib/interactions";
-import { backOr, leaveAppTo, leaveSheetThenPush } from "../../src/lib/navigation";
-import { resetNotificationReadQueue } from "../../src/lib/notification-read-queue";
-import { isUnsupportedRoute } from "../../src/lib/teams";
-import { colors, fonts, tightTracking } from "../../src/lib/theme";
+import { getDirectoryGeneration } from "../../src/lib/app-directory";
+import { appIconLabel } from "../../src/lib/app-icons";
+import { useSession } from "../../src/lib/auth";
+import { readSecure } from "../../src/lib/device-storage";
+import { previewViewer } from "../../src/lib/inbox-preview";
+import { DEVICE_ID_KEY } from "../../src/lib/interactions";
+import { deviceNoun, isPad } from "../../src/lib/layout";
+import { backOr, leaveAppTo } from "../../src/lib/navigation";
+import { spoken } from "../../src/ui/a11y";
+import { Avatar } from "../../src/ui/avatar";
+import {
+  ActionRow,
+  Cell,
+  List,
+  Row,
+  Section,
+  useBreakable,
+  useLeadingAbove,
+} from "../../src/ui/list";
+import { Text } from "../../src/ui/text";
+import { colors, metrics, space } from "../../src/ui/tokens";
 
+const simulatorPreview = __DEV__ && !Device.isDevice;
+const AVATAR = 56;
+
+/**
+ * Settings: the Account sheet every tab root opens. Shows who is signed in,
+ * how this device is set up, the app icon, recent deliveries, sign out, and
+ * account deletion.
+ */
 export default function SettingsScreen() {
+  const router = useRouter();
   const { data: session, isPending } = useSession();
-  const simulatorPreview = __DEV__ && !Device.isDevice;
+  // Signing out ends the session while this sheet slides away: keep showing
+  // who was signed in so the sheet's content doesn't jump as it leaves.
+  const lastUser = useRef<{ name: string; email: string; image?: string | null } | null>(null);
+  if (session?.user) lastUser.current = session.user;
+  const user =
+    lastUser.current ?? (simulatorPreview ? { name: previewViewer.name, email: "" } : null);
   const [notificationsAllowed, setNotificationsAllowed] = useState<boolean | null>(null);
   const [registered, setRegistered] = useState<boolean | null>(null);
   const [liveActivitiesCapable, setLiveActivitiesCapable] = useState<boolean | null>(null);
-  const [currentAppIcon, setCurrentAppIcon] = useState<string | null>(() => getAppIconName());
-  const [iconPickerOpen, setIconPickerOpen] = useState(false);
-  const [changingAppIcon, setChangingAppIcon] = useState<string | null>(null);
-  const [teamNames, setTeamNames] = useState<string[] | null>(null);
-  const [teamsSupported, setTeamsSupported] = useState(true);
+  const [appIcon, setAppIcon] = useState(() => appIconLabel(getAppIconName()));
+  const [signingOut, setSigningOut] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const above = useLeadingAbove();
+  const breakable = useBreakable();
 
-  useEffect(() => {
-    if (simulatorPreview) {
-      setTeamNames(previewTeams.map((team) => team.name));
-      return;
-    }
-    void api
-      .listTeams()
-      .then((result) => setTeamNames(result.teams.map((team) => team.name)))
-      .catch((cause: unknown) => {
-        // Older servers don't have teams; hide the row there.
-        if (isUnsupportedRoute(cause)) setTeamsSupported(false);
-      });
-  }, [simulatorPreview]);
+  const checkPermission = useCallback(() => {
+    void Notifications.getPermissionsAsync().then((permission) =>
+      setNotificationsAllowed(permission.granted),
+    );
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
-    void Notifications.getPermissionsAsync().then((permission) => {
-      if (!cancelled) setNotificationsAllowed(permission.granted);
-    });
+    const generation = getDirectoryGeneration();
+    checkPermission();
     void Promise.all([
       readSecure(DEVICE_ID_KEY, simulatorPreview),
-      api.listDevices().catch(() => ({ devices: [] })),
+      simulatorPreview
+        ? Promise.resolve({ devices: [] })
+        : api.listDevices().catch(() => ({ devices: [] })),
     ])
       .then(([deviceId, result]) => {
-        if (cancelled) return;
+        if (cancelled || generation !== getDirectoryGeneration()) return;
         setRegistered(Boolean(deviceId));
         setLiveActivitiesCapable(
           result.devices.find((registeredDevice) => registeredDevice.id === deviceId)
@@ -78,106 +82,37 @@ export default function SettingsScreen() {
         );
       })
       .catch(() => {
-        // Leave device registration status unknown (`null`) on storage error
-        // so Settings never misreports a registered device as unregistered.
+        // Leave registration status unknown (`null`) on Keychain error so
+        // Settings never misreports a registered device as unregistered.
       });
+    // Back from the Settings app, where notifications may have been turned on.
+    const appState = AppState.addEventListener("change", (state) => {
+      if (state === "active") checkPermission();
+    });
     return () => {
       cancelled = true;
+      appState.remove();
     };
-  }, [simulatorPreview]);
+  }, [checkPermission]);
 
-  if (!isPending && !session && !simulatorPreview) return <Redirect href="/" />;
+  // Back from App Icon: show the icon chosen there.
+  useFocusEffect(
+    useCallback(() => {
+      setAppIcon(appIconLabel(getAppIconName()));
+    }, []),
+  );
 
-  const clearDevice = async () => {
-    // Clearing directory user also resets inbox-cache, bumps queue generation,
-    // and clears the OS badge to 0 through the generation-checked directory path.
-    setDirectoryUser(null);
-    resetInboxCache();
-    resetNotificationReadQueue();
-    await Promise.all([
-      SecureStore.deleteItemAsync(EXPO_TOKEN_KEY),
-      SecureStore.deleteItemAsync(APNS_TOKEN_KEY),
-      SecureStore.deleteItemAsync(DEVICE_ID_KEY),
-      clearInteractionResponses(),
-    ]);
-  };
+  if (!isPending && !session && !simulatorPreview && !lastUser.current) {
+    return <Redirect href="/" />;
+  }
 
-  const signOut = () => {
-    Alert.alert("Sign out", "This device will stop receiving notifications.", [
-      { text: "Cancel", style: "cancel" },
-      {
-        text: "Sign out",
-        style: "destructive",
-        onPress: () => {
-          void (async () => {
-            const expoPushToken = await readSecure(EXPO_TOKEN_KEY, simulatorPreview).catch(
-              () => null,
-            );
-            try {
-              if (expoPushToken) await api.unregisterDevice({ expoPushToken });
-            } catch {
-              // Best effort; stale tokens are also deactivated server-side.
-            }
-            await clearDevice();
-            setDirectoryUser(null);
-            await authClient.signOut();
-            leaveAppTo("/");
-          })();
-        },
-      },
-    ]);
-  };
-
-  const deleteAccount = () => {
-    Alert.alert(
-      "Delete account",
-      "This permanently deletes your services, activity history, and registered devices.",
-      [
-        { text: "Cancel", style: "cancel" },
-        {
-          text: "Delete account",
-          style: "destructive",
-          onPress: () => {
-            void (async () => {
-              try {
-                const expoPushToken = await readSecure(EXPO_TOKEN_KEY, simulatorPreview);
-                if (expoPushToken) await api.unregisterDevice({ expoPushToken });
-                const result = await authClient.deleteUser();
-                if (result.error) {
-                  throw new Error(result.error.message ?? "Account deletion was not completed");
-                }
-                await clearDevice();
-                resetInboxCache();
-                setDirectoryUser(null);
-                leaveAppTo("/");
-              } catch (error) {
-                Alert.alert(
-                  "Could not delete account",
-                  error instanceof Error ? error.message : "Please try again.",
-                );
-              }
-            })();
-          },
-        },
-      ],
-    );
-  };
-
-  const changeAppIcon = async (option: AppIconOption) => {
-    if (option.alternateName === currentAppIcon || changingAppIcon) return;
-    setChangingAppIcon(option.id);
-    try {
-      const selected = await setAlternateAppIcon(option.alternateName);
-      setCurrentAppIcon(selected);
-    } catch (error) {
-      Alert.alert(
-        "Could not change app icon",
-        error instanceof Error ? error.message : "Please try again.",
-      );
-    } finally {
-      setChangingAppIcon(null);
-    }
-  };
+  const liveActivities = isPad
+    ? "iPhone Only"
+    : liveActivitiesCapable === null
+      ? undefined
+      : liveActivitiesCapable
+        ? "Available"
+        : "Not Available";
 
   return (
     <>
@@ -189,266 +124,128 @@ export default function SettingsScreen() {
           onPress={() => backOr("/inbox")}
         />
       </Stack.Toolbar>
-      <ScrollView
-        contentContainerStyle={styles.scroll}
-        contentInsetAdjustmentBehavior="automatic"
-        style={styles.container}
-      >
-        <SettingsRow
-          icon="bell.fill"
-          label="Notifications"
-          value={
-            notificationsAllowed === null ? "Checking…" : notificationsAllowed ? "Allowed" : "Off"
-          }
-          onPress={notificationsAllowed === false ? () => void Linking.openSettings() : undefined}
-        />
-        <SettingsRow
-          icon="iphone"
-          label="This iPhone"
-          value={registered === null ? "Checking…" : registered ? "Registered" : "Not registered"}
-          onPress={registered === false ? () => leaveAppTo("/home") : undefined}
-        />
-        <SettingsRow
-          icon="waveform.path.ecg"
-          label="Live Activities"
-          value={
-            liveActivitiesCapable === null
-              ? "Checking…"
-              : liveActivitiesCapable
-                ? "Available"
-                : "Not available"
-          }
-        />
-        <SettingsRow
-          icon="app.fill"
-          label="App icon"
-          value={supportsAlternateIcons ? appIconLabel(currentAppIcon) : "Unavailable"}
-          onPress={
-            supportsAlternateIcons
-              ? () => setIconPickerOpen((currentlyOpen) => !currentlyOpen)
-              : undefined
-          }
-        />
-        {iconPickerOpen && supportsAlternateIcons ? (
-          <View style={styles.appIconGrid}>
-            {appIconOptions.map((option) => {
-              const selected = option.alternateName === currentAppIcon;
-              const changing = changingAppIcon === option.id;
-              return (
-                <Pressable
-                  accessibilityLabel={`${option.label} app icon`}
-                  accessibilityRole="button"
-                  accessibilityState={{ selected, disabled: changingAppIcon !== null }}
-                  disabled={changingAppIcon !== null}
-                  key={option.id}
-                  onPress={() => void changeAppIcon(option)}
-                  style={({ pressed }) => [
-                    styles.appIconOption,
-                    selected && styles.appIconOptionSelected,
-                    pressed && styles.appIconOptionPressed,
-                  ]}
-                >
-                  <View style={styles.appIconPreviewFrame}>
-                    <Image source={option.image} style={styles.appIconPreview} />
-                    {changing ? (
-                      <View style={styles.appIconSpinner}>
-                        <ActivityIndicator color={colors.accentForeground} />
-                      </View>
-                    ) : null}
-                  </View>
-                  <Text style={[styles.appIconName, selected && styles.appIconNameSelected]}>
-                    {option.label}
+      <List>
+        {user ? (
+          <Section>
+            <Cell
+              accessibilityLabel={spoken(user.name, user.email)}
+              accessible
+              minHeight={AVATAR + space.m}
+              separatorInset={metrics.rowPaddingHorizontal + AVATAR + metrics.rowAccessoryGap}
+              style={above ? styles.identityStacked : null}
+            >
+              <Avatar image={user.image} name={user.name} size={AVATAR} />
+              <View style={[styles.identity, above && styles.identityFull]}>
+                <Text variant="title3">{breakable(user.name)}</Text>
+                {user.email ? (
+                  <Text color="secondaryLabel" variant="subheadline">
+                    {breakable(user.email)}
                   </Text>
-                </Pressable>
-              );
-            })}
-          </View>
+                ) : null}
+              </View>
+            </Cell>
+          </Section>
         ) : null}
 
-        {teamsSupported ? (
-          <SettingsRow
-            icon="person.2.fill"
-            label="Teams"
-            value={
-              teamNames === null
-                ? ""
-                : teamNames.length === 0
-                  ? "Create or join"
-                  : teamNames.length === 1
-                    ? (teamNames[0] ?? "")
-                    : `${teamNames.length} teams`
+        <Section title={`This ${deviceNoun}`}>
+          <Row
+            accessibilityHint={
+              notificationsAllowed === false ? "Opens SHark in the Settings app" : undefined
             }
-            onPress={() => leaveSheetThenPush("/teams")}
+            onPress={notificationsAllowed === false ? () => void Linking.openSettings() : undefined}
+            symbol="bell.badge"
+            title="Notifications"
+            trailing={
+              notificationsAllowed === false ? (
+                <SymbolView name="arrow.up.forward.app" size={17} tintColor={colors.placeholder} />
+              ) : undefined
+            }
+            value={notificationsAllowed === null ? undefined : notificationsAllowed ? "On" : "Off"}
           />
-        ) : null}
-        <SettingsRow icon="person.fill" label="Signed in as" value={session?.user.email ?? ""} />
-        <Pressable accessibilityRole="button" onPress={signOut} style={styles.accountAction}>
-          <Text style={styles.accountActionText}>Sign out</Text>
-        </Pressable>
-        <Pressable accessibilityRole="button" onPress={deleteAccount} style={styles.accountAction}>
-          <Text style={styles.deleteText}>Delete account</Text>
-        </Pressable>
-      </ScrollView>
+          <Row
+            accessibilityHint={registered === false ? `Sets up this ${deviceNoun}` : undefined}
+            chevron={registered === false}
+            onPress={registered === false ? () => leaveAppTo("/home") : undefined}
+            symbol="antenna.radiowaves.left.and.right"
+            title="Registration"
+            value={registered === null ? undefined : registered ? "Registered" : "Not Registered"}
+          />
+          <Row
+            symbol="platter.filled.bottom.iphone"
+            title="Live Activities"
+            value={liveActivities}
+          />
+        </Section>
+
+        <Section title="Appearance">
+          <Row
+            chevron
+            onPress={() => router.push("/settings/app-icon")}
+            symbol="app.badge.checkmark"
+            title="App Icon"
+            value={appIcon}
+          />
+        </Section>
+
+        <Section title="Activity">
+          <Row
+            accessibilityHint="Shows the webhooks SHark received and where they went"
+            chevron
+            onPress={() => router.push("/settings/deliveries")}
+            symbol="paperplane"
+            title="Recent Deliveries"
+          />
+        </Section>
+
+        <Section>
+          <ActionRow
+            accessibilityState={{ busy: signingOut }}
+            destructive
+            disabled={signingOut || deleting}
+            onPress={() =>
+              confirmSignOut(
+                () => setSigningOut(true),
+                () => setSigningOut(false),
+              )
+            }
+            title={signingOut ? "Signing Out…" : "Sign Out"}
+          />
+          <ActionRow
+            accessibilityState={{ busy: deleting }}
+            destructive
+            disabled={signingOut || deleting}
+            onPress={() =>
+              confirmDeleteAccount(
+                () => setDeleting(true),
+                () => setDeleting(false),
+              )
+            }
+            title={deleting ? "Deleting Account…" : "Delete Account"}
+          />
+        </Section>
+
+        <Text align="center" color="tertiaryLabel" style={styles.version} variant="footnote">
+          SHark {Constants.expoConfig?.version ?? ""}
+        </Text>
+      </List>
     </>
   );
 }
 
-function SettingsRow({
-  icon,
-  label,
-  value,
-  onPress,
-}: {
-  icon: Parameters<typeof SymbolView>[0]["name"];
-  label: string;
-  value: string;
-  onPress?: () => void;
-}) {
-  return (
-    <Pressable
-      accessibilityRole={onPress ? "button" : undefined}
-      disabled={!onPress}
-      onPress={onPress}
-      style={({ pressed }) => [styles.row, pressed && styles.rowPressed]}
-    >
-      <View style={styles.rowIcon}>
-        <SymbolView name={icon} size={16} tintColor={colors.accent} />
-      </View>
-      <Text style={styles.rowLabel}>{label}</Text>
-      <Text style={styles.rowValue} numberOfLines={1}>
-        {value}
-      </Text>
-      {onPress ? <SymbolView name="chevron.right" size={12} tintColor={colors.soft} /> : null}
-    </Pressable>
-  );
-}
-
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: colors.paper },
-  scroll: { paddingHorizontal: 24, paddingBottom: 48 },
-  header: {
-    minHeight: 64,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-  },
-  iconButton: {
-    width: 44,
-    height: 44,
-    alignItems: "center",
-    justifyContent: "center",
-    borderRadius: 22,
-  },
-  headerTitle: {
-    color: colors.ink,
-    fontFamily: fonts.semibold,
-    fontSize: 17,
-    letterSpacing: tightTracking(17),
-  },
-  row: {
-    minHeight: 58,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: colors.line,
-  },
-  rowPressed: { opacity: 0.65 },
-  rowIcon: {
-    width: 30,
-    height: 30,
-    alignItems: "center",
-    justifyContent: "center",
-    borderRadius: 15,
-    backgroundColor: colors.accentSoft,
-  },
-  rowLabel: {
-    color: colors.ink,
-    fontFamily: fonts.medium,
-    fontSize: 14,
-    letterSpacing: tightTracking(14),
-  },
-  rowValue: {
+  identity: {
     minWidth: 0,
     flex: 1,
-    color: colors.soft,
-    fontFamily: fonts.regular,
-    fontSize: 13,
-    textAlign: "right",
-    letterSpacing: tightTracking(13),
+    gap: 2,
   },
-  appIconGrid: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    justifyContent: "space-between",
-    rowGap: 12,
-    paddingVertical: 14,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: colors.line,
+  identityStacked: {
+    flexDirection: "column",
+    alignItems: "flex-start",
   },
-  appIconOption: {
-    flexBasis: "30%",
-    alignItems: "center",
-    gap: 6,
-    paddingVertical: 8,
-    borderWidth: 1,
-    borderColor: "transparent",
-    borderRadius: 14,
+  identityFull: {
+    alignSelf: "stretch",
   },
-  appIconOptionSelected: {
-    borderColor: colors.accent,
-    backgroundColor: colors.accentSoft,
-  },
-  appIconOptionPressed: {
-    opacity: 0.65,
-    transform: [{ scale: 0.96 }],
-  },
-  appIconPreviewFrame: {
-    width: 44,
-    height: 44,
-    borderRadius: 10,
-    overflow: "hidden",
-  },
-  appIconPreview: {
-    width: 44,
-    height: 44,
-  },
-  appIconSpinner: {
-    position: "absolute",
-    inset: 0,
-    alignItems: "center",
-    justifyContent: "center",
-    backgroundColor: "rgba(0, 0, 0, 0.28)",
-  },
-  appIconName: {
-    color: colors.muted,
-    fontFamily: fonts.medium,
-    fontSize: 12,
-    letterSpacing: tightTracking(12),
-  },
-  appIconNameSelected: {
-    color: colors.accent,
-  },
-  accountAction: {
-    minHeight: 52,
-    justifyContent: "center",
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: colors.line,
-  },
-  accountActionText: {
-    color: colors.ink,
-    fontFamily: fonts.medium,
-    fontSize: 14,
-    letterSpacing: tightTracking(14),
-  },
-  deleteText: {
-    color: colors.danger,
-    fontFamily: fonts.medium,
-    fontSize: 14,
-    letterSpacing: tightTracking(14),
-  },
-  pressed: {
-    backgroundColor: colors.surface,
-    transform: [{ scale: 0.96 }],
+  version: {
+    marginTop: metrics.sectionGap,
   },
 });

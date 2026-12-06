@@ -14,7 +14,11 @@ export function orderedApps(directory: Directory | null): AppDto[] {
 }
 
 /** Builds the native hardware keyboard shortcut list for the current UI state. */
-export function buildKeyCommands(apps: AppDto[], sheetOnTop: boolean): KeyCommand[] {
+export function buildKeyCommands(
+  apps: AppDto[],
+  sheetOnTop: boolean,
+  inWebApp = false,
+): KeyCommand[] {
   const commands: KeyCommand[] = [
     { id: "apps", input: "0", modifiers: ["command"], title: "Apps" },
     ...apps.map((app, index) => ({
@@ -31,15 +35,21 @@ export function buildKeyCommands(apps: AppDto[], sheetOnTop: boolean): KeyComman
       { id: "closeSheet", input: "escape", modifiers: [], title: "Close" },
       { id: "closeSheetW", input: "w", modifiers: ["command"], title: "Close" },
     );
+  } else if (inWebApp) {
+    commands.push(
+      { id: "reload", input: "r", modifiers: ["command"], title: "Reload" },
+      { id: "back", input: "[", modifiers: ["command"], title: "Back" },
+      { id: "forward", input: "]", modifiers: ["command"], title: "Forward" },
+      { id: "close", input: "w", modifiers: ["command"], title: "Back to SHark" },
+    );
   }
   return commands;
 }
 
 /**
  * Hardware keyboard shortcuts on iPad (hold ⌘ to list them): ⌘0 Apps, ⌘1–9
- * the first nine web apps, ⇧⌘I Inbox, ⌘, Settings; with a sheet up, Esc and
- * ⌘W close it. Web-view shortcuts (⌘R, ⌘[, ⌘], ⌘W) are intentionally omitted
- * until the web-app viewer binds handlers for them.
+ * the first nine web apps, ⇧⌘I Inbox, ⌘, Settings; inside a web app also ⌘R,
+ * ⌘[, ⌘], and ⌘W (handled by `web/[id]`); with a sheet up, Esc and ⌘W close it.
  */
 export function KeyboardShortcuts() {
   const pathname = usePathname();
@@ -47,13 +57,14 @@ export function KeyboardShortcuts() {
   const stackState = useRootNavigationState()?.routes?.[0]?.state;
   const topRoute = stackState?.routes?.[stackState.index ?? 0]?.name;
   const sheetOnTop = topRoute !== undefined && SHEET_ROUTES.has(topRoute);
+  const inWebApp = pathname.startsWith("/web/");
   const apps = orderedApps(directory).slice(0, 9);
   const appKey = apps.map((app) => `${app.id}:${app.name}`).join("|");
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: appKey stands in for apps.
   useEffect(() => {
-    setKeyCommands(buildKeyCommands(apps, sheetOnTop));
-  }, [appKey, sheetOnTop]);
+    setKeyCommands(buildKeyCommands(apps, sheetOnTop, inWebApp));
+  }, [appKey, inWebApp, sheetOnTop]);
 
   useEffect(() => {
     return () => {

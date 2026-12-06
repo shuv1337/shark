@@ -2,10 +2,12 @@ import type * as Notifications from "expo-notifications";
 import { describe, expect, it, vi } from "vitest";
 import { QueueFullError } from "./api-error";
 import {
+  clearPendingNotificationTaps,
   createNotificationResponseHandler,
   createNotificationTapGate,
   handleQueueFullActionError,
   QUEUE_FULL_NOTIFICATION_BODY,
+  registerNotificationTapGateReset,
   shouldOpenNotificationDestination,
 } from "./notification-response-handler";
 
@@ -231,5 +233,31 @@ describe("cold-launch notification tap gate", () => {
     await vi.waitFor(() => expect(alert).toHaveBeenCalledTimes(1));
     expect(alert.mock.calls[0]?.[0]).toBe("Not Sent");
     expect(scheduleLocalNotification).toHaveBeenCalledTimes(2);
+  });
+
+  it("drops queued taps and pending HARK_ESCALATE actions on clearPending / sign-out (issue #180)", async () => {
+    const handle = vi.fn(async () => {});
+    const clearLast = vi.fn(async () => {});
+    const gate = createNotificationTapGate({
+      handle,
+      clearLastNotificationResponse: clearLast,
+    });
+    const unregister = registerNotificationTapGateReset(() => gate.clearPending());
+
+    // Queue both a regular tap and a HARK_ESCALATE action while unready.
+    gate.receiveLaunch(response("expo.modules.notifications.actions.DEFAULT", "tap-user-a"));
+    gate.receiveLive(response("HARK_ESCALATE", "escalate-user-a"));
+    expect(handle).not.toHaveBeenCalled();
+
+    // Sign-out / account deletion clears pending tap/escalation state.
+    clearPendingNotificationTaps();
+    expect(clearLast).toHaveBeenCalledTimes(1);
+
+    // Later when User B becomes ready, User A's queued taps must NOT fire.
+    gate.setReady(true);
+    await Promise.resolve();
+    expect(handle).not.toHaveBeenCalled();
+
+    unregister();
   });
 });

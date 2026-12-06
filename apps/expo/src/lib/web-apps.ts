@@ -2,8 +2,9 @@ import type { AppDto } from "@hark/contracts";
 
 /**
  * Pure helpers for SHark web apps: launch URL resolution, the JavaScript bridge
- * injected into the web view, and bridge message parsing. Kept free of React
- * Native imports so they stay unit-testable.
+ * injected into the web view, bridge message parsing, and the per-user
+ * generation-scoped in-memory app cache. Kept free of React Native imports so
+ * they stay unit-testable.
  */
 
 /** Name of the hidden resolver the native side calls to settle `getToken()`. */
@@ -13,13 +14,23 @@ export type BridgeMessage =
   | { type: "getToken"; id: string }
   | { type: "close" }
   | { type: "menu" }
-  | { type: "theme"; color: string | null; background: string | null };
+  | { type: "theme"; color: string | null; background: string | null }
+  | { type: "viewport"; cover: boolean };
 
 export function originOf(url: string): string | null {
   try {
     return new URL(url).origin;
   } catch {
     return null;
+  }
+}
+
+/** "grafana.example.com": the host every app row shows for an app or its link. */
+export function hostOf(url: string): string {
+  try {
+    return new URL(url).host || url;
+  } catch {
+    return url;
   }
 }
 
@@ -92,6 +103,8 @@ export function buildBridgeScript(origin: string): string {
   if (window.location.origin !== ORIGIN || window.hark) return;
   var pending = {};
   var sequence = 0;
+  // Whether the page asked for viewport-fit=cover; null until first read.
+  var cover = null;
   function send(message) {
     var bridge = window.ReactNativeWebView;
     if (bridge) bridge.postMessage(JSON.stringify(message));
@@ -118,6 +131,12 @@ export function buildBridgeScript(origin: string): string {
       },
       close: function () {
         send({ hark: 1, type: "close" });
+      },
+      // True while the page opted into edge to edge (viewport-fit=cover):
+      // SHark then draws it under the status bar and home indicator, and
+      // env(safe-area-inset-*) reports the real insets.
+      get edgeToEdge() {
+        return cover === true;
       },
     }),
   });
@@ -159,8 +178,31 @@ export function buildBridgeScript(origin: string): string {
     var background = document.body ? window.getComputedStyle(document.body).backgroundColor : null;
     send({ hark: 1, type: "theme", color: meta ? meta.getAttribute("content") : null, background: background });
   }
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", reportTheme);
-  else reportTheme();
+  // Safari's opt-in for drawing under the status bar and home indicator.
+  function reportViewport() {
+    if (typeof document.querySelector !== "function") return;
+    var meta = document.querySelector('meta[name="viewport"]');
+    var content = meta ? meta.getAttribute("content") || "" : "";
+    var next = /(^|[,;\\s])viewport-fit\\s*=\\s*cover(?![\\w-])/i.test(content);
+    if (next === cover) return;
+    cover = next;
+    send({ hark: 1, type: "viewport", cover: next });
+  }
+  function start() {
+    reportTheme();
+    reportViewport();
+    // Pages (and frameworks) can add or edit the viewport meta later.
+    if (typeof MutationObserver === "function" && document.documentElement) {
+      new MutationObserver(reportViewport).observe(document.documentElement, {
+        subtree: true,
+        childList: true,
+        attributes: true,
+        attributeFilter: ["content", "name"],
+      });
+    }
+  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);
+  else start();
   window.addEventListener("load", reportTheme);
   // Pages restyle live on an appearance change without reloading, so the strip follows.
   var scheme = window.matchMedia("(prefers-color-scheme: dark)");
@@ -201,6 +243,9 @@ export function parseBridgeMessage(data: string): BridgeMessage | null {
   }
   if (record.type === "close") return { type: "close" };
   if (record.type === "menu") return { type: "menu" };
+  if (record.type === "viewport" && typeof record.cover === "boolean") {
+    return { type: "viewport", cover: record.cover };
+  }
   if (record.type === "theme") {
     return {
       type: "theme",
@@ -272,17 +317,130 @@ export function fallbackTint(name: string): (typeof FALLBACK_TINTS)[number] {
   return FALLBACK_TINTS[hash % FALLBACK_TINTS.length] ?? FALLBACK_TINTS[0];
 }
 
-/** Short in-memory cache so the web view opens without waiting on the list request. */
-const cache = new Map<string, AppDto>();
+/**
+ * Upstream 0450441 Apps-scroll rule: with `contentInsetAdjustmentBehavior="automatic"`,
+ * calling `scrollTo({ y: 0 })` scrolls past the negative resting offset and tucks
+ * `"Yours"` and the new team under the navigation bar and stacked search field.
+ * Skip scrolling unless the joined team's section actually starts below the top area.
+ */
+export const APPS_TEAM_SCROLL_THRESHOLD = 120;
 
-export function cacheApps(apps: AppDto[]): void {
-  for (const app of apps) cache.set(app.id, app);
+export function teamSectionScrollTarget(sectionY: number, headerHeight: number): number | null {
+  const target = sectionY - headerHeight;
+  return target > APPS_TEAM_SCROLL_THRESHOLD ? target : null;
 }
 
-export function cachedApp(id: string): AppDto | undefined {
-  return cache.get(id);
+/**
+ * Per-user, generation-scoped in-memory app cache so the web view opens without
+ * waiting on the list request, while stale requests from a prior account or
+ * before sign-out can never refill the cache or be read by another account.
+ */
+interface CachedAppEntry {
+  app: AppDto;
+  userId: string;
+  generation: number;
 }
 
+let activeCacheUserId: string | null = null;
+let activeCacheGeneration = 0;
+const cache = new Map<string, CachedAppEntry>();
+
+/**
+ * Per-app visual hints remembered across opens (`viewport-fit=cover` and
+ * scheme-keyed strip colors). Cleared on sign-out and account switch.
+ */
+const edgeToEdgeApps = new Set<string>();
+const stripColors = new Map<string, string>();
+
+/**
+ * Updates the active account scope for the web-apps cache and drops all entries
+ * from any previous account or generation.
+ */
+export function setAppCacheScope(userId: string | null, generation: number): void {
+  activeCacheUserId = userId;
+  activeCacheGeneration = generation;
+  cache.clear();
+  edgeToEdgeApps.clear();
+  stripColors.clear();
+}
+
+export function getAppCacheScope(): { userId: string | null; generation: number } {
+  return { userId: activeCacheUserId, generation: activeCacheGeneration };
+}
+
+/**
+ * Stores apps in the active user's cache. Rejects writes while signed out
+ * (`activeCacheUserId === null`) or when `expectedGeneration` does not match
+ * the active account generation.
+ */
+export function cacheApps(apps: AppDto[], expectedGeneration?: number): boolean {
+  if (activeCacheUserId === null) return false;
+  if (expectedGeneration !== undefined && expectedGeneration !== activeCacheGeneration) {
+    return false;
+  }
+  for (const app of apps) {
+    cache.set(app.id, {
+      app,
+      userId: activeCacheUserId,
+      generation: activeCacheGeneration,
+    });
+  }
+  return true;
+}
+
+/**
+ * Reads a cached app only if it belongs to the active signed-in user and
+ * generation (and optional `expectedGeneration`).
+ */
+export function cachedApp(id: string, expectedGeneration?: number): AppDto | undefined {
+  if (activeCacheUserId === null) return undefined;
+  if (expectedGeneration !== undefined && expectedGeneration !== activeCacheGeneration) {
+    return undefined;
+  }
+  const entry = cache.get(id);
+  if (!entry) return undefined;
+  if (entry.userId !== activeCacheUserId || entry.generation !== activeCacheGeneration) {
+    return undefined;
+  }
+  return entry.app;
+}
+
+/** Clears cached apps and web-view visual hints immediately. */
 export function clearCachedApps(): void {
   cache.clear();
+  edgeToEdgeApps.clear();
+  stripColors.clear();
+}
+
+export function isEdgeToEdgeApp(id: string): boolean {
+  return activeCacheUserId !== null && edgeToEdgeApps.has(id);
+}
+
+export function setEdgeToEdgeApp(id: string, cover: boolean, expectedGeneration?: number): boolean {
+  if (activeCacheUserId === null) return false;
+  if (expectedGeneration !== undefined && expectedGeneration !== activeCacheGeneration) {
+    return false;
+  }
+  if (cover) edgeToEdgeApps.add(id);
+  else edgeToEdgeApps.delete(id);
+  return true;
+}
+
+export function getCachedStripColor(id: string, scheme: "light" | "dark"): string | undefined {
+  if (activeCacheUserId === null) return undefined;
+  return stripColors.get(`${scheme}:${id}`);
+}
+
+export function setCachedStripColor(
+  id: string,
+  scheme: "light" | "dark",
+  color: string,
+  expectedGeneration?: number,
+): boolean {
+  if (activeCacheUserId === null) return false;
+  if (expectedGeneration !== undefined && expectedGeneration !== activeCacheGeneration) {
+    return false;
+  }
+  stripColors.set(`${scheme}:${id}`, color);
+  return true;
 }

@@ -1,607 +1,292 @@
-import type { AppDto, TeamDto } from "@hark/contracts";
-import * as Device from "expo-device";
-import * as Notifications from "expo-notifications";
-import { Redirect, useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
-import { StatusBar } from "expo-status-bar";
-import { SymbolView } from "expo-symbols";
-import { useCallback, useEffect, useRef, useState } from "react";
+import type { AppDto } from "@hark/contracts";
+import { Stack, useFocusEffect, useLocalSearchParams } from "expo-router";
+import { useHeaderHeight } from "expo-router/react-navigation";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Animated, type ScrollView, StyleSheet, View } from "react-native";
 import {
-  ActivityIndicator,
-  Animated,
-  AppState,
-  Pressable,
-  RefreshControl,
-  ScrollView,
-  StyleSheet,
-  Text,
-  View,
-} from "react-native";
-import { AppIcon } from "../../../../src/components/app-icon";
-import { api, type OncallMeDto } from "../../../../src/lib/api";
-import { getDirectoryGeneration, publishInboxCounts } from "../../../../src/lib/app-directory";
-import { useSession } from "../../../../src/lib/auth";
-import { readSecure } from "../../../../src/lib/device-storage";
-import { previewApps, previewOncallMe, previewTeams } from "../../../../src/lib/inbox-preview";
-import { createRefreshSequence } from "../../../../src/lib/inbox-refresh";
-import { DEVICE_ID_KEY } from "../../../../src/lib/interactions";
-import { previewPending, previewProjects } from "../../../../src/lib/project-preview";
+  AppGrid,
+  AppListRow,
+  type GridGeometry,
+  useGridGeometry,
+} from "../../../../src/components/apps/app-tile";
 import {
-  currentShift,
-  groupAppsByTeam,
-  memberCountLabel,
-  onCallSummary,
-  onPageClaimed,
-  pagesNeedingResponse,
-  pagesNeedYouLabel,
-} from "../../../../src/lib/teams";
-import { colors, fonts, tightTracking } from "../../../../src/lib/theme";
-import { cacheApps, cachedApp } from "../../../../src/lib/web-apps";
+  refreshDirectory,
+  useDirectory,
+  useDirectoryLoadFailed,
+} from "../../../../src/lib/app-directory";
+import { groupAppsByTeam, memberCountLabel } from "../../../../src/lib/teams";
+import { hostOf, teamSectionScrollTarget } from "../../../../src/lib/web-apps";
 import { TabRootToolbar } from "../../../../src/ui/account-button";
+import { EmptyState, ErrorState, LoadingState } from "../../../../src/ui/empty-state";
+import { List, Section } from "../../../../src/ui/list";
+import { useReduceMotion } from "../../../../src/ui/motion";
+import { Text } from "../../../../src/ui/text";
+import { colors, metrics, radius, space } from "../../../../src/ui/tokens";
 
-const ADD_APP_COMMAND = 'sharkctl apps create --name "My app" --url https://…';
+/** How long after the tab first appears its search bar starts hiding on scroll. */
+const SEARCH_SETTLE_MS = 500;
+/**
+ * One argument per line, joined the shell's way, so lines break between
+ * arguments rather than splitting flags or quoted names on narrow screens.
+ */
+const ADD_APP_COMMAND = 'sharkctl apps create \\\n  --name "My app" \\\n  --url https://…';
 
+/** Case-insensitive match on the app's name or host. */
+function matches(app: AppDto, query: string): boolean {
+  return app.name.toLowerCase().includes(query) || hostOf(app.origin).toLowerCase().includes(query);
+}
+
+/** A grid at default text sizes, rows at accessibility sizes (each row is a section row). */
+function appsContent(apps: AppDto[], geometry: GridGeometry) {
+  if (geometry.list) return apps.map((app) => <AppListRow app={app} key={app.id} />);
+  return <AppGrid apps={apps} geometry={geometry} />;
+}
+
+/**
+ * Apps launcher: your apps, then one section per team, searchable by name or
+ * host. Tapping a tile opens the web app at once; a long press offers App Info
+ * and Safari. Data comes exclusively from the per-user generation-scoped
+ * shared directory (`app-directory.ts`) so sign-out and account switches never
+ * leak apps or badges across accounts.
+ */
 export default function AppsScreen() {
-  const { data: session, isPending: sessionPending } = useSession();
-  const router = useRouter();
-  const simulatorPreview = __DEV__ && !Device.isDevice;
-  const [deviceId, setDeviceId] = useState<string | undefined>();
-  const [apps, setApps] = useState<AppDto[]>([]);
-  const [, setUnread] = useState(0);
-  const [waiting, setWaiting] = useState(0);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-  const [loadError, setLoadError] = useState(false);
-  // `null` until loaded, and on servers without teams / on-call.
-  const [teams, setTeams] = useState<TeamDto[] | null>(null);
-  const [oncall, setOncall] = useState<OncallMeDto | null>(null);
-  const params = useLocalSearchParams<{ team?: string }>();
-  const highlightTeam = typeof params.team === "string" ? params.team : null;
-  const scrollView = useRef<ScrollView>(null);
-  const sectionOffsets = useRef(new Map<string, number>());
-  const highlight = useRef(new Animated.Value(0)).current;
-  const refreshSequence = useRef(createRefreshSequence()).current;
-
-  const loadDeviceId = useCallback(async () => {
-    const value = await readSecure(DEVICE_ID_KEY, simulatorPreview);
-    return value ?? (simulatorPreview ? "preview-device" : "");
-  }, [simulatorPreview]);
-
-  useEffect(() => {
-    let cancelled = false;
-    void loadDeviceId()
-      .then((value) => {
-        if (!cancelled) setDeviceId(value);
-      })
-      .catch(() => {
-        if (cancelled) return;
-        setLoadError(true);
-        setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [loadDeviceId]);
-
-  const refresh = useCallback(async () => {
-    const token = refreshSequence.begin();
-    const directoryGeneration = getDirectoryGeneration();
-    if (simulatorPreview) {
-      // Keep consent granted earlier in this preview session.
-      const apps = previewApps.map((app) => cachedApp(app.id) ?? app);
-      cacheApps(apps);
-      setApps(apps);
-      setUnread(previewProjects.totalUnread);
-      setWaiting(previewPending.length);
-      setTeams([...previewTeams]);
-      setOncall(previewOncallMe);
-      setLoadError(false);
-      return;
-    }
-    const [appResult, pendingResult, projectResult, teamResult, oncallResult] = await Promise.all([
-      api.listApps(),
-      api.listPendingInteractions().catch(() => null),
-      api.listInboxProjects().catch(() => null),
-      // Older servers 404 here; team sections and the on-call strip stay hidden.
-      api.listTeams().catch(() => null),
-      api.getMyOncall().catch(() => null),
-    ]);
-    if (!refreshSequence.isCurrent(token)) return;
-    cacheApps(appResult.apps);
-    setApps(appResult.apps);
-    setTeams(teamResult?.teams ?? null);
-    setOncall(oncallResult);
-    setLoadError(false);
-    const pendingCount = pendingResult?.interactions.length ?? 0;
-    const unreadCount = projectResult?.totalUnread ?? 0;
-    setWaiting(pendingCount);
-    setUnread(unreadCount);
-    // Same badge rule as the inbox: route through the generation-checked directory path.
-    if (pendingResult && projectResult) {
-      publishInboxCounts({ unread: unreadCount, waiting: pendingCount }, directoryGeneration);
-    }
-  }, [refreshSequence, simulatorPreview]);
-
-  const ready = Boolean((session || simulatorPreview) && deviceId);
-
-  useEffect(() => {
-    if (!ready) return;
-    setLoading(true);
-    void refresh()
-      .catch(() => setLoadError(true))
-      .finally(() => setLoading(false));
-    const notificationSubscription = Notifications.addNotificationReceivedListener(() => {
-      void refresh().catch(() => {});
-    });
-    const claimedSubscription = onPageClaimed(() => void refresh().catch(() => {}));
-    const appStateSubscription = AppState.addEventListener("change", (state) => {
-      if (state === "active") void refresh().catch(() => {});
-    });
-    return () => {
-      notificationSubscription.remove();
-      appStateSubscription.remove();
-      claimedSubscription();
-    };
-  }, [ready, refresh]);
-
-  // Returning from an app, the inbox, or app info updates order and counts.
-  const skipFirstFocus = useRef(true);
+  const directory = useDirectory();
+  const loadFailed = useDirectoryLoadFailed();
+  const geometry = useGridGeometry();
+  const [query, setQuery] = useState("");
+  const [hideSearchOnScroll, setHideSearchOnScroll] = useState(false);
   useFocusEffect(
     useCallback(() => {
-      if (skipFirstFocus.current) {
-        skipFirstFocus.current = false;
-        return;
-      }
-      if (ready) void refresh().catch(() => {});
-    }, [ready, refresh]),
+      const timer = setTimeout(() => setHideSearchOnScroll(true), SEARCH_SETTLE_MS);
+      return () => {
+        clearTimeout(timer);
+        setHideSearchOnScroll(false);
+      };
+    }, []),
   );
+  const [refreshing, setRefreshing] = useState(false);
+  const params = useLocalSearchParams<{ team?: string }>();
+  const highlightTeam = typeof params.team === "string" ? params.team : null;
 
   const onRefresh = async () => {
     setRefreshing(true);
     try {
-      if (!deviceId) {
-        const resolved = await loadDeviceId();
-        setDeviceId(resolved);
-        if (!resolved) return;
-      }
-      await refresh();
+      await refreshDirectory();
     } catch {
-      setLoadError(true);
+      // Keep the last apps on screen; only an empty screen shows the failure.
     } finally {
       setRefreshing(false);
     }
   };
 
-  // After joining a team, scroll to its section and flash it once.
-  const highlightReady = highlightTeam !== null && teams !== null && !loading;
+  const apps = directory?.apps ?? [];
+  const sections = useMemo(
+    () => groupAppsByTeam(directory?.apps ?? [], directory?.teams ?? []),
+    [directory],
+  );
+  const hasTeams = sections.teams.length > 0;
+  const search = query.trim().toLowerCase();
+  const results = useMemo(
+    () => (search ? apps.filter((app) => matches(app, search)) : []),
+    [apps, search],
+  );
+
+  const scrollView = useRef<ScrollView>(null);
+  const sectionOffsets = useRef(new Map<string, number>());
+  const headerHeight = useHeaderHeight();
+  const headerHeightRef = useRef(headerHeight);
+  headerHeightRef.current = headerHeight;
+  const highlightReady = highlightTeam !== null && directory !== null;
+
+  let content: ReactNode;
+  if (directory === null) {
+    content = loadFailed ? (
+      <ErrorState
+        onRetry={() => void refreshDirectory().catch(() => {})}
+        title="Couldn’t Load Apps"
+      />
+    ) : (
+      <LoadingState />
+    );
+  } else if (search) {
+    content =
+      results.length > 0 ? (
+        <Section bare={!geometry.list}>{appsContent(results, geometry)}</Section>
+      ) : (
+        <EmptyState
+          message={`No apps match “${query.trim()}”.`}
+          symbol="magnifyingglass"
+          title="No Results"
+        />
+      );
+  } else if (apps.length === 0 && !hasTeams) {
+    content = (
+      <View>
+        <EmptyState
+          message="Register any web app you run and open it here, already signed in with SHark. Ask an agent, or run:"
+          style={styles.emptyWithCommand}
+          symbol="square.grid.2x2"
+          title="Your Apps Live Here"
+        />
+        {/* The text fills the block, so a long press anywhere on it offers Copy. */}
+        <View style={styles.command}>
+          <Text selectable style={styles.commandText} variant="footnote">
+            {ADD_APP_COMMAND}
+          </Text>
+        </View>
+      </View>
+    );
+  } else if (!hasTeams) {
+    content = <Section bare={!geometry.list}>{appsContent(apps, geometry)}</Section>;
+  } else {
+    content = (
+      <>
+        <Section
+          bare={!geometry.list}
+          footer={
+            sections.personal.length === 0 ? "Apps you add for yourself show up here." : undefined
+          }
+          prominent
+          title="Yours"
+        >
+          {appsContent(sections.personal, geometry)}
+        </Section>
+        {sections.teams.map((section) => (
+          <TeamSection
+            highlighted={highlightReady && section.team.id === highlightTeam}
+            key={section.team.id}
+            onLayout={(y) => sectionOffsets.current.set(section.team.id, y)}
+          >
+            <Section
+              bare={!geometry.list}
+              detail={
+                section.memberCount !== null ? memberCountLabel(section.memberCount) : undefined
+              }
+              footer={
+                section.apps.length === 0
+                  ? "No apps yet. Share one from its App Info, or add one with sharkctl."
+                  : undefined
+              }
+              prominent
+              title={section.team.name}
+            >
+              {appsContent(section.apps, geometry)}
+            </Section>
+          </TeamSection>
+        ))}
+      </>
+    );
+  }
+
+  // After joining a team (`/apps?team=`), only scroll when the team section
+  // actually sits below the header: calling scrollTo({ y: 0 }) on an automatic
+  // inset scroll view scrolls past its negative resting offset and tucks the
+  // top sections under the navigation bar and stacked search field (upstream 0450441).
   useEffect(() => {
     if (!highlightReady || !highlightTeam) return;
     const timer = setTimeout(() => {
       const y = sectionOffsets.current.get(highlightTeam);
-      if (y !== undefined) scrollView.current?.scrollTo({ y: Math.max(0, y - 12), animated: true });
-      highlight.setValue(1);
-      Animated.timing(highlight, {
-        toValue: 0,
-        duration: 1600,
-        delay: 500,
-        useNativeDriver: false,
-      }).start();
+      if (y === undefined) return;
+      const target = teamSectionScrollTarget(y, headerHeightRef.current);
+      if (target === null) return;
+      scrollView.current?.scrollTo({ y: target, animated: true });
     }, 250);
     return () => clearTimeout(timer);
-  }, [highlight, highlightReady, highlightTeam]);
+  }, [highlightReady, highlightTeam]);
 
-  if (!sessionPending && !session && !simulatorPreview) return <Redirect href="/" />;
-  if (deviceId === "") return <Redirect href="/home" />;
-
-  const sections = groupAppsByTeam(apps, teams ?? []);
-  const hasTeams = sections.teams.length > 0;
-  const shift = oncall ? currentShift(oncall.shifts) : null;
-  const needYou = oncall ? pagesNeedingResponse(oncall.pages) : [];
-  const firstPage = needYou[0];
-
-  const renderGrid = (items: AppDto[], inSection = false) => (
-    <View style={[styles.grid, inSection && styles.sectionGrid]}>
-      {items.map((app) => (
-        <Pressable
-          accessibilityHint="Opens the app. Long press for app info."
-          accessibilityLabel={app.name}
-          accessibilityRole="button"
-          delayLongPress={350}
-          key={app.id}
-          onLongPress={() => router.push({ pathname: "/apps/[id]", params: { id: app.id } })}
-          onPress={() => router.push({ pathname: "/web/[id]", params: { id: app.id } })}
-          style={({ pressed }) => [styles.tile, pressed && styles.tilePressed]}
-        >
-          <AppIcon iconUrl={app.iconUrl} name={app.name} size={62} />
-          <Text numberOfLines={1} style={styles.tileLabel}>
-            {app.name}
-          </Text>
-        </Pressable>
-      ))}
-    </View>
-  );
+  // Nothing to search before the first app exists.
+  const nothingToSearch = directory !== null && apps.length === 0 && !hasTeams;
 
   return (
-    <View style={styles.container}>
-      <StatusBar style="auto" />
+    <>
+      {nothingToSearch ? null : (
+        <Stack.SearchBar
+          autoCapitalize="none"
+          hideWhenScrolling={hideSearchOnScroll}
+          onCancelButtonPress={() => setQuery("")}
+          onChangeText={(event) => setQuery(event.nativeEvent.text)}
+          placeholder="Search Apps"
+          placement="stacked"
+        />
+      )}
       <TabRootToolbar />
-      <ScrollView
-        contentContainerStyle={styles.scroll}
-        contentInsetAdjustmentBehavior="automatic"
+      <List
+        onRefresh={directory || loadFailed ? () => void onRefresh() : undefined}
         ref={scrollView}
-        refreshControl={
-          <RefreshControl
-            refreshing={refreshing}
-            onRefresh={() => void onRefresh()}
-            tintColor={colors.accent}
-          />
-        }
-        showsVerticalScrollIndicator={false}
+        refreshing={refreshing}
       >
-        {firstPage ? (
-          <Pressable
-            accessibilityHint={needYou.length === 1 ? "Opens the page" : "Shows your open pages"}
-            accessibilityLabel={`${pagesNeedYouLabel(needYou.length)}. ${firstPage.title}`}
-            accessibilityRole="button"
-            onPress={() =>
-              needYou.length === 1
-                ? router.push({ pathname: "/pages/[id]", params: { id: firstPage.id } })
-                : router.push("/oncall")
-            }
-            style={({ pressed }) => [styles.pageRow, pressed && styles.rowPressed]}
-          >
-            <SymbolView name="bell.badge.fill" size={17} tintColor={colors.danger} />
-            <View style={styles.pageCopy}>
-              <Text style={styles.pageTitle}>{pagesNeedYouLabel(needYou.length)}</Text>
-              <Text numberOfLines={1} style={styles.pageDetail}>
-                {firstPage.groupName} · {firstPage.title}
-              </Text>
-            </View>
-            <SymbolView
-              name="chevron.right"
-              size={11}
-              tintColor={colors.danger}
-              weight="semibold"
-            />
-          </Pressable>
-        ) : null}
+        {content}
+      </List>
+    </>
+  );
+}
 
-        {shift ? (
-          <Pressable
-            accessibilityHint="Shows your shifts and pages"
-            accessibilityLabel={onCallSummary(shift)}
-            accessibilityRole="button"
-            onPress={() => router.push("/oncall")}
-            style={({ pressed }) => [styles.waitingRow, pressed && styles.rowPressed]}
-          >
-            <View style={styles.rowIconSlot}>
-              <SymbolView name="bell.fill" size={13} tintColor={colors.accent} />
-            </View>
-            <Text numberOfLines={1} style={styles.waitingText}>
-              {onCallSummary(shift)}
-            </Text>
-            <SymbolView name="chevron.right" size={11} tintColor={colors.soft} weight="semibold" />
-          </Pressable>
-        ) : null}
+/**
+ * A team's section, with the one-off tint after joining it: fades out over
+ * 1.6 s, or holds for 1.5 s and goes with Reduce Motion.
+ */
+function TeamSection({
+  highlighted,
+  onLayout,
+  children,
+}: {
+  highlighted: boolean;
+  onLayout: (y: number) => void;
+  children: ReactNode;
+}) {
+  const reduceMotion = useReduceMotion();
+  const [tint] = useState(() => new Animated.Value(0));
+  useEffect(() => {
+    if (!highlighted) return;
+    tint.setValue(1);
+    if (reduceMotion) {
+      const timer = setTimeout(() => tint.setValue(0), 1500);
+      return () => clearTimeout(timer);
+    }
+    const animation = Animated.timing(tint, {
+      toValue: 0,
+      duration: 1600,
+      delay: 750,
+      useNativeDriver: true,
+    });
+    animation.start();
+    return () => animation.stop();
+  }, [highlighted, reduceMotion, tint]);
 
-        {waiting > 0 ? (
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => router.push("/inbox")}
-            style={({ pressed }) => [styles.waitingRow, pressed && styles.rowPressed]}
-          >
-            <View style={styles.waitingDot} />
-            <Text style={styles.waitingText}>
-              {waiting === 1
-                ? "1 request is waiting on you"
-                : `${waiting} requests are waiting on you`}
-            </Text>
-            <SymbolView name="chevron.right" size={11} tintColor={colors.soft} weight="semibold" />
-          </Pressable>
-        ) : null}
-
-        {loading && apps.length === 0 && !hasTeams ? (
-          <ActivityIndicator color={colors.accent} style={styles.loading} />
-        ) : apps.length === 0 && !hasTeams ? (
-          <View style={styles.empty}>
-            <Text style={styles.emptyTitle}>
-              {loadError ? "Couldn’t load your apps" : "Your apps live here"}
-            </Text>
-            <Text style={styles.emptyBody}>
-              {loadError
-                ? "Pull down to try again."
-                : "Register any web app you run and open it here, already signed in with SHark. Ask an agent, or run:"}
-            </Text>
-            {loadError ? null : (
-              <View style={styles.command}>
-                <Text selectable style={styles.commandText}>
-                  {ADD_APP_COMMAND}
-                </Text>
-              </View>
-            )}
-          </View>
-        ) : !hasTeams ? (
-          renderGrid(apps)
-        ) : (
-          <>
-            <View style={styles.sectionHeader}>
-              <Text accessibilityRole="header" style={styles.sectionTitle}>
-                Yours
-              </Text>
-            </View>
-            {sections.personal.length > 0 ? (
-              renderGrid(sections.personal, true)
-            ) : (
-              <Text style={styles.sectionEmpty}>Apps you add for yourself show up here.</Text>
-            )}
-            {sections.teams.map((section) => {
-              const highlighted = section.team.id === highlightTeam;
-              return (
-                <Animated.View
-                  key={section.team.id}
-                  onLayout={(event) =>
-                    sectionOffsets.current.set(section.team.id, event.nativeEvent.layout.y)
-                  }
-                  style={[
-                    styles.teamSection,
-                    highlighted && {
-                      backgroundColor: highlight.interpolate({
-                        inputRange: [0, 1],
-                        outputRange: ["rgba(231, 240, 237, 0)", "rgba(231, 240, 237, 1)"],
-                      }),
-                    },
-                  ]}
-                >
-                  <View style={styles.sectionHeader}>
-                    <Text accessibilityRole="header" numberOfLines={1} style={styles.sectionTitle}>
-                      {section.team.name}
-                    </Text>
-                    {section.memberCount !== null ? (
-                      <Text style={styles.sectionMeta}>
-                        {memberCountLabel(section.memberCount)}
-                      </Text>
-                    ) : null}
-                  </View>
-                  {section.apps.length > 0 ? (
-                    renderGrid(section.apps, true)
-                  ) : (
-                    <Text style={styles.sectionEmpty}>
-                      No apps yet. Share one from its app info, or add one with sharkctl.
-                    </Text>
-                  )}
-                </Animated.View>
-              );
-            })}
-          </>
-        )}
-      </ScrollView>
+  return (
+    <View onLayout={(event) => onLayout(event.nativeEvent.layout.y)}>
+      <Animated.View pointerEvents="none" style={[styles.tint, { opacity: tint }]} />
+      {children}
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: colors.paper,
-  },
-  scroll: {
-    paddingHorizontal: 24,
-    paddingBottom: 48,
-  },
-  brandRow: {
-    minHeight: 60,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-  },
-  brandGroup: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 9,
-  },
-  brandMark: {
-    width: 10,
-    height: 10,
-    borderRadius: 5,
-    backgroundColor: colors.accent,
-  },
-  brand: {
-    color: colors.ink,
-    fontFamily: fonts.semibold,
-    fontSize: 18,
-    letterSpacing: tightTracking(18),
-  },
-  headerActions: {
-    flexDirection: "row",
-    alignItems: "center",
-    marginRight: -10,
-  },
-  headerButton: {
-    width: 44,
-    height: 44,
-    alignItems: "center",
-    justifyContent: "center",
-    borderRadius: 22,
-  },
-  iconButtonPressed: {
-    backgroundColor: "#F0EFEC",
-    transform: [{ scale: 0.96 }],
-  },
-  headerBadge: {
-    position: "absolute",
-    top: 5,
-    right: 3,
-    minWidth: 18,
-    height: 18,
-    alignItems: "center",
-    justifyContent: "center",
-    paddingHorizontal: 5,
-    borderWidth: 2,
-    borderColor: colors.paper,
-    borderRadius: 9,
-    backgroundColor: colors.accent,
-  },
-  headerBadgeText: {
-    color: "#FFFFFF",
-    fontFamily: fonts.semibold,
-    fontSize: 10,
-  },
-  waitingRow: {
-    minHeight: 50,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: colors.line,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: colors.line,
-  },
-  rowPressed: {
-    opacity: 0.7,
-  },
-  /** Same footprint as the waiting dot so row text lines up. */
-  rowIconSlot: {
-    width: 8,
-    alignItems: "center",
-  },
-  waitingDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
-    backgroundColor: colors.accent,
-  },
-  waitingText: {
-    flex: 1,
-    color: colors.ink,
-    fontFamily: fonts.medium,
-    fontSize: 14,
-    letterSpacing: tightTracking(14),
-  },
-  loading: {
-    paddingVertical: 48,
-  },
-  pageRow: {
-    minHeight: 58,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 12,
-    marginBottom: 6,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: "#F1C9C2",
-    borderRadius: 14,
-    backgroundColor: "#FBEAE7",
-  },
-  pageCopy: {
-    minWidth: 0,
-    flex: 1,
-    gap: 1,
-  },
-  pageTitle: {
-    color: colors.danger,
-    fontFamily: fonts.semibold,
-    fontSize: 14,
-    letterSpacing: tightTracking(14),
-  },
-  pageDetail: {
-    color: colors.ink,
-    fontFamily: fonts.regular,
-    fontSize: 13,
-    letterSpacing: tightTracking(13),
-  },
-  teamSection: {
-    marginHorizontal: -12,
-    paddingHorizontal: 12,
-    paddingBottom: 4,
-    borderRadius: 16,
-  },
-  sectionHeader: {
-    flexDirection: "row",
-    alignItems: "baseline",
-    gap: 8,
-    paddingTop: 26,
-  },
-  sectionTitle: {
-    flexShrink: 1,
-    color: colors.muted,
-    fontFamily: fonts.semibold,
-    fontSize: 12,
-    letterSpacing: 0.5,
-    textTransform: "uppercase",
-  },
-  sectionMeta: {
-    color: colors.soft,
-    fontFamily: fonts.regular,
-    fontSize: 12,
-    letterSpacing: tightTracking(12),
-  },
-  sectionEmpty: {
-    paddingTop: 10,
-    color: colors.soft,
-    fontFamily: fonts.regular,
-    fontSize: 13,
-    lineHeight: 18,
-    letterSpacing: tightTracking(13),
-  },
-  grid: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    rowGap: 22,
-    paddingTop: 22,
-    marginHorizontal: -6,
-  },
-  sectionGrid: {
-    paddingTop: 14,
-  },
-  tile: {
-    width: "25%",
-    alignItems: "center",
-    gap: 7,
-    paddingHorizontal: 4,
-  },
-  tilePressed: {
-    opacity: 0.7,
-    transform: [{ scale: 0.96 }],
-  },
-  tileLabel: {
-    maxWidth: "100%",
-    color: colors.ink,
-    fontFamily: fonts.medium,
-    fontSize: 12,
-    lineHeight: 15,
-    letterSpacing: tightTracking(12),
-  },
-  empty: {
-    gap: 12,
-    paddingTop: 56,
-  },
-  emptyTitle: {
-    color: colors.ink,
-    fontFamily: fonts.semibold,
-    fontSize: 24,
-    lineHeight: 29,
-    letterSpacing: tightTracking(24),
-  },
-  emptyBody: {
-    color: colors.muted,
-    fontFamily: fonts.regular,
-    fontSize: 15,
-    lineHeight: 22,
-    letterSpacing: tightTracking(15),
+  emptyWithCommand: {
+    paddingBottom: space.m,
   },
   command: {
-    marginTop: 4,
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.line,
-    borderRadius: 10,
-    backgroundColor: "#F2F1ED",
+    alignSelf: "center",
+    maxWidth: 480,
+    borderRadius: radius.code,
+    borderCurve: "continuous",
+    backgroundColor: colors.cell,
   },
   commandText: {
-    color: colors.ink,
-    fontFamily: fonts.mono,
-    fontSize: 12,
-    lineHeight: 17,
+    paddingHorizontal: space.m,
+    paddingVertical: space.s,
+    fontFamily: "Menlo",
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  tint: {
+    position: "absolute",
+    top: metrics.sectionGap - space.xs,
+    right: -space.xs,
+    bottom: -space.xs,
+    left: -space.xs,
+    borderRadius: radius.section,
+    borderCurve: "continuous",
+    backgroundColor: colors.accentSoft,
   },
 });

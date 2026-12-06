@@ -1,41 +1,52 @@
 import { API_ERROR_CODE_CONSENT_REQUIRED, type AppDto } from "@hark/contracts";
 import * as Device from "expo-device";
-import { useLocalSearchParams, useNavigation, useRouter } from "expo-router";
+import { Stack, useFocusEffect, useLocalSearchParams, useNavigation, useRouter } from "expo-router";
 import { StatusBar } from "expo-status-bar";
-import { SymbolView } from "expo-symbols";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActionSheetIOS,
-  ActivityIndicator,
   Alert,
   Linking,
   Pressable,
-  ScrollView,
   StyleSheet,
-  Switch,
-  Text,
+  useColorScheme,
   View,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { WebView, type WebViewMessageEvent } from "react-native-webview";
 import type { ShouldStartLoadRequest } from "react-native-webview/lib/WebViewTypes";
-import { AppIcon } from "../../src/components/app-icon";
+import { ConsentView } from "../../src/components/web/consent-view";
+import { HoldHint } from "../../src/components/web/hold-hint";
+import { LaunchErrorView, SigningInView } from "../../src/components/web/launch-state";
+import { WebBarItems, type WebChrome, webHeaderOptions } from "../../src/components/web/web-header";
 import { ApiError, api } from "../../src/lib/api";
+import { getDirectoryGeneration } from "../../src/lib/app-directory";
 import { API_URL } from "../../src/lib/auth";
+import { isHttpUrl, openExternalLink } from "../../src/lib/inbox-body";
 import { previewApps } from "../../src/lib/inbox-preview";
-import { colors, fonts, tightTracking } from "../../src/lib/theme";
+import { onKeyCommand } from "../../src/lib/key-commands";
+import { useLayout } from "../../src/lib/layout";
+import { backOr } from "../../src/lib/navigation";
 import {
   buildBridgeScript,
   buildResolveScript,
   cacheApps,
   cachedApp,
+  getCachedStripColor,
+  hostOf,
   isAppOrigin,
+  isDarkColor,
+  isEdgeToEdgeApp,
   originOf,
   parseBridgeMessage,
   pickStripColor,
   resolveLaunchUrl,
+  setCachedStripColor,
+  setEdgeToEdgeApp,
   webViewSource,
 } from "../../src/lib/web-apps";
+import { clearWebsiteDataForOrigin } from "../../src/lib/website-data";
+import { paletteForScheme } from "../../src/ui/tokens";
 
 type Phase = "loading" | "consent" | "ready" | "error";
 
@@ -48,32 +59,77 @@ interface Pass {
 const PASS_REUSE_MARGIN_MS = 30_000;
 const SHARK_ORIGIN = originOf(API_URL);
 
+/**
+ * A web app, signed in with a SHark pass.
+ *
+ * iPhone and compact windows keep the chromeless contract web-app authors
+ * build for: no header, a status strip in the page's colour, a two-finger
+ * hold for the SHark menu, the left-edge swipe walking page history first.
+ * The first opens teach the gesture with a Liquid Glass hint.
+ *
+ * iPad regular windows get the native navigation bar in the page's colour
+ * with glass items: Close, Back, Forward, Reload; Open in Safari, App Info,
+ * Switch App, and More (Stop Signing In).
+ *
+ * First-party pages on SHark's own origin post the pass to `/apps/enter` with
+ * `X-Shark-Entry: 1` so the web view receives a SHark browser session without
+ * leaking the pass in the URL.
+ */
 export default function WebAppScreen() {
   const params = useLocalSearchParams<{ id: string; url?: string }>();
   const id = String(params.id);
   const router = useRouter();
   const navigation = useNavigation();
   const insets = useSafeAreaInsets();
+  const colorScheme = useColorScheme();
+  const schemeKey = colorScheme === "dark" ? "dark" : "light";
+  const activePalette = paletteForScheme(colorScheme);
   const simulatorPreview = __DEV__ && !Device.isDevice;
   const webView = useRef<WebView>(null);
-  const prefetched = useRef<Pass | null>(null);
+  // The pass requested while a third-party page starts loading; the page's
+  // first getToken() takes it (or a fresh one if it failed or is expiring).
+  const prefetched = useRef<Promise<Pass> | null>(null);
   const currentUrl = useRef<string | null>(null);
+  const mounted = useRef(true);
+  const startSeq = useRef(0);
   const [app, setApp] = useState<AppDto | null>(() => cachedApp(id) ?? null);
   const [phase, setPhase] = useState<Phase>("loading");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  // The app is gone (404): trying again can't help, only Back to SHark.
+  const [removed, setRemoved] = useState(false);
+  // "Signing you in…" stays over the web view until its first page has
+  // loaded, so opening an app never shows a blank page.
+  const [pageLoaded, setPageLoaded] = useState(false);
   const [canGoBack, setCanGoBack] = useState(false);
-  const [stripColor, setStripColor] = useState("#FFFFFF");
+  const [canGoForward, setCanGoForward] = useState(false);
+  // iPad-sized windows get the native bar instead of the hidden two-finger menu.
+  const { regular } = useLayout();
+  const [stripColor, setStripColor] = useState(
+    () => getCachedStripColor(id, schemeKey) ?? activePalette.background,
+  );
   const [reloadKey, setReloadKey] = useState(0);
   // Pass posted by the first load of an app on SHark's own origin.
   const [entryPass, setEntryPass] = useState<string | null>(null);
+  // Safari's rule: a page that sets viewport-fit=cover draws under the status
+  // bar and home indicator and handles the edges with env(safe-area-inset-*).
+  const [edgeToEdge, setEdgeToEdge] = useState(() => isEdgeToEdgeApp(id));
 
-  const close = useCallback(() => {
-    if (router.canGoBack()) router.back();
-    else router.replace("/apps");
-  }, [router]);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  // Keep the default strip color in sync when appearance changes before the page reports a theme.
+  useEffect(() => {
+    setStripColor(getCachedStripColor(id, schemeKey) ?? paletteForScheme(schemeKey).background);
+  }, [id, schemeKey]);
+
+  const close = useCallback(() => backOr("/apps"), []);
 
   const issuePass = useCallback(
-    async (input: Parameters<typeof api.getAppPass>[1] = {}): Promise<Pass> => {
+    async (generation: number, input: Parameters<typeof api.getAppPass>[1] = {}): Promise<Pass> => {
       if (simulatorPreview) {
         return {
           token: `preview.${Date.now().toString(36)}.pass`,
@@ -81,40 +137,69 @@ export default function WebAppScreen() {
         };
       }
       const result = await api.getAppPass(id, input);
-      cacheApps([result.app]);
-      setApp(result.app);
+      if (mounted.current && generation === getDirectoryGeneration()) {
+        cacheApps([result.app], generation);
+        setApp(result.app);
+      }
       return { token: result.token, expiresAt: Date.parse(result.expiresAt) };
     },
     [id, simulatorPreview],
   );
 
-  // A first-party page spends its pass on entry; any other app keeps it for getToken().
-  const prepareEntry = useCallback((origin: string, pass: Pass) => {
-    if (origin === SHARK_ORIGIN) setEntryPass(pass.token);
-    else prefetched.current = pass;
-  }, []);
-
   const start = useCallback(async () => {
+    const seq = ++startSeq.current;
+    const generation = getDirectoryGeneration();
+    const isCurrent = () =>
+      mounted.current && seq === startSeq.current && generation === getDirectoryGeneration();
+
     setPhase("loading");
     setErrorMessage(null);
+    setRemoved(false);
+    setPageLoaded(false);
+    setEntryPass(null);
+    prefetched.current = null;
+    currentUrl.current = null;
+    setCanGoBack(false);
+    setCanGoForward(false);
+    setEdgeToEdge(isEdgeToEdgeApp(id));
+
     try {
-      let current = cachedApp(id) ?? null;
+      let current = cachedApp(id, generation) ?? null;
       if (simulatorPreview) current = current ?? previewApps.find((item) => item.id === id) ?? null;
       else if (!current) current = (await api.getApp(id)).app;
-      if (!current) throw new Error("This app is no longer available.");
-      cacheApps([current]);
+      if (!isCurrent()) return;
+      if (!current) {
+        setRemoved(true);
+        throw new Error("This app is no longer available.");
+      }
+      cacheApps([current], generation);
       setApp(current);
       if (!current.consentedAt) {
         setPhase("consent");
         return;
       }
-      prepareEntry(current.origin, await issuePass());
-      setPhase("ready");
+      if (current.origin === SHARK_ORIGIN) {
+        // First-party pages on SHark's own origin post the pass to `/apps/enter`
+        // on initial navigation, so wait for the pass before mounting the WebView.
+        const pass = await issuePass(generation);
+        if (!isCurrent()) return;
+        setEntryPass(pass.token);
+        setPhase("ready");
+      } else {
+        // Third-party pages start loading while their pass is issued; a failure
+        // still ends in consent or the error view below.
+        const pass = issuePass(generation);
+        prefetched.current = pass;
+        setPhase("ready");
+        await pass;
+      }
     } catch (error) {
+      if (!isCurrent()) return;
       if (error instanceof ApiError && error.code === API_ERROR_CODE_CONSENT_REQUIRED) {
         setPhase("consent");
         return;
       }
+      if (error instanceof ApiError && error.status === 404) setRemoved(true);
       setErrorMessage(
         error instanceof ApiError && error.status === 404
           ? "This app was removed."
@@ -124,11 +209,41 @@ export default function WebAppScreen() {
       );
       setPhase("error");
     }
-  }, [id, issuePass, prepareEntry, simulatorPreview]);
+  }, [id, issuePass, simulatorPreview]);
 
   useEffect(() => {
     void start();
   }, [start]);
+
+  // Stable page actions, shared by the iPad bar, the SHark menu, and ⌘ keys.
+  const goBack = useCallback(() => webView.current?.goBack(), []);
+  const goForward = useCallback(() => webView.current?.goForward(), []);
+  const reload = useCallback(() => webView.current?.reload(), []);
+  const appId = app?.id;
+  const appUrlForSafari = app?.url;
+  // Safari never receives a pass, so the page opens signed out there.
+  const openInSafari = useCallback(() => {
+    const target = currentUrl.current ?? appUrlForSafari;
+    if (target) void openExternalLink(target, undefined, { confirmHttp: false });
+  }, [appUrlForSafari]);
+  const showAppInfo = useCallback(() => {
+    if (appId) router.push({ pathname: "/apps/[id]", params: { id: appId, from: "web" } });
+  }, [appId, router]);
+
+  // ⌘R, ⌘[, ⌘], and ⌘W from a hardware keyboard while this app is in front.
+  useFocusEffect(
+    useCallback(() => {
+      const subscriptions = [
+        onKeyCommand("reload", reload),
+        onKeyCommand("back", goBack),
+        onKeyCommand("forward", goForward),
+        onKeyCommand("close", close),
+      ];
+      return () => {
+        for (const unsubscribe of subscriptions) unsubscribe();
+      };
+    }, [close, goBack, goForward, reload]),
+  );
 
   // The left-edge swipe walks back through the page's history first and only
   // returns to SHark once the web view is on its first page.
@@ -158,29 +273,108 @@ export default function WebAppScreen() {
     [appOriginValue],
   );
 
-  // Catches its own errors (sets the error phase), so the consent view fires and forgets it.
   const approve = async (sharing: { shareName: boolean; shareEmail: boolean }) => {
     if (!app) return;
+    const seq = ++startSeq.current;
+    const generation = getDirectoryGeneration();
+    const isCurrent = () =>
+      mounted.current && seq === startSeq.current && generation === getDirectoryGeneration();
+
     setPhase("loading");
+    setPageLoaded(false);
     try {
       if (simulatorPreview) {
         const approved = { ...app, ...sharing, consentedAt: new Date().toISOString() };
-        cacheApps([approved]);
+        cacheApps([approved], generation);
         setApp(approved);
       }
-      prepareEntry(app.origin, await issuePass({ consent: true, ...sharing }));
+      const pass = await issuePass(generation, { consent: true, ...sharing });
+      if (!isCurrent()) return;
+      if (app.origin === SHARK_ORIGIN) {
+        setEntryPass(pass.token);
+      } else {
+        prefetched.current = Promise.resolve(pass);
+      }
       setPhase("ready");
     } catch (error) {
+      if (!isCurrent()) return;
       setErrorMessage(error instanceof Error ? error.message : "Couldn’t sign in.");
       setPhase("error");
     }
   };
 
-  const takePass = async (): Promise<string> => {
-    const cached = prefetched.current;
+  const takePass = async (generation: number): Promise<string> => {
+    const pending = prefetched.current;
     prefetched.current = null;
+    const cached = pending ? await pending.catch(() => null) : null;
+    if (generation !== getDirectoryGeneration()) {
+      throw new Error("unavailable");
+    }
     if (cached && cached.expiresAt - Date.now() > PASS_REUSE_MARGIN_MS) return cached.token;
-    return (await issuePass()).token;
+    return (await issuePass(generation)).token;
+  };
+
+  const stopSigningIn = useCallback(() => {
+    if (!app) return;
+    const targetApp = app;
+    Alert.alert(
+      `Stop Signing In to ${targetApp.name}?`,
+      `SHark will stop sending passes to ${hostOf(targetApp.origin)}. The app may keep you signed in until its own session ends.`,
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Stop Signing In",
+          style: "destructive",
+          onPress: () => {
+            const generation = getDirectoryGeneration();
+            const done = () => {
+              if (mounted.current && generation === getDirectoryGeneration()) close();
+            };
+            if (simulatorPreview) {
+              cacheApps([{ ...targetApp, consentedAt: null }], generation);
+              return done();
+            }
+            void Promise.all([
+              api
+                .revokeApp(targetApp.id)
+                .then((result) => cacheApps([result.app], generation))
+                .catch(() => {}),
+              clearWebsiteDataForOrigin(targetApp.origin),
+            ]).finally(done);
+          },
+        },
+      ],
+    );
+  }, [app, close, simulatorPreview]);
+
+  // The SHark menu: a two-finger hold on the page (or VoiceOver's action on
+  // the status strip). On iPad the same actions live in the bar; a hold there
+  // shows this sheet as a centred popover.
+  const showMenu = () => {
+    if (!app) return;
+    ActionSheetIOS.showActionSheetWithOptions(
+      {
+        title: app.name,
+        message: `Signed in with SHark on ${hostOf(app.origin)}`,
+        options: [
+          "Back to SHark",
+          "Reload",
+          "Open in Safari",
+          "App Info",
+          "Stop Signing In",
+          "Cancel",
+        ],
+        destructiveButtonIndex: 4,
+        cancelButtonIndex: 5,
+      },
+      (index) => {
+        if (index === 0) close();
+        else if (index === 1) reload();
+        else if (index === 2) openInSafari();
+        else if (index === 3) showAppInfo();
+        else if (index === 4) stopSigningIn();
+      },
+    );
   };
 
   const onMessage = (event: WebViewMessageEvent) => {
@@ -193,10 +387,20 @@ export default function WebAppScreen() {
       isAppOrigin(event.nativeEvent.url, app.origin) &&
       topUrl !== null &&
       isAppOrigin(topUrl, app.origin);
+    const generation = getDirectoryGeneration();
+    if (message.type === "viewport") {
+      if (!fromAppOrigin) return;
+      setEdgeToEdgeApp(id, message.cover, generation);
+      setEdgeToEdge(message.cover);
+      return;
+    }
     if (message.type === "theme") {
       if (!fromAppOrigin) return;
       const color = pickStripColor(message.color, message.background);
-      if (color) setStripColor(color);
+      if (color) {
+        setCachedStripColor(id, schemeKey, color, generation);
+        setStripColor(color);
+      }
       return;
     }
     if (message.type === "close") {
@@ -208,11 +412,13 @@ export default function WebAppScreen() {
       return;
     }
     if (!fromAppOrigin) return;
-    void takePass()
+    void takePass(generation)
       .then((token) => {
+        if (!mounted.current || generation !== getDirectoryGeneration()) return;
         webView.current?.injectJavaScript(buildResolveScript(app.origin, message.id, { token }));
       })
       .catch((error: unknown) => {
+        if (!mounted.current || generation !== getDirectoryGeneration()) return;
         const code =
           error instanceof ApiError && error.code === API_ERROR_CODE_CONSENT_REQUIRED
             ? "consent_required"
@@ -223,23 +429,32 @@ export default function WebAppScreen() {
       });
   };
 
+  // Every top-frame exit is confirmed with its destination (with SSHuv exempt
+  // via openExternalLink); links back into SHark are dropped by the shared link policy.
   const openOutside = (url: string) => {
     if (!app) return;
-    // Every top-frame navigation off the app's origin is confirmed, including
-    // custom URL schemes: a page must not hand the phone to another app silently.
-    const web = /^https?:/i.test(url) && originOf(url) !== null;
-    Alert.alert(
-      `This link leaves ${app.name}`,
-      web
-        ? `It opens in Safari. Your SHark sign-in stays with ${new URL(app.origin).host}.`
-        : `It opens another app. Your SHark sign-in stays with ${new URL(app.origin).host}.`,
-      [
-        { text: `Stay in ${app.name}`, style: "cancel" },
-        {
-          text: web ? "Open in Safari" : "Open",
-          onPress: () => void Linking.openURL(url).catch(() => {}),
-        },
-      ],
+    const appName = app.name;
+    const signInHost = hostOf(app.origin);
+    void openExternalLink(
+      url,
+      {
+        openUrl: (target) => Linking.openURL(target),
+        confirm: (target, label) =>
+          new Promise((resolve) => {
+            const web = isHttpUrl(target);
+            Alert.alert(
+              web ? `This Link Leaves ${appName}` : "Open in Another App?",
+              web
+                ? `It opens ${label} in Safari. Your SHark sign-in stays with ${signInHost}.`
+                : `${appName} wants to open ${target}`,
+              [
+                { text: `Stay in ${appName}`, style: "cancel", onPress: () => resolve(false) },
+                { text: web ? "Open in Safari" : "Open", onPress: () => resolve(true) },
+              ],
+            );
+          }),
+      },
+      { confirmHttp: true },
     );
   };
 
@@ -252,280 +467,164 @@ export default function WebAppScreen() {
     return false;
   };
 
-  const stopSigningIn = () => {
-    if (!app) return;
-    Alert.alert(
-      `Stop signing in to ${app.name}?`,
-      `SHark will stop sending passes to ${new URL(app.origin).host}. The app may keep you signed in until its own session ends.`,
-      [
-        { text: "Cancel", style: "cancel" },
-        {
-          text: "Stop signing in",
-          style: "destructive",
-          onPress: () => {
-            const done = () => close();
-            if (simulatorPreview) return done();
-            void api
-              .revokeApp(app.id)
-              .then((result) => cacheApps([result.app]))
-              .catch(() => {})
-              .finally(done);
-          },
-        },
-      ],
-    );
-  };
+  const failed = phase === "error" || (phase === "ready" && !launchUrl);
+  const ready = phase === "ready" && app !== null && launchUrl !== null;
+  const chrome: WebChrome = phase === "consent" ? "close" : regular ? "bar" : "none";
+  const appName = app?.name ?? "";
+  const headerOptions = useMemo(
+    () => webHeaderOptions(chrome, { color: stripColor, title: appName }, colorScheme),
+    [appName, chrome, colorScheme, stripColor],
+  );
 
-  const showMenu = () => {
-    if (!app) return;
-    const options = [
-      "Back to SHark",
-      "Reload",
-      "Open in Safari",
-      "App info",
-      "Stop signing in",
-      "Cancel",
-    ];
-    ActionSheetIOS.showActionSheetWithOptions(
-      {
-        title: app.name,
-        message: `Signed in with SHark on ${new URL(app.origin).host}`,
-        options,
-        destructiveButtonIndex: 4,
-        cancelButtonIndex: 5,
-      },
-      (index) => {
-        if (index === 0) close();
-        else if (index === 1) webView.current?.reload();
-        else if (index === 2) {
-          // Safari never receives a pass, so the page opens signed out there.
-          void Linking.openURL(currentUrl.current ?? app.url).catch(() => {});
-        } else if (index === 3) router.push({ pathname: "/apps/[id]", params: { id: app.id } });
-        else if (index === 4) stopSigningIn();
-      },
-    );
-  };
-
+  let content: ReactNode;
   if (phase === "consent" && app) {
-    return (
+    content = (
       <ConsentView app={app} onApprove={(sharing) => void approve(sharing)} onCancel={close} />
     );
-  }
-
-  if (phase === "error" || (phase === "ready" && !launchUrl)) {
-    return (
-      <View style={[styles.center, { paddingTop: insets.top }]}>
+  } else if (failed) {
+    content = (
+      <>
         <StatusBar style="auto" />
-        {app ? <AppIcon iconUrl={app.iconUrl} name={app.name} size={56} /> : null}
-        <Text style={styles.centerTitle}>Couldn’t open {app?.name ?? "this app"}</Text>
-        <Text style={styles.centerBody}>{errorMessage ?? "Something went wrong."}</Text>
-        <View style={styles.centerActions}>
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => void start()}
-            style={({ pressed }) => [styles.primaryButton, pressed && styles.pressed]}
-          >
-            <Text style={styles.primaryButtonText}>Try again</Text>
-          </Pressable>
-          <Pressable accessibilityRole="button" onPress={close} style={styles.textButton}>
-            <Text style={styles.textButtonLabel}>Back to SHark</Text>
-          </Pressable>
-        </View>
-      </View>
+        <LaunchErrorView
+          app={app}
+          message={errorMessage ?? "Something went wrong."}
+          onClose={close}
+          onRetry={removed ? undefined : () => void start()}
+        />
+      </>
     );
-  }
-
-  if (phase !== "ready" || !app || !launchUrl) {
-    return (
-      <View style={[styles.center, { paddingTop: insets.top }]}>
+  } else if (!ready || !app || !launchUrl) {
+    content = (
+      <>
         <StatusBar style="auto" />
-        {app ? <AppIcon iconUrl={app.iconUrl} name={app.name} size={64} /> : null}
-        <Text style={styles.centerTitle}>Signing you in…</Text>
-        <Text style={styles.centerBody}>
-          {app ? `Getting your SHark pass for ${new URL(app.origin).host}` : "Opening app"}
-        </Text>
-        <ActivityIndicator color={colors.accent} style={styles.spinner} />
-        <Pressable accessibilityRole="button" onPress={close} style={styles.textButton}>
-          <Text style={styles.textButtonLabel}>Back to SHark</Text>
-        </Pressable>
-      </View>
+        <SigningInView app={app} />
+      </>
     );
-  }
-
-  return (
-    <View style={[styles.container, { backgroundColor: stripColor }]}>
-      <StatusBar style="dark" />
-      <View style={[styles.toolbarSafeArea, { paddingTop: insets.top }]}>
-        <View style={styles.toolbar}>
-          <Pressable
-            accessibilityLabel="Back to SHark"
-            accessibilityHint="Closes this app and returns to SHark"
+  } else {
+    content = (
+      <View style={[styles.container, { backgroundColor: stripColor }]}>
+        <StatusBar style={isDarkColor(stripColor) ? "light" : "dark"} />
+        {chrome === "bar" ? null : edgeToEdge ? (
+          // Edge to edge, nothing native may sit on the page: the menu button is
+          // for VoiceOver only (an action on an element that takes no touches).
+          // Everyone else opens the menu with a two-finger hold on the page.
+          <View
+            accessibilityActions={[{ name: "activate" }]}
+            accessibilityHint="Shows SHark options"
+            accessibilityLabel="SHark menu"
             accessibilityRole="button"
-            onPress={close}
-            style={({ pressed }) => [styles.toolbarButton, pressed && styles.pressed]}
-          >
-            <SymbolView name="chevron.left" size={16} tintColor={colors.ink} weight="semibold" />
-            <Text style={styles.toolbarLabel}>SHark</Text>
-          </Pressable>
-          <Text numberOfLines={1} style={styles.toolbarTitle}>
-            {app.name}
-          </Text>
+            accessible
+            onAccessibilityAction={(event) => {
+              if (event.nativeEvent.actionName === "activate") showMenu();
+            }}
+            pointerEvents="none"
+            style={[styles.menuOverlay, { height: insets.top }]}
+          />
+        ) : (
+          /*
+            iOS keeps status-bar touches for itself, so this strip mainly serves
+            VoiceOver; people open the menu with a two-finger hold on the page.
+          */
           <Pressable
-            accessibilityLabel="App options"
+            accessibilityHint="Shows SHark options"
+            accessibilityLabel="SHark menu"
             accessibilityRole="button"
+            delayLongPress={400}
+            onLongPress={showMenu}
             onPress={showMenu}
-            style={({ pressed }) => [styles.toolbarMenu, pressed && styles.pressed]}
-          >
-            <SymbolView name="ellipsis" size={20} tintColor={colors.ink} weight="semibold" />
-          </Pressable>
-        </View>
-      </View>
-      <WebView
-        allowsBackForwardNavigationGestures={canGoBack}
-        allowsInlineMediaPlayback
-        applicationNameForUserAgent="SHark"
-        contentInsetAdjustmentBehavior="automatic"
-        injectedJavaScriptBeforeContentLoaded={bridgeScript}
-        injectedJavaScriptBeforeContentLoadedForMainFrameOnly
-        key={reloadKey}
-        onContentProcessDidTerminate={() => {
-          // A spent entry pass cannot be posted again; fetch a fresh one first.
-          if (app.origin !== SHARK_ORIGIN) return setReloadKey((key) => key + 1);
-          void issuePass()
-            .then((pass) => {
-              setEntryPass(pass.token);
+            style={{ height: insets.top, backgroundColor: stripColor }}
+          />
+        )}
+        <WebView
+          allowsBackForwardNavigationGestures={canGoBack}
+          allowsInlineMediaPlayback
+          applicationNameForUserAgent="SHark"
+          // Edge to edge, WebKit gets the real safe area, so the page's
+          // env(safe-area-inset-*) values are the device's, not 0.
+          automaticallyAdjustContentInsets={!edgeToEdge}
+          contentInsetAdjustmentBehavior={edgeToEdge ? "never" : "automatic"}
+          injectedJavaScriptBeforeContentLoaded={bridgeScript}
+          injectedJavaScriptBeforeContentLoadedForMainFrameOnly
+          key={reloadKey}
+          onContentProcessDidTerminate={() => {
+            const generation = getDirectoryGeneration();
+            // A spent entry pass cannot be posted again; fetch a fresh one first.
+            if (app.origin !== SHARK_ORIGIN) {
+              setPageLoaded(false);
               setReloadKey((key) => key + 1);
-            })
-            .catch(() => {
-              setErrorMessage("The page stopped and couldn’t sign in again.");
-              setPhase("error");
-            });
-        }}
-        onError={(event) => {
-          setErrorMessage(event.nativeEvent.description || "The page couldn’t be loaded.");
-          setPhase("error");
-        }}
-        onMessage={onMessage}
-        onNavigationStateChange={(state) => {
-          currentUrl.current = state.url;
-          setCanGoBack(state.canGoBack);
-        }}
-        onOpenWindow={(event) => {
-          const target = event.nativeEvent.targetUrl;
-          if (isAppOrigin(target, app.origin)) {
-            webView.current?.injectJavaScript(
-              `window.location.assign(${JSON.stringify(target)}); true;`,
-            );
-          } else openOutside(target);
-        }}
-        onShouldStartLoadWithRequest={onShouldStartLoad}
-        originWhitelist={["*"]}
-        ref={webView}
-        source={source ?? { uri: launchUrl }}
-        // Matches the page so the home-indicator inset never shows a white band.
-        style={[styles.webView, { backgroundColor: stripColor }]}
-        webviewDebuggingEnabled={__DEV__}
-      />
-    </View>
-  );
-}
-
-function ConsentView({
-  app,
-  onApprove,
-  onCancel,
-}: {
-  app: AppDto;
-  onApprove: (sharing: { shareName: boolean; shareEmail: boolean }) => void;
-  onCancel: () => void;
-}) {
-  const insets = useSafeAreaInsets();
-  const [shareName, setShareName] = useState(app.shareName);
-  const [shareEmail, setShareEmail] = useState(app.shareEmail);
-  const host = new URL(app.origin).host;
+              return;
+            }
+            void issuePass(generation)
+              .then((pass) => {
+                if (!mounted.current || generation !== getDirectoryGeneration()) return;
+                setEntryPass(pass.token);
+                setPageLoaded(false);
+                setReloadKey((key) => key + 1);
+              })
+              .catch(() => {
+                if (!mounted.current || generation !== getDirectoryGeneration()) return;
+                setErrorMessage("The page stopped and couldn’t sign in again.");
+                setPhase("error");
+              });
+          }}
+          onError={(event) => {
+            setErrorMessage(event.nativeEvent.description || "The page couldn’t be loaded.");
+            setPhase("error");
+          }}
+          onLoadEnd={() => setPageLoaded(true)}
+          onMessage={onMessage}
+          onNavigationStateChange={(state) => {
+            currentUrl.current = state.url;
+            setCanGoBack(state.canGoBack);
+            setCanGoForward(state.canGoForward);
+          }}
+          onOpenWindow={(event) => {
+            const target = event.nativeEvent.targetUrl;
+            if (isAppOrigin(target, app.origin)) {
+              webView.current?.injectJavaScript(
+                `window.location.assign(${JSON.stringify(target)}); true;`,
+              );
+            } else openOutside(target);
+          }}
+          onShouldStartLoadWithRequest={onShouldStartLoad}
+          originWhitelist={["*"]}
+          ref={webView}
+          source={source ?? { uri: launchUrl }}
+          // Matches the page so the home-indicator inset never shows a white band.
+          style={[styles.webView, { backgroundColor: stripColor }]}
+          webviewDebuggingEnabled={__DEV__}
+        />
+        {chrome === "bar" ? null : <HoldHint top={insets.top} />}
+        {pageLoaded ? null : (
+          <View style={styles.cover}>
+            <StatusBar style="auto" />
+            <SigningInView app={app} />
+          </View>
+        )}
+      </View>
+    );
+  }
 
   return (
-    <View style={[styles.consent, { paddingTop: insets.top, paddingBottom: insets.bottom + 12 }]}>
-      <StatusBar style="auto" />
-      <View style={styles.consentHeader}>
-        <Pressable
-          accessibilityLabel="Close"
-          accessibilityRole="button"
-          onPress={onCancel}
-          style={({ pressed }) => [styles.closeButton, pressed && styles.pressed]}
-        >
-          <SymbolView name="xmark" size={13} tintColor={colors.ink} weight="semibold" />
-        </Pressable>
-      </View>
-      <ScrollView contentContainerStyle={styles.consentScroll}>
-        <View style={styles.identity}>
-          <AppIcon iconUrl={app.iconUrl} name={app.name} size={56} />
-          <View style={styles.identityCopy}>
-            <Text style={styles.consentTitle}>Sign in to {app.name}?</Text>
-            <Text style={styles.consentHost}>{host}</Text>
-          </View>
-        </View>
-        <Text style={styles.consentBody}>
-          SHark gives {app.name} a one-time pass that proves it’s you. It only works on this site
-          and expires in 2 minutes.
-        </Text>
-        <Text style={styles.sectionLabel}>Shared with {app.name}</Text>
-        <View style={styles.shareRow}>
-          <View style={styles.shareCopy}>
-            <Text style={styles.shareLabel}>SHark ID</Text>
-            <Text style={styles.shareValue}>A private ID made just for this app</Text>
-          </View>
-          <Text style={styles.always}>Always</Text>
-        </View>
-        <SharingSwitch label="Name" onChange={setShareName} value={shareName} />
-        <SharingSwitch label="Email" onChange={setShareEmail} value={shareEmail} />
-      </ScrollView>
-      <View style={styles.consentActions}>
-        <Pressable
-          accessibilityRole="button"
-          onPress={() => onApprove({ shareName, shareEmail })}
-          style={({ pressed }) => [styles.primaryButton, pressed && styles.pressed]}
-        >
-          <Text style={styles.primaryButtonText}>Continue</Text>
-        </Pressable>
-        <Pressable accessibilityRole="button" onPress={onCancel} style={styles.textButton}>
-          <Text style={styles.textButtonLabel}>Not now</Text>
-        </Pressable>
-        {app.team ? (
-          <Text style={styles.footnote}>
-            Shared with {app.team.name}
-            {app.addedBy ? ` · ${app.addedBy} added this` : ""}
-          </Text>
-        ) : app.createdBy ? (
-          <Text style={styles.footnote}>Added by {app.createdBy}</Text>
-        ) : null}
-      </View>
-    </View>
-  );
-}
-
-function SharingSwitch({
-  label,
-  value,
-  onChange,
-}: {
-  label: string;
-  value: boolean;
-  onChange: (value: boolean) => void;
-}) {
-  return (
-    <View style={styles.shareRow}>
-      <View style={styles.shareCopy}>
-        <Text style={styles.shareLabel}>{label}</Text>
-        <Text style={styles.shareValue}>{value ? "Shared" : "Not shared"}</Text>
-      </View>
-      <Switch
-        accessibilityLabel={`Share ${label.toLowerCase()}`}
-        onValueChange={onChange}
-        trackColor={{ true: colors.accent, false: colors.line }}
-        value={value}
-      />
-    </View>
+    <>
+      <Stack.Screen options={headerOptions} />
+      {chrome === "bar" ? (
+        <WebBarItems
+          app={app}
+          canGoBack={canGoBack}
+          canGoForward={canGoForward}
+          onBack={goBack}
+          onClose={close}
+          onForward={goForward}
+          onInfo={showAppInfo}
+          onReload={reload}
+          onSafari={openInSafari}
+          onStopSigningIn={stopSigningIn}
+          ready={ready}
+        />
+      ) : null}
+      {content}
+    </>
   );
 }
 
@@ -533,197 +632,22 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
   },
-  toolbarSafeArea: { backgroundColor: colors.paper },
-  toolbar: {
-    minHeight: 52,
-    flexDirection: "row",
-    alignItems: "center",
-    paddingHorizontal: 12,
-    gap: 12,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: colors.line,
-  },
-  toolbarButton: {
-    minHeight: 44,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    paddingHorizontal: 4,
-  },
-  toolbarLabel: { fontFamily: fonts.semibold, fontSize: 16, color: colors.ink },
-  toolbarTitle: {
-    flex: 1,
-    fontFamily: fonts.medium,
-    fontSize: 15,
-    color: colors.muted,
-    textAlign: "center",
-  },
-  toolbarMenu: { minHeight: 44, minWidth: 44, alignItems: "center", justifyContent: "center" },
   webView: {
     flex: 1,
   },
-  center: {
-    flex: 1,
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 10,
-    paddingHorizontal: 32,
-    backgroundColor: colors.paper,
+  cover: {
+    position: "absolute",
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    zIndex: 5,
   },
-  centerTitle: {
-    marginTop: 8,
-    color: colors.ink,
-    fontFamily: fonts.semibold,
-    fontSize: 17,
-    textAlign: "center",
-    letterSpacing: tightTracking(17),
-  },
-  centerBody: {
-    color: colors.muted,
-    fontFamily: fonts.regular,
-    fontSize: 13,
-    lineHeight: 18,
-    textAlign: "center",
-    letterSpacing: tightTracking(13),
-  },
-  centerActions: {
-    alignSelf: "stretch",
-    gap: 4,
-    marginTop: 18,
-  },
-  spinner: {
-    marginTop: 8,
-  },
-  consent: {
-    flex: 1,
-    backgroundColor: colors.paper,
-  },
-  consentHeader: {
-    minHeight: 52,
-    justifyContent: "center",
-    paddingHorizontal: 16,
-  },
-  closeButton: {
-    width: 34,
-    height: 34,
-    alignItems: "center",
-    justifyContent: "center",
-    borderRadius: 17,
-    backgroundColor: colors.accentSoft,
-  },
-  consentScroll: {
-    paddingHorizontal: 24,
-    paddingTop: 20,
-    paddingBottom: 24,
-  },
-  identity: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 14,
-  },
-  identityCopy: {
-    minWidth: 0,
-    flex: 1,
-    gap: 3,
-  },
-  consentTitle: {
-    color: colors.ink,
-    fontFamily: fonts.semibold,
-    fontSize: 22,
-    lineHeight: 27,
-    letterSpacing: tightTracking(22),
-  },
-  consentHost: {
-    color: colors.muted,
-    fontFamily: fonts.regular,
-    fontSize: 13,
-    letterSpacing: tightTracking(13),
-  },
-  consentBody: {
-    marginTop: 20,
-    color: colors.ink,
-    fontFamily: fonts.regular,
-    fontSize: 15,
-    lineHeight: 22,
-    letterSpacing: tightTracking(15),
-  },
-  sectionLabel: {
-    marginTop: 26,
-    paddingBottom: 8,
-    color: colors.muted,
-    fontFamily: fonts.semibold,
-    fontSize: 12,
-    letterSpacing: 0.5,
-    textTransform: "uppercase",
-  },
-  shareRow: {
-    minHeight: 56,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 12,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: colors.line,
-  },
-  shareCopy: {
-    minWidth: 0,
-    flex: 1,
-    gap: 1,
-  },
-  shareLabel: {
-    color: colors.ink,
-    fontFamily: fonts.medium,
-    fontSize: 14,
-    letterSpacing: tightTracking(14),
-  },
-  shareValue: {
-    color: colors.muted,
-    fontFamily: fonts.regular,
-    fontSize: 12,
-    letterSpacing: tightTracking(12),
-  },
-  always: {
-    color: colors.soft,
-    fontFamily: fonts.regular,
-    fontSize: 12,
-  },
-  consentActions: {
-    gap: 4,
-    paddingHorizontal: 24,
-  },
-  primaryButton: {
-    minHeight: 52,
-    alignItems: "center",
-    justifyContent: "center",
-    borderRadius: 26,
-    backgroundColor: colors.accent,
-  },
-  primaryButtonText: {
-    color: colors.accentForeground,
-    fontFamily: fonts.medium,
-    fontSize: 16,
-    letterSpacing: tightTracking(16),
-  },
-  pressed: {
-    opacity: 0.85,
-    transform: [{ scale: 0.98 }],
-  },
-  textButton: {
-    minHeight: 44,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  textButtonLabel: {
-    color: colors.muted,
-    fontFamily: fonts.medium,
-    fontSize: 14,
-    letterSpacing: tightTracking(14),
-  },
-  footnote: {
-    color: colors.soft,
-    fontFamily: fonts.regular,
-    fontSize: 12,
-    lineHeight: 17,
-    textAlign: "center",
-    letterSpacing: tightTracking(12),
+  menuOverlay: {
+    position: "absolute",
+    top: 0,
+    right: 0,
+    left: 0,
+    zIndex: 1,
   },
 });

@@ -33,12 +33,13 @@ vi.mock("./api", () => ({
 }));
 
 import {
+  clearDirectoryForSignOut,
   getDirectoryGeneration,
   publishInboxCounts,
   refreshDirectory,
   setDirectoryUser,
 } from "./app-directory";
-import { cachedApp } from "./web-apps";
+import { cacheApps, cachedApp } from "./web-apps";
 
 function makeApp(id: string, name: string): AppDto {
   return {
@@ -165,6 +166,25 @@ describe("app-directory user scoping", () => {
     publishInboxCounts({ unread: 5, waiting: 3 });
 
     // Badge stayed at 0; nothing from user A wrote over it.
+    expect(state.badgeCounts).toEqual([0]);
+  });
+
+  it("clearDirectoryForSignOut unconditionally bumps generation, clears web-apps cache, and resets badge to 0", () => {
+    setDirectoryUser("user_a");
+    const genA = getDirectoryGeneration();
+    expect(cacheApps([makeApp("app_a", "A")], genA)).toBe(true);
+    expect(cachedApp("app_a")?.name).toBe("A");
+    state.badgeCounts.length = 0;
+
+    clearDirectoryForSignOut();
+    expect(getDirectoryGeneration()).toBeGreaterThan(genA);
+    expect(cachedApp("app_a")).toBeUndefined();
+    expect(cacheApps([makeApp("app_late", "Late")], genA)).toBe(false);
+    expect(state.badgeCounts).toEqual([0]);
+
+    // Calling clearDirectoryForSignOut again while already signed out still resets badge to 0.
+    state.badgeCounts.length = 0;
+    clearDirectoryForSignOut();
     expect(state.badgeCounts).toEqual([0]);
   });
 });

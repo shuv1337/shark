@@ -65,18 +65,31 @@ afterEach(() => {
 });
 
 describe("KeyboardShortcuts", () => {
-  it("never advertises unhandled web shortcuts and clears native commands on unmount", () => {
+  it("advertises web shortcuts only inside /web/ without a sheet on top, and clears native commands on unmount", () => {
     const app = { id: "app_1", name: "Status" } as AppDto;
-    const withoutSheet = buildKeyCommands([app], false);
-    const ids = withoutSheet.map((command) => command.id);
-    expect(ids).toEqual(["apps", "app:app_1", "inbox", "settings"]);
-    expect(ids).not.toContain("reload");
-    expect(ids).not.toContain("back");
-    expect(ids).not.toContain("forward");
-    expect(ids).not.toContain("close");
+    const outsideWeb = buildKeyCommands([app], false, false);
+    expect(outsideWeb.map((command) => command.id)).toEqual([
+      "apps",
+      "app:app_1",
+      "inbox",
+      "settings",
+    ]);
 
-    const withSheet = buildKeyCommands([app], true);
-    expect(withSheet.map((command) => command.id)).toEqual([
+    const insideWeb = buildKeyCommands([app], false, true);
+    expect(insideWeb.map((command) => command.id)).toEqual([
+      "apps",
+      "app:app_1",
+      "inbox",
+      "settings",
+      "reload",
+      "back",
+      "forward",
+      "close",
+    ]);
+    expect(insideWeb.find((command) => command.id === "close")?.title).toBe("Back to SHark");
+
+    const sheetOverWeb = buildKeyCommands([app], true, true);
+    expect(sheetOverWeb.map((command) => command.id)).toEqual([
       "apps",
       "app:app_1",
       "inbox",
@@ -85,24 +98,21 @@ describe("KeyboardShortcuts", () => {
       "closeSheetW",
     ]);
 
-    // Mounting KeyboardShortcuts on a /web/ route installs only handled shortcuts,
+    // Mounting KeyboardShortcuts on a /web/ route installs web shortcuts,
     // and unmounting clears native commands via setKeyCommands([]).
     KeyboardShortcuts();
-    expect(state.setKeyCommands).toHaveBeenCalledWith(
-      expect.arrayContaining([
-        expect.objectContaining({ id: "apps" }),
-        expect.objectContaining({ id: "app:app_1" }),
-        expect.objectContaining({ id: "inbox" }),
-        expect.objectContaining({ id: "settings" }),
-      ]),
-    );
     const installed =
       (state.setKeyCommands.mock.calls[0]?.[0] as Array<{ id: string }> | undefined) ?? [];
-    const installedIds = installed.map((item) => item.id);
-    expect(installedIds).not.toContain("reload");
-    expect(installedIds).not.toContain("back");
-    expect(installedIds).not.toContain("forward");
-    expect(installedIds).not.toContain("close");
+    expect(installed.map((item) => item.id)).toEqual([
+      "apps",
+      "app:app_1",
+      "inbox",
+      "settings",
+      "reload",
+      "back",
+      "forward",
+      "close",
+    ]);
 
     for (const cleanup of state.cleanups) cleanup();
     expect(state.setKeyCommands).toHaveBeenLastCalledWith([]);

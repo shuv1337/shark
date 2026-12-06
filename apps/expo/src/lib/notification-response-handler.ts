@@ -109,6 +109,23 @@ export interface NotificationTapGate {
   receiveLaunch(response: Notifications.NotificationResponse): void;
   /** Updates readiness; when ready, sets the current path right before draining queued taps. */
   setReady(ready: boolean, onBeforeDrain?: () => void): void;
+  /** Drops any queued navigating taps/escalations and clears the native last-response cache. */
+  clearPending(): void;
+}
+
+const tapGateResetters = new Set<() => void>();
+
+/** Registers a mounted tap gate so sign-out and account deletion can clear queued taps/escalations. */
+export function registerNotificationTapGateReset(reset: () => void): () => void {
+  tapGateResetters.add(reset);
+  return () => {
+    tapGateResetters.delete(reset);
+  };
+}
+
+/** Clears pending queued notification taps/escalations across all active tap gates. */
+export function clearPendingNotificationTaps(): void {
+  for (const reset of tapGateResetters) reset();
 }
 
 /**
@@ -165,6 +182,10 @@ export function createNotificationTapGate(options: {
       for (const item of queued) {
         accept(item.response, item.fromLaunch);
       }
+    },
+    clearPending() {
+      pending = [];
+      void Promise.resolve(options.clearLastNotificationResponse?.()).catch(() => {});
     },
   };
 }

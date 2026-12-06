@@ -1,5 +1,6 @@
 import type {
   AppDto,
+  EventDto,
   InboxDetailDto,
   InboxFilter,
   InboxItemDto,
@@ -11,6 +12,7 @@ import type {
   TeamMemberDto,
 } from "@hark/contracts";
 import * as Device from "expo-device";
+import { PREVIEW_AVATAR_URL } from "./project-preview";
 
 export {
   PREVIEW_AVATAR_URL,
@@ -458,3 +460,22 @@ export const previewOncallMe = {
   })),
   pages: previewPages,
 };
+
+export const previewEvents: EventDto[] = [
+  ["delivered", "Deploy finished", "web-dashboard is live on production.", 2, null],
+  ["partial", "Nightly backup", "3 of 4 volumes copied.", 1, null],
+  ["failed", "Disk almost full", "db-replica-2 is at 91%.", 0, "No push token"],
+  ["withdrawn", "Build waiting", "", 0, null],
+].map(([status, title, body, deliveredCount, error], index) => ({
+  id: `evt_preview_${index}`,
+  serviceId: "svc_preview",
+  serviceTitle: index % 2 === 0 ? "GitHub Actions" : "Backups",
+  title: String(title),
+  body: String(body),
+  imageUrl: index === 0 ? PREVIEW_AVATAR_URL : null,
+  url: null,
+  status: String(status),
+  deliveredCount: Number(deliveredCount),
+  error: error === null ? null : String(error),
+  createdAt: new Date(now - index * 47 * 60_000).toISOString(),
+}));

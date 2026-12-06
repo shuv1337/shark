@@ -45,6 +45,7 @@ import {
   createNotificationTapGate,
   handleQueueFullActionError,
   type NotificationTapGate,
+  registerNotificationTapGateReset,
   shouldOpenNotificationDestination,
 } from "../src/lib/notification-response-handler";
 import {
@@ -197,6 +198,12 @@ export default function RootLayout() {
     });
   }
 
+  useEffect(() => {
+    const gate = tapGate.current;
+    if (!gate) return;
+    return registerNotificationTapGateReset(() => gate.clearPending());
+  }, []);
+
   const prevUserId = useRef<string | null | undefined>(resolvedUserId);
   useEffect(() => {
     if (resolvedUserId === undefined) return;
@@ -208,11 +215,13 @@ export default function RootLayout() {
     });
     const previous = prevUserId.current;
     prevUserId.current = resolvedUserId;
-    // Switching away from a signed-in account (sign-out or direct A->B): close
-    // the notification tap gate first so taps during the transition wait instead
-    // of being wiped by `leaveAppTo("/")`, then clear user-A routes.
+    // Switching away from a signed-in account (sign-out or direct A->B): drop
+    // any pending taps/escalations from the outgoing account, close the tap
+    // gate so taps during the transition wait instead of being wiped by
+    // `leaveAppTo("/")`, then clear user-A routes.
     if (previous && previous !== resolvedUserId) {
       clearNotificationDetail();
+      tapGate.current?.clearPending();
       tapGate.current?.setReady(false);
       leaveAppTo("/");
     }

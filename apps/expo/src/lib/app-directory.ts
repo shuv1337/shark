@@ -8,7 +8,7 @@ import { api, type OncallMeDto } from "./api";
 import { previewApps, previewOncallMe, previewTeams } from "./inbox-preview";
 import { previewPending, previewProjects } from "./project-preview";
 import { onPageClaimed } from "./teams";
-import { cacheApps, cachedApp, clearCachedApps } from "./web-apps";
+import { cacheApps, cachedApp, setAppCacheScope } from "./web-apps";
 
 /**
  * Shared snapshot for tab bar badges, the pages accessory, the Apps and Teams
@@ -111,7 +111,7 @@ export function setDirectoryUser(userId: string | null, options?: { notify?: boo
   queued = null;
   lastRefreshAt = 0;
   unreadChanges.clear();
-  clearCachedApps();
+  setAppCacheScope(userId, scopeGeneration);
   if (userId === null && previousUserId !== null) {
     setAppBadgeCount(0);
   }
@@ -122,6 +122,29 @@ export function setDirectoryUser(userId: string | null, options?: { notify?: boo
     notify();
   }
   return true;
+}
+
+/**
+ * Unconditionally clears the directory, bumps the account generation, clears
+ * the per-user web-apps cache, notifies listeners (inbox-cache, retry queue),
+ * and resets the OS badge to `0` through the single directory badge path.
+ * Used by sign-out and account deletion so cleanup is complete even if
+ * `activeUserId` was already `null`.
+ */
+export function clearDirectoryForSignOut(): void {
+  activeUserId = null;
+  scopeGeneration += 1;
+  current = null;
+  currentJson = "";
+  failed = false;
+  inflight = null;
+  queued = null;
+  lastRefreshAt = 0;
+  unreadChanges.clear();
+  setAppCacheScope(null, scopeGeneration);
+  setAppBadgeCount(0);
+  for (const listener of userChangeListeners) listener(null);
+  notify();
 }
 
 export function getDirectoryGeneration(): number {
@@ -261,7 +284,7 @@ function startLoad(generation: number, preview: boolean): Promise<Directory | nu
     .then(({ directory: loaded, countsLoaded }) => {
       // Ignore results from a load started for a previous user or before sign-out.
       if (generation !== scopeGeneration || loadUserId !== activeUserId) return null;
-      cacheApps(loaded.apps);
+      cacheApps(loaded.apps, generation);
       for (const change of unreadChanges) {
         if (change.includedFrom <= loadNumber) unreadChanges.delete(change);
       }

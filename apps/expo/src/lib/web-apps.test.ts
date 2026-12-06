@@ -1,13 +1,24 @@
-import { describe, expect, it } from "vitest";
+import type { AppDto } from "@hark/contracts";
+import { afterEach, describe, expect, it } from "vitest";
 import {
   buildBridgeScript,
   buildResolveScript,
+  cacheApps,
+  cachedApp,
+  clearCachedApps,
   fallbackTint,
+  getCachedStripColor,
+  hostOf,
   isAppOrigin,
   isDarkColor,
+  isEdgeToEdgeApp,
   parseBridgeMessage,
   pickStripColor,
   resolveLaunchUrl,
+  setAppCacheScope,
+  setCachedStripColor,
+  setEdgeToEdgeApp,
+  teamSectionScrollTarget,
   webAppFromNotificationData,
   webViewSource,
 } from "./web-apps";
@@ -162,5 +173,97 @@ describe("web app helpers", () => {
     );
     expect(webViewSource(`${shark}/board`, shark, shark, null)).toEqual({ uri: `${shark}/board` });
     expect(webViewSource(`${shark}/board`, shark, null, "pass")).toEqual({ uri: `${shark}/board` });
+  });
+
+  it("extracts host names safely and parses viewport bridge messages", () => {
+    expect(hostOf("https://grafana.example.com:8443/dash")).toBe("grafana.example.com:8443");
+    expect(hostOf("not a url")).toBe("not a url");
+    expect(parseBridgeMessage(JSON.stringify({ hark: 1, type: "viewport", cover: true }))).toEqual({
+      type: "viewport",
+      cover: true,
+    });
+    expect(
+      parseBridgeMessage(JSON.stringify({ hark: 1, type: "viewport", cover: "yes" })),
+    ).toBeNull();
+  });
+
+  it("skips Apps team-section scroll unless the joined section starts below the header threshold (0450441)", () => {
+    expect(teamSectionScrollTarget(100, 140)).toBeNull();
+    expect(teamSectionScrollTarget(260, 140)).toBeNull();
+    expect(teamSectionScrollTarget(261, 140)).toBe(121);
+    expect(teamSectionScrollTarget(500, 140)).toBe(360);
+  });
+});
+
+describe("per-user generation-scoped web-apps cache (issue #180)", () => {
+  const makeApp = (id: string, name: string): AppDto =>
+    ({
+      id,
+      name,
+      url: `https://${id}.example.test`,
+      origin: `https://${id}.example.test`,
+      iconUrl: null,
+      shareName: false,
+      shareEmail: false,
+      consentedAt: null,
+      lastOpenedAt: null,
+      createdBy: null,
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:00Z",
+      projectId: null,
+      projectName: null,
+      team: null,
+      addedBy: null,
+    }) as AppDto;
+
+  afterEach(() => {
+    setAppCacheScope(null, 0);
+  });
+
+  it("rejects cache writes when signed out or from a stale account generation", () => {
+    setAppCacheScope(null, 1);
+    expect(cacheApps([makeApp("app_signed_out", "Nope")], 1)).toBe(false);
+    expect(cachedApp("app_signed_out")).toBeUndefined();
+
+    // User A signs in at generation 2.
+    setAppCacheScope("user_a", 2);
+    expect(cacheApps([makeApp("app_a", "User A App")], 2)).toBe(true);
+    expect(cachedApp("app_a")?.name).toBe("User A App");
+    expect(cachedApp("app_a", 2)?.name).toBe("User A App");
+    expect(cachedApp("app_a", 1)).toBeUndefined();
+
+    // User A signs out -> generation 3, cache cleared.
+    setAppCacheScope(null, 3);
+    expect(cachedApp("app_a")).toBeUndefined();
+    // Stale in-flight response from generation 2 cannot refill cache after sign-out.
+    expect(cacheApps([makeApp("app_a_late", "Late A App")], 2)).toBe(false);
+    expect(cachedApp("app_a_late")).toBeUndefined();
+
+    // User B signs in at generation 4; User A's late response still rejected.
+    setAppCacheScope("user_b", 4);
+    expect(cacheApps([makeApp("app_a_very_late", "Very Late A")], 2)).toBe(false);
+    expect(cachedApp("app_a_very_late")).toBeUndefined();
+    expect(cacheApps([makeApp("app_b", "User B App")], 4)).toBe(true);
+    expect(cachedApp("app_b")?.name).toBe("User B App");
+  });
+
+  it("clears web-view visual hints on sign-out/switch and separates light vs dark strip colors", () => {
+    setAppCacheScope("user_a", 10);
+    expect(setEdgeToEdgeApp("app_a", true, 10)).toBe(true);
+    expect(isEdgeToEdgeApp("app_a")).toBe(true);
+    expect(setCachedStripColor("app_a", "light", "#FAFAF9", 10)).toBe(true);
+    expect(setCachedStripColor("app_a", "dark", "#0C1119", 10)).toBe(true);
+    expect(getCachedStripColor("app_a", "light")).toBe("#FAFAF9");
+    expect(getCachedStripColor("app_a", "dark")).toBe("#0C1119");
+
+    // Stale generation write is rejected.
+    expect(setCachedStripColor("app_a", "light", "#FFFFFF", 9)).toBe(false);
+    expect(getCachedStripColor("app_a", "light")).toBe("#FAFAF9");
+
+    // Sign-out clears everything.
+    clearCachedApps();
+    expect(isEdgeToEdgeApp("app_a")).toBe(false);
+    expect(getCachedStripColor("app_a", "light")).toBeUndefined();
+    expect(getCachedStripColor("app_a", "dark")).toBeUndefined();
   });
 });

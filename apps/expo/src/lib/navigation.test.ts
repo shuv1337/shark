@@ -170,6 +170,18 @@ const URL_TABLE: Array<{
     tabLink: null,
   },
   {
+    path: "/settings/app-icon",
+    initialPath: "/settings/app-icon",
+    runningPath: "/settings/app-icon",
+    tabLink: null,
+  },
+  {
+    path: "/settings/deliveries",
+    initialPath: "/settings/deliveries",
+    runningPath: "/settings/deliveries",
+    tabLink: null,
+  },
+  {
     path: "/home",
     initialPath: "/home",
     runningPath: "/inbox",
