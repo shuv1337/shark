@@ -6,6 +6,7 @@ import {
   notifyInboxDetailTap,
   onInboxDetailTap,
   reduceInboxDetail,
+  resolveOwnSubmitAfterFlush,
   TAP_RELOAD_COALESCE_MS,
 } from "./inbox-detail-state";
 
@@ -240,6 +241,96 @@ describe("inbox-detail state machine", () => {
 
     // Later AppState active after coalesce window triggers a reload.
     expect(coalescer.shouldReloadOnActive(true, 7_000)).toBe(true);
+  });
+
+  it("defers same-id taps arriving while unfocused and flushes them through the coalescer on focus", () => {
+    const coalescer = createDetailReloadCoalescer(TAP_RELOAD_COALESCE_MS);
+    coalescer.markInitialLoad(1_000);
+
+    // No pending tap -> refocus does nothing.
+    expect(coalescer.consumePendingOnFocus(5_000)).toBe(false);
+
+    // Tap arrives while unfocused (e.g. under a sheet): does not reload yet, queues deferred reload.
+    expect(coalescer.shouldReloadOnTap(false, 5_000)).toBe(false);
+
+    // Focus returns -> consumes pending reload once, and coalesces an immediate AppState active.
+    expect(coalescer.consumePendingOnFocus(5_100)).toBe(true);
+    expect(coalescer.consumePendingOnFocus(5_200)).toBe(false);
+    expect(coalescer.shouldReloadOnActive(true, 5_300)).toBe(false);
+
+    // If a tap arrives while unfocused right after a reload, refocus respects the coalesce window.
+    expect(coalescer.shouldReloadOnTap(false, 5_400)).toBe(false);
+    expect(coalescer.consumePendingOnFocus(5_500)).toBe(false);
+
+    // markInitialLoad clears any stale pending tap reload (e.g. param/id change).
+    expect(coalescer.shouldReloadOnTap(false, 8_000)).toBe(false);
+    coalescer.markInitialLoad(8_100);
+    expect(coalescer.consumePendingOnFocus(10_000)).toBe(false);
+  });
+
+  it("resolves refusal during own submit into submit_failed with actions restored (not Response saved)", () => {
+    let state = reduceInboxDetail(initialInboxDetailState("ibox:1"), {
+      type: "load_success",
+      detail: sampleDetail(true),
+      queuedAction: null,
+    });
+    state = reduceInboxDetail(state, { type: "submit_start" });
+    expect(state.kind === "loaded" && state.submitting).toBe(true);
+
+    // Terminal API refusal reported via onQueuedResponseDone while submitInboxInteraction is in flight.
+    const refusal = new Error("Action expired");
+    const refused = resolveOwnSubmitAfterFlush({
+      interactionId: "int_1",
+      action: "approve",
+      verdict: { interactionId: "int_1", delivered: false, error: refusal },
+      stillQueued: false,
+    });
+    expect(refused).toEqual({
+      kind: "refused",
+      error: refusal,
+      event: { type: "submit_failed" },
+    });
+
+    state = reduceInboxDetail(state, refused.event);
+    expect(state.kind).toBe("loaded");
+    if (state.kind !== "loaded") throw new Error("expected loaded");
+    expect(state.submitting).toBe(false);
+    expect(state.submitted).toBeNull();
+    expect(state.detail.item.action?.interactionId).toBe("int_1");
+
+    // Delivery reported during own submit resolves as submitted (queued: false).
+    state = reduceInboxDetail(state, { type: "submit_start" });
+    const delivered = resolveOwnSubmitAfterFlush({
+      interactionId: "int_1",
+      action: "approve",
+      verdict: { interactionId: "int_1", delivered: true },
+      stillQueued: false,
+    });
+    expect(delivered.kind).toBe("succeeded");
+    state = reduceInboxDetail(state, delivered.event);
+    expect(state.kind === "loaded" && state.submitted).toMatchObject({
+      interactionId: "int_1",
+      kind: "submitted",
+      label: "Approved",
+      note: "Response saved",
+    });
+
+    // Transient failure leaving the entry in the persisted queue resolves as queued: true.
+    const queued = resolveOwnSubmitAfterFlush({
+      interactionId: "int_1",
+      action: "deny",
+      verdict: null,
+      stillQueued: true,
+    });
+    expect(queued).toEqual({
+      kind: "succeeded",
+      event: {
+        type: "submit_succeeded",
+        interactionId: "int_1",
+        action: "deny",
+        queued: true,
+      },
+    });
   });
 
   it("notifies active same-id tap listeners and stops after unsubscribe", () => {

@@ -53,7 +53,8 @@ describe("app-level notification read/unread write queue", () => {
 
     expect(events).toEqual(["server:read:start", "server:unread:start", "ui:unread"]);
     expect(currentReadAt).toBeNull();
-    expect(queue.getConfirmed("event:1")).toBeNull();
+    expect(queue.isBusy("event:1")).toBe(false);
+    expect(queue.getConfirmed("event:1")).toBeUndefined();
   });
 
   it("still sends Mark as Unread after the screen unmounts before settle, suppressing only UI callbacks", async () => {
@@ -93,9 +94,10 @@ describe("app-level notification read/unread write queue", () => {
     resolveAutoRead("2026-12-05T20:00:01.000Z");
     await Promise.all([autoRead, explicitUnread]);
 
-    // Server STILL received both writes in causal order, confirmed value is null, and UI callbacks stayed quiet.
+    // Server STILL received both writes in causal order, queue cleaned up at 0 pending, and UI callbacks stayed quiet.
     expect(serverCalls).toEqual(["read", "unread"]);
-    expect(queue.getConfirmed("event:back")).toBeNull();
+    expect(queue.isBusy("event:back")).toBe(false);
+    expect(queue.getConfirmed("event:back")).toBeUndefined();
     expect(onUiSuccess).not.toHaveBeenCalled();
   });
 
@@ -161,8 +163,49 @@ describe("app-level notification read/unread write queue", () => {
     });
 
     await Promise.all([op1, op2]);
-    expect(queue.getConfirmed("event:half-fail")).toBe(serverReadAt);
     expect(uiReadAt).toBe(serverReadAt);
+    expect(queue.isBusy("event:half-fail")).toBe(false);
+    expect(queue.getConfirmed("event:half-fail")).toBeUndefined();
+  });
+
+  it("cleans up per-key sequence and confirmedReadAt entries when pending count reaches 0 and supports fresh writes afterward", async () => {
+    const generation = 1;
+    const queue = createAppNotificationReadQueue(() => generation);
+    const serverReadAt = "2026-12-05T20:10:00.000Z";
+    let resolveFirst!: (value: string | null) => void;
+
+    const first = queue.enqueue("event:cleanup", {
+      initialConfirmedReadAt: null,
+      write: () =>
+        new Promise<string | null>((resolve) => {
+          resolveFirst = resolve;
+        }),
+    });
+
+    // While in flight, entry is busy and confirmedReadAt is retained.
+    expect(queue.isBusy("event:cleanup")).toBe(true);
+    expect(queue.getConfirmed("event:cleanup")).toBeNull();
+
+    resolveFirst(serverReadAt);
+    await first;
+
+    // Once pending count reaches 0, per-key tracking is cleaned up.
+    expect(queue.isBusy("event:cleanup")).toBe(false);
+    expect(queue.getConfirmed("event:cleanup")).toBeUndefined();
+
+    // A subsequent write re-seeds initialConfirmedReadAt cleanly and rolls back to it on failure.
+    const onLaterError = vi.fn();
+    await queue.enqueue("event:cleanup", {
+      initialConfirmedReadAt: serverReadAt,
+      write: async () => {
+        throw new Error("offline");
+      },
+      onLatestError: onLaterError,
+    });
+    expect(onLaterError).toHaveBeenCalledTimes(1);
+    expect(onLaterError.mock.calls[0]?.[1]).toBe(serverReadAt);
+    expect(queue.isBusy("event:cleanup")).toBe(false);
+    expect(queue.getConfirmed("event:cleanup")).toBeUndefined();
   });
 
   it("drops queued writes and callbacks on reset() (user change / clearDevice)", async () => {

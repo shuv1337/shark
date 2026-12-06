@@ -121,8 +121,13 @@ export function createAppNotificationReadQueue(
       const next = (previous ? previous.catch(() => {}).then(run) : run()).finally(() => {
         if (capturedReset === resetVersion) {
           const remaining = Math.max(0, (pendingCount.get(key) ?? 1) - 1);
-          if (remaining === 0) pendingCount.delete(key);
-          else pendingCount.set(key, remaining);
+          if (remaining === 0) {
+            pendingCount.delete(key);
+            latestSeq.delete(key);
+            confirmedReadAt.delete(key);
+          } else {
+            pendingCount.set(key, remaining);
+          }
           if (tails.get(key) === next) tails.delete(key);
         }
         if (callbacks.isMounted ? callbacks.isMounted() : true) {

@@ -15,8 +15,10 @@ import {
   createDetailReloadCoalescer,
   type InboxDetailActionKind,
   initialInboxDetailState,
+  type OwnSubmitVerdict,
   onInboxDetailTap,
   reduceInboxDetail,
+  resolveOwnSubmitAfterFlush,
   type SubmittedOutcome,
 } from "../../../src/lib/inbox-detail-state";
 import { isSimulatorPreview, previewInboxDetailForId } from "../../../src/lib/inbox-preview";
@@ -77,6 +79,9 @@ export default function InboxDetailScreen() {
   const focusedRef = useRef(focused);
   focusedRef.current = focused;
   const currentIdRef = useRef(id);
+  const ownVerdictRef = useRef<{ interactionId: string; verdict: OwnSubmitVerdict | null } | null>(
+    null,
+  );
   const refreshSequence = useRef(createRefreshSequence()).current;
   const reloadCoalescer = useRef(createDetailReloadCoalescer()).current;
 
@@ -146,6 +151,7 @@ export default function InboxDetailScreen() {
   useEffect(() => {
     if (currentIdRef.current !== id) {
       currentIdRef.current = id;
+      ownVerdictRef.current = null;
       dispatch({ type: "reset", id });
       setReply("");
     }
@@ -153,6 +159,15 @@ export default function InboxDetailScreen() {
     reloadCoalescer.markInitialLoad();
     void load();
   }, [id, load, reloadCoalescer, signedIn]);
+
+  // Flush a deferred same-id tap reload when focus returns (e.g. sheet closed).
+  useEffect(() => {
+    if (!focused || !signedIn || !id) return;
+    if (isSimulatorPreview && id.startsWith("preview-")) return;
+    if (mounted.current && readyRef.current && reloadCoalescer.consumePendingOnFocus()) {
+      void load();
+    }
+  }, [focused, id, load, reloadCoalescer, signedIn]);
 
   // Reload when another tap for this same inboxId arrives while focused on top,
   // or when the app returns to the foreground — coalesced so a background tap
@@ -188,9 +203,11 @@ export default function InboxDetailScreen() {
     };
   }, [id, load, reloadCoalescer, signedIn]);
 
-  // Subscribe to retry-queue verdicts for the currently displayed interaction
-  // so delivered queued answers reload to server truth and terminal failures
-  // clear queued state, restore open actions, and surface `answerFailure`.
+  // Subscribe to retry-queue verdicts for the currently displayed interaction.
+  // While this screen's own submit is in flight, record `{ delivered, error }`
+  // in `ownVerdictRef` so `respond` settles state, alert, and reload once.
+  // Outside own submit, only alert when the refused answer belonged to this
+  // screen's tracked submission (never double-alerting with Inbox).
   useEffect(() => {
     if (!signedIn) return;
     const expectedGeneration = getInboxCacheGeneration();
@@ -199,6 +216,12 @@ export default function InboxDetailScreen() {
       if (expectedGeneration !== getInboxCacheGeneration()) return;
       const current = stateRef.current;
       if (current.kind !== "loaded") return;
+
+      if (ownVerdictRef.current?.interactionId === interactionId) {
+        ownVerdictRef.current.verdict = { interactionId, delivered, error };
+        return;
+      }
+
       const activeInteractionId =
         current.submitted?.interactionId ?? current.detail.item.action?.interactionId ?? null;
       if (activeInteractionId !== interactionId) return;
@@ -206,8 +229,11 @@ export default function InboxDetailScreen() {
         dispatch({ type: "queued_delivered", interactionId });
         void load();
       } else {
+        const ownedHere = current.submitted?.interactionId === interactionId;
         dispatch({ type: "queued_failed", interactionId });
-        alertFailure("Couldn’t Save Response", answerFailure(error));
+        if (ownedHere) {
+          alertFailure("Couldn’t Save Response", answerFailure(error));
+        }
         void load();
       }
     });
@@ -220,9 +246,11 @@ export default function InboxDetailScreen() {
     if (action === "reply" && !reply.trim()) return;
     const cacheGeneration = getInboxCacheGeneration();
     const directoryGeneration = getDirectoryGeneration();
+    ownVerdictRef.current = { interactionId: available.interactionId, verdict: null };
     dispatch({ type: "submit_start" });
     try {
       if (isSimulatorPreview && id.startsWith("preview-")) {
+        ownVerdictRef.current = null;
         haptic.success();
         dispatch({
           type: "submit_succeeded",
@@ -262,22 +290,40 @@ export default function InboxDetailScreen() {
           ? { action, response: reply.trim(), actionDigest: available.actionDigest }
           : { action, actionDigest: available.actionDigest },
       );
+      const recordedVerdict =
+        ownVerdictRef.current?.interactionId === available.interactionId
+          ? ownVerdictRef.current.verdict
+          : null;
+      ownVerdictRef.current = null;
       if (!mounted.current || cacheGeneration !== getInboxCacheGeneration()) return;
-      const stillQueued = (await findQueuedAction(available.interactionId)) !== null;
+      const stillQueued =
+        recordedVerdict !== null
+          ? false
+          : (await findQueuedAction(available.interactionId)) !== null;
       if (!mounted.current || cacheGeneration !== getInboxCacheGeneration()) return;
-      haptic.success();
-      setReply("");
-      dispatch({
-        type: "submit_succeeded",
+      const resolution = resolveOwnSubmitAfterFlush({
         interactionId: available.interactionId,
         action,
-        queued: stillQueued,
+        verdict: recordedVerdict,
+        stillQueued,
       });
+      if (resolution.kind === "refused") {
+        dispatch(resolution.event);
+        alertFailure("Couldn’t Save Response", answerFailure(resolution.error));
+        await load();
+        return;
+      }
+      haptic.success();
+      setReply("");
+      dispatch(resolution.event);
       await load();
       if (directoryGeneration === getDirectoryGeneration()) {
         void refreshDirectory().catch(() => {});
       }
     } catch (reason) {
+      if (ownVerdictRef.current?.interactionId === available.interactionId) {
+        ownVerdictRef.current = null;
+      }
       if (!mounted.current || cacheGeneration !== getInboxCacheGeneration()) return;
       dispatch({ type: "submit_failed" });
       alertFailure("Couldn’t Save Response", answerFailure(reason));

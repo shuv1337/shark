@@ -210,13 +210,72 @@ export function reduceInboxDetail(
   }
 }
 
+export interface OwnSubmitVerdict {
+  interactionId: string;
+  delivered: boolean;
+  error?: unknown;
+}
+
+export type OwnSubmitResolution =
+  | { kind: "refused"; error: unknown; event: InboxDetailEvent }
+  | { kind: "succeeded"; event: InboxDetailEvent };
+
+/**
+ * Resolves the outcome right after `submitInboxInteraction` returns:
+ * - A terminal refusal reported via `onQueuedResponseDone` during this screen's
+ *   own submit resolves as `refused` (`submit_failed`, actions restored, no
+ *   success haptic, one alert).
+ * - Otherwise resolves as `succeeded` (`submit_succeeded`, `queued: false` if
+ *   delivery was already confirmed, else `stillQueued`).
+ */
+export function resolveOwnSubmitAfterFlush(params: {
+  interactionId: string;
+  action: InboxDetailActionKind;
+  verdict: OwnSubmitVerdict | null;
+  stillQueued: boolean;
+}): OwnSubmitResolution {
+  if (params.verdict && params.verdict.interactionId === params.interactionId) {
+    if (!params.verdict.delivered) {
+      return {
+        kind: "refused",
+        error: params.verdict.error,
+        event: { type: "submit_failed" },
+      };
+    }
+    return {
+      kind: "succeeded",
+      event: {
+        type: "submit_succeeded",
+        interactionId: params.interactionId,
+        action: params.action,
+        queued: false,
+      },
+    };
+  }
+  return {
+    kind: "succeeded",
+    event: {
+      type: "submit_succeeded",
+      interactionId: params.interactionId,
+      action: params.action,
+      queued: params.stillQueued,
+    },
+  };
+}
+
 export const TAP_RELOAD_COALESCE_MS = 1_000;
 
 export interface DetailReloadCoalescer {
-  /** Records the initial mount/param load so a simultaneous tap doesn't duplicate it. */
+  /** Records the initial mount/param load and clears any pending deferred tap reload. */
   markInitialLoad(now?: number): void;
-  /** True if a same-id tap should start a reload (only when focused/top and outside coalesce window). */
+  /**
+   * True if a same-id tap should reload immediately (focused/top and outside
+   * coalesce window). When unfocused (e.g. under a sheet), records a pending
+   * reload to run via `consumePendingOnFocus` when focus returns.
+   */
   shouldReloadOnTap(focused: boolean, now?: number): boolean;
+  /** Consumes a pending unfocused-tap reload when focus returns, respecting the coalesce window. */
+  consumePendingOnFocus(now?: number): boolean;
   /** True if AppState becoming active should start a reload (only when focused and not right after a tap/initial load). */
   shouldReloadOnActive(focused: boolean, now?: number): boolean;
 }
@@ -224,19 +283,32 @@ export interface DetailReloadCoalescer {
 /**
  * Coalesces overlapping foreground/tap reloads on an already-open
  * `InboxDetailScreen` so a background tap that foregrounds the screen triggers
- * a single GET, hidden non-top screens stay quiet, and a newly mounted screen
- * owns its initial load.
+ * a single GET, hidden non-top screens defer their reload until refocused, and
+ * a newly mounted screen owns its initial load.
  */
 export function createDetailReloadCoalescer(
   windowMs = TAP_RELOAD_COALESCE_MS,
 ): DetailReloadCoalescer {
   let lastTriggerAt = Number.NEGATIVE_INFINITY;
+  let pendingTapReload = false;
   return {
     markInitialLoad(now = Date.now()) {
+      pendingTapReload = false;
       lastTriggerAt = now;
     },
     shouldReloadOnTap(focused: boolean, now = Date.now()) {
-      if (!focused) return false;
+      if (!focused) {
+        pendingTapReload = true;
+        return false;
+      }
+      pendingTapReload = false;
+      if (now - lastTriggerAt < windowMs) return false;
+      lastTriggerAt = now;
+      return true;
+    },
+    consumePendingOnFocus(now = Date.now()) {
+      if (!pendingTapReload) return false;
+      pendingTapReload = false;
       if (now - lastTriggerAt < windowMs) return false;
       lastTriggerAt = now;
       return true;
