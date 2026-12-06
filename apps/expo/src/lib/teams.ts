@@ -7,9 +7,12 @@ import {
   oncallPageClaimedPushDataSchema,
   oncallPagePushDataSchema,
   type TeamDto,
+  type TeamInviteDto,
+  type TeamMemberDto,
   type TeamRole,
   type TeamSummaryDto,
 } from "@hark/contracts";
+import type { OncallMeDto } from "./api";
 import { ApiError } from "./api-error";
 import { formatTimeUntil } from "./dates";
 
@@ -18,9 +21,20 @@ import { formatTimeUntil } from "./dates";
  * they stay unit-testable.
  */
 
-/** A bare 404 without a server code: the server predates teams / on-call. */
+/**
+ * A structured resource 404 from a server that supports the route (either a
+ * machine-readable `code` or a JSON `{ error: "..." }` body such as
+ * `{ error: "Team not found" }`).
+ */
+export function isResourceNotFound(error: unknown): boolean {
+  if (!(error instanceof ApiError) || error.status !== 404) return false;
+  if (error.code !== undefined) return true;
+  return typeof error.body?.error === "string" && error.body.error.length > 0;
+}
+
+/** A bare 404 without a server code or JSON error body: the server predates teams / on-call. */
 export function isUnsupportedRoute(error: unknown): boolean {
-  return error instanceof ApiError && error.status === 404 && error.code === undefined;
+  return error instanceof ApiError && error.status === 404 && !isResourceNotFound(error);
 }
 
 export interface TeamSection {
@@ -130,12 +144,16 @@ export type ResourceLoadState = "loading" | "ok" | "unsupported" | "failed";
 export interface ScopedPagesView {
   state: ResourceLoadState;
   pages: OncallPageDto[];
+  /** True when showing previously loaded pages for the same scope after a transient refresh failure. */
+  stale: boolean;
 }
 
 /**
  * Selects the open pages for On Call strictly from the active scope.
  * When `teamId` is set, never falls back to personal `personalPages` on error
- * or unsupported routes.
+ * or unsupported routes. On transient refresh failures (`"failed"`), preserves
+ * previously loaded pages for the same scope (`stale: true`) so the screen can
+ * keep showing them alongside a Retry affordance.
  */
 export function resolveScopedOpenPages(params: {
   teamId: string | null;
@@ -144,28 +162,233 @@ export function resolveScopedOpenPages(params: {
   teamPages: OncallPageDto[] | null;
   teamPagesState: ResourceLoadState;
 }): ScopedPagesView {
-  if (params.teamId !== null) {
-    if (params.teamPagesState === "ok" && params.teamPages !== null) {
-      return {
-        state: "ok",
-        pages: params.teamPages.filter((page) => page.status !== "resolved"),
-      };
-    }
-    return {
-      state: params.teamPagesState === "ok" ? "loading" : params.teamPagesState,
-      pages: [],
-    };
-  }
-  if (params.personalState === "ok" && params.personalPages !== null) {
+  const activePages = params.teamId !== null ? params.teamPages : params.personalPages;
+  const activeState = params.teamId !== null ? params.teamPagesState : params.personalState;
+
+  if (activeState === "ok" && activePages !== null) {
     return {
       state: "ok",
-      pages: params.personalPages.filter((page) => page.status !== "resolved"),
+      pages: activePages.filter((page) => page.status !== "resolved"),
+      stale: false,
+    };
+  }
+  if (activeState === "failed" && activePages !== null) {
+    return {
+      state: "failed",
+      pages: activePages.filter((page) => page.status !== "resolved"),
+      stale: true,
+    };
+  }
+  if (activeState === "loading" && activePages !== null) {
+    return {
+      state: "loading",
+      pages: activePages.filter((page) => page.status !== "resolved"),
+      stale: false,
     };
   }
   return {
-    state: params.personalState === "ok" ? "loading" : params.personalState,
+    state: activeState === "ok" ? "loading" : activeState,
     pages: [],
+    stale: false,
   };
+}
+
+const PAGE_STATUS_RANK: Record<OncallPageDto["status"], number> = {
+  triggered: 0,
+  acknowledged: 1,
+  resolved: 2,
+};
+
+function pageTimestampMs(page: OncallPageDto): number {
+  const updatedAt = (page as { updatedAt?: unknown }).updatedAt;
+  const candidates = [
+    typeof updatedAt === "string" ? updatedAt : null,
+    page.resolvedAt,
+    page.acknowledgedAt,
+    page.createdAt,
+  ];
+  let best = Number.NEGATIVE_INFINITY;
+  for (const value of candidates) {
+    if (!value) continue;
+    const ms = Date.parse(value);
+    if (!Number.isNaN(ms) && ms > best) best = ms;
+  }
+  return best;
+}
+
+/**
+ * Monotonic merge for two snapshots of the same on-call page:
+ * - Never regress status (`triggered < acknowledged < resolved`).
+ * - For the same status, keep the higher `escalationStep`.
+ * - For equal status and `escalationStep`, keep the newer timestamp
+ *   (`updatedAt`, `resolvedAt`, `acknowledgedAt`, `createdAt`), then higher
+ *   `repeatCount`.
+ */
+export function mergeMonotonicPage(
+  current: OncallPageDto | null,
+  incoming: OncallPageDto,
+): OncallPageDto {
+  if (!current || current.id !== incoming.id) return incoming;
+  const currentRank = PAGE_STATUS_RANK[current.status];
+  const incomingRank = PAGE_STATUS_RANK[incoming.status];
+  if (incomingRank < currentRank) return current;
+  if (incomingRank > currentRank) return incoming;
+
+  if (incoming.escalationStep < current.escalationStep) return current;
+  if (incoming.escalationStep > current.escalationStep) return incoming;
+
+  const currentTs = pageTimestampMs(current);
+  const incomingTs = pageTimestampMs(incoming);
+  if (incomingTs < currentTs) return current;
+  if (incomingTs > currentTs) return incoming;
+
+  if (incoming.repeatCount < current.repeatCount) return current;
+  return incoming;
+}
+
+/** Removes a revoked invite from the current invite list (idempotent on reapply). */
+export function applyRevokedInvite(invites: TeamInviteDto[], inviteId: string): TeamInviteDto[] {
+  return invites.filter((entry) => entry.id !== inviteId);
+}
+
+/** Applies a confirmed member role edit to the current member list. */
+export function applyMemberRoleChange(
+  members: TeamMemberDto[],
+  userId: string,
+  role: TeamRole,
+): TeamMemberDto[] {
+  return members.map((entry) => (entry.userId === userId ? { ...entry, role } : entry));
+}
+
+export type OncallEndpointOutcome<T> =
+  | { state: "ok"; value: T }
+  | { state: "unsupported" }
+  | { state: "missing" }
+  | { state: "failed"; network: boolean };
+
+/** Classifies a single on-call/team API error into unsupported route, resource 404, or transient failure. */
+export function classifyOncallEndpointError(
+  error: unknown,
+  isNetwork: (cause: unknown) => boolean,
+): Exclude<OncallEndpointOutcome<never>, { state: "ok" }> {
+  if (isResourceNotFound(error)) return { state: "missing" };
+  if (isUnsupportedRoute(error)) return { state: "unsupported" };
+  return { state: "failed", network: isNetwork(error) };
+}
+
+export interface OncallLoadSnapshot {
+  me: OncallMeDto | null;
+  personalState: ResourceLoadState;
+  personalNetworkError: boolean;
+  teamName: string | null;
+  groups: OncallGroupDto[] | null;
+  groupsState: ResourceLoadState;
+  groupsNetworkError: boolean;
+  teamPages: OncallPageDto[] | null;
+  teamPagesState: ResourceLoadState;
+  teamPagesNetworkError: boolean;
+  teamMissing: boolean;
+}
+
+/**
+ * Pure state reducer for `oncall.tsx` loads:
+ * - Updates personal (`getMyOncall`) and team (`getTeam`/`listOncallGroups`/`listTeamPages`)
+ *   sections independently so a failure in one never changes the other's state.
+ * - Distinguishes route 404 (`unsupported`) from resource 404 (`missing` -> `teamMissing`).
+ * - Preserves previously loaded `me`, `groups`, and `teamPages` for the same scope on
+ *   transient failures.
+ */
+export function reduceOncallLoad(
+  prev: OncallLoadSnapshot,
+  params: {
+    teamId: string | null;
+    meOutcome: OncallEndpointOutcome<OncallMeDto>;
+    teamOutcome: OncallEndpointOutcome<{ name: string }> | null;
+    groupsOutcome: OncallEndpointOutcome<OncallGroupDto[]> | null;
+    teamPagesOutcome: OncallEndpointOutcome<OncallPageDto[]> | null;
+  },
+): OncallLoadSnapshot {
+  const next: OncallLoadSnapshot = { ...prev };
+
+  // 1. Personal section — completely independent of team endpoints.
+  if (params.meOutcome.state === "ok") {
+    next.me = params.meOutcome.value;
+    next.personalState = "ok";
+    next.personalNetworkError = false;
+  } else if (params.meOutcome.state === "unsupported") {
+    next.me = null;
+    next.personalState = "unsupported";
+    next.personalNetworkError = false;
+  } else {
+    // Keep previously loaded `me` on transient failure.
+    next.personalState = "failed";
+    next.personalNetworkError = params.meOutcome.state === "failed" && params.meOutcome.network;
+  }
+
+  // 2. Team section — completely independent of personal `getMyOncall`.
+  if (!params.teamId) {
+    next.teamName = null;
+    next.groups = null;
+    next.groupsState = "ok";
+    next.groupsNetworkError = false;
+    next.teamPages = null;
+    next.teamPagesState = "ok";
+    next.teamPagesNetworkError = false;
+    next.teamMissing = false;
+    return next;
+  }
+
+  const teamResourceMissing =
+    params.teamOutcome?.state === "missing" ||
+    params.groupsOutcome?.state === "missing" ||
+    params.teamPagesOutcome?.state === "missing";
+
+  if (teamResourceMissing) {
+    next.teamName = null;
+    next.groups = null;
+    next.groupsState = "ok";
+    next.groupsNetworkError = false;
+    next.teamPages = null;
+    next.teamPagesState = "ok";
+    next.teamPagesNetworkError = false;
+    next.teamMissing = true;
+    return next;
+  }
+
+  next.teamMissing = false;
+  if (params.teamOutcome?.state === "ok") {
+    next.teamName = params.teamOutcome.value.name;
+  }
+
+  if (params.groupsOutcome?.state === "ok") {
+    next.groups = params.groupsOutcome.value;
+    next.groupsState = "ok";
+    next.groupsNetworkError = false;
+  } else if (params.groupsOutcome?.state === "unsupported") {
+    next.groups = null;
+    next.groupsState = "unsupported";
+    next.groupsNetworkError = false;
+  } else if (params.groupsOutcome?.state === "failed") {
+    // Keep previously loaded `groups` for the same team on transient failure.
+    next.groupsState = "failed";
+    next.groupsNetworkError = params.groupsOutcome.network;
+  }
+
+  if (params.teamPagesOutcome?.state === "ok") {
+    next.teamPages = params.teamPagesOutcome.value;
+    next.teamPagesState = "ok";
+    next.teamPagesNetworkError = false;
+  } else if (params.teamPagesOutcome?.state === "unsupported") {
+    next.teamPages = null;
+    next.teamPagesState = "unsupported";
+    next.teamPagesNetworkError = false;
+  } else if (params.teamPagesOutcome?.state === "failed") {
+    // Keep previously loaded `teamPages` for the same team on transient failure.
+    next.teamPagesState = "failed";
+    next.teamPagesNetworkError = params.teamPagesOutcome.network;
+  }
+
+  return next;
 }
 
 export function pageStatusLabel(page: Pick<OncallPageDto, "status">): string {

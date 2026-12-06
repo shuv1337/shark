@@ -1,5 +1,6 @@
 import type { OncallPageDto } from "@hark/contracts";
 import { ApiError } from "./api-error";
+import type { EffectiveAccountState } from "./app-directory";
 import { classifyPageActionConflict, type PageConflictOutcome } from "./teams";
 
 /**
@@ -109,6 +110,50 @@ export function createRequestGuard<T>(
 }
 
 /**
+ * Resolves the root layout's effective user id, suppressing provisional sessions
+ * while local cleanup or Apple native-token exchange reconciliation is pending.
+ * Returns `undefined` while still settling, `null` when settled signed-out, or
+ * the effective signed-in user id.
+ */
+export function resolveRootEffectiveUserId(input: {
+  sessionUserId: string | null | undefined;
+  isPending: boolean;
+  cleanupPending: boolean;
+  appleSignInInProgress: boolean;
+  appleExchangeCheckPending: boolean;
+  appleExchangeRolledBack: boolean;
+  isSimulatorPreview: boolean;
+  previewUserId: string;
+}): string | null | undefined {
+  const hasSession = Boolean(input.sessionUserId);
+  const exchangePending =
+    input.appleSignInInProgress ||
+    (!input.isSimulatorPreview &&
+      (input.appleExchangeCheckPending || (input.appleExchangeRolledBack && hasSession)));
+  const effectiveUserId =
+    input.cleanupPending || exchangePending ? null : (input.sessionUserId ?? null);
+  if (effectiveUserId) return effectiveUserId;
+  if (input.isSimulatorPreview) return input.previewUserId;
+  if (input.cleanupPending || input.isPending || exchangePending) return undefined;
+  return null;
+}
+
+export type ProtectedSheetAction = "load" | "wait" | "leave";
+
+/**
+ * Decides whether a protected cold-link sheet (`/pages/:id`) should load,
+ * wait for the root's effective account state to settle, or leave to sign-in.
+ */
+export function resolveProtectedSheetAction(
+  accountState: EffectiveAccountState,
+  simulatorPreview: boolean,
+): ProtectedSheetAction {
+  if (simulatorPreview || accountState === "signed-in") return "load";
+  if (accountState === "signed-out") return "leave";
+  return "wait";
+}
+
+/**
  * True once a protected detail screen has an effective signed-in scope (or is
  * running in simulator preview) and may fire its initial authenticated load.
  */
@@ -169,7 +214,7 @@ export interface PageActionParams {
   invalidateReads: () => void;
   send: () => Promise<OncallPageDto>;
   reloadLatest: (pageId: string) => Promise<OncallPageDto>;
-  dismissNotificationsForPage: (pageId: string) => Promise<unknown>;
+  dismissNotificationsForPage: (pageId: string, shouldProceed?: () => boolean) => Promise<unknown>;
   patchDirectoryPage: (page: OncallPageDto, expectedGeneration: number) => boolean;
   evictDirectoryPage: (pageId: string, expectedGeneration: number) => boolean;
   refreshDirectory: () => Promise<unknown>;
@@ -200,7 +245,7 @@ function applySharedPageUpdate(
 ): void {
   if (!scope.isSameAccount()) return;
   if (page.status !== "triggered") {
-    void params.dismissNotificationsForPage(page.id).catch(() => {});
+    void params.dismissNotificationsForPage(page.id, () => scope.isSameAccount()).catch(() => {});
   }
   params.patchDirectoryPage(page, scope.generation);
   void params.refreshDirectory().catch(() => {});
@@ -231,6 +276,15 @@ export async function runPageAction(params: PageActionParams): Promise<boolean> 
     return true;
   } catch (cause) {
     if (!scope.isSameAccount()) return false;
+    if (cause instanceof ApiError && cause.status === 404) {
+      params.evictDirectoryPage(scope.target, scope.generation);
+      void params.refreshDirectory().catch(() => {});
+      if (scope.isCurrentScreen()) {
+        params.invalidateReads();
+        params.onScreenMissing();
+      }
+      return false;
+    }
     if (cause instanceof ApiError && cause.status === 409) {
       let latest: OncallPageDto | null = null;
       let missing = false;

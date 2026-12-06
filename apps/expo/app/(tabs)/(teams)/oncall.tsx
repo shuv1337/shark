@@ -1,11 +1,11 @@
-import type { OncallGroupDto, OncallPageDto } from "@hark/contracts";
+import type { OncallGroupDto } from "@hark/contracts";
 import * as Device from "expo-device";
 import { Stack, useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { StyleSheet, View } from "react-native";
 import { OncallStatusRow, oncallStatus } from "../../../src/components/teams/oncall-status";
 import { PageRow, sortPages } from "../../../src/components/teams/page-row";
-import { ApiError, api, type OncallMeDto } from "../../../src/lib/api";
+import { api } from "../../../src/lib/api";
 import {
   refreshDirectory,
   useDirectory,
@@ -21,10 +21,11 @@ import {
   previewViewer,
 } from "../../../src/lib/inbox-preview";
 import {
+  classifyOncallEndpointError,
   escalationPolicySummary,
-  isUnsupportedRoute,
+  type OncallLoadSnapshot,
   onPageClaimed,
-  type ResourceLoadState,
+  reduceOncallLoad,
   resolveScopedOpenPages,
 } from "../../../src/lib/teams";
 import { useRequestGuard } from "../../../src/lib/use-request-guard";
@@ -41,12 +42,28 @@ const TICK_MS = 60_000;
 const TEAM_AVATAR = 36;
 const SHIFT_AVATAR = 22;
 
-type LoadFailure = "network" | "other";
+function initialLoadSnapshot(teamName: string | null): OncallLoadSnapshot {
+  return {
+    me: null,
+    personalState: "loading",
+    personalNetworkError: false,
+    teamName,
+    groups: null,
+    groupsState: "loading",
+    groupsNetworkError: false,
+    teamPages: null,
+    teamPagesState: "loading",
+    teamPagesNetworkError: false,
+    teamMissing: false,
+  };
+}
 
 /**
  * On Call, pushed from Teams: your status and open pages, then either a team's
  * rotations (`?team=`) or your own shortcuts to every team's rotations and
- * your next shifts. Every load guards against stale or cross-account results.
+ * your next shifts. Personal and team sections load and render independently,
+ * distinguishing route 404 (unsupported) from resource 404 (team unavailable)
+ * and preserving last-loaded data for the same scope on transient failures.
  */
 export default function OncallScreen() {
   const { data: session } = useSession();
@@ -57,31 +74,24 @@ export default function OncallScreen() {
   const teamId = typeof params.team === "string" && params.team ? params.team : null;
   const paramTeamName = typeof params.name === "string" && params.name ? params.name : null;
   const viewerId = simulatorPreview ? previewViewer.userId : session?.user.id;
-  const [me, setMe] = useState<OncallMeDto | null>(null);
-  const [personalState, setPersonalState] = useState<ResourceLoadState>("loading");
-  const [teamName, setTeamName] = useState<string | null>(paramTeamName);
-  const [groups, setGroups] = useState<OncallGroupDto[] | null>(null);
-  const [groupsState, setGroupsState] = useState<ResourceLoadState>("loading");
-  const [groupsNetworkError, setGroupsNetworkError] = useState(false);
-  const [teamPages, setTeamPages] = useState<OncallPageDto[] | null>(null);
-  const [teamPagesState, setTeamPagesState] = useState<ResourceLoadState>("loading");
-  const [teamPagesNetworkError, setTeamPagesNetworkError] = useState(false);
-  const [teamMissing, setTeamMissing] = useState(false);
-  const [unsupported, setUnsupported] = useState(false);
-  const [failure, setFailure] = useState<LoadFailure | null>(null);
+  const [snapshot, setSnapshot] = useState<OncallLoadSnapshot>(() =>
+    initialLoadSnapshot(paramTeamName),
+  );
   const [refreshing, setRefreshing] = useState(false);
   const [now, setNow] = useState(() => Date.now());
 
   const guard = useRequestGuard(teamId, () => {
-    setTeamName(paramTeamName);
-    setGroups(null);
-    setGroupsState("loading");
-    setGroupsNetworkError(false);
-    setTeamPages(null);
-    setTeamPagesState("loading");
-    setTeamPagesNetworkError(false);
-    setTeamMissing(false);
-    setFailure(null);
+    setSnapshot((prev) => ({
+      ...prev,
+      teamName: paramTeamName,
+      groups: null,
+      groupsState: "loading",
+      groupsNetworkError: false,
+      teamPages: null,
+      teamPagesState: "loading",
+      teamPagesNetworkError: false,
+      teamMissing: false,
+    }));
   });
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: teamId and directoryGeneration trigger reloads when target or account scope changes.
@@ -91,34 +101,52 @@ export default function OncallScreen() {
 
     if (simulatorPreview) {
       if (!read.isCurrentRead()) return;
-      setMe(previewOncallMe);
-      setPersonalState("ok");
-      setUnsupported(false);
-      setFailure(null);
       if (targetTeamId) {
         const previewTeam = previewTeams.find((team) => team.id === targetTeamId);
         if (!previewTeam) {
-          setTeamName(null);
-          setGroups(null);
-          setGroupsState("ok");
-          setTeamPages(null);
-          setTeamPagesState("ok");
-          setTeamMissing(true);
+          setSnapshot((prev) => ({
+            ...prev,
+            me: previewOncallMe,
+            personalState: "ok",
+            personalNetworkError: false,
+            teamName: null,
+            groups: null,
+            groupsState: "ok",
+            groupsNetworkError: false,
+            teamPages: null,
+            teamPagesState: "ok",
+            teamPagesNetworkError: false,
+            teamMissing: true,
+          }));
           return;
         }
-        setTeamMissing(false);
-        setTeamName(previewTeam.name);
-        setGroups(previewOncallGroups.filter((group) => group.teamId === targetTeamId));
-        setGroupsState("ok");
-        setTeamPages(previewPages.filter((page) => page.teamId === targetTeamId));
-        setTeamPagesState("ok");
+        setSnapshot({
+          me: previewOncallMe,
+          personalState: "ok",
+          personalNetworkError: false,
+          teamName: previewTeam.name,
+          groups: previewOncallGroups.filter((group) => group.teamId === targetTeamId),
+          groupsState: "ok",
+          groupsNetworkError: false,
+          teamPages: previewPages.filter((page) => page.teamId === targetTeamId),
+          teamPagesState: "ok",
+          teamPagesNetworkError: false,
+          teamMissing: false,
+        });
       } else {
-        setTeamMissing(false);
-        setTeamName(null);
-        setGroups(null);
-        setGroupsState("ok");
-        setTeamPages(null);
-        setTeamPagesState("ok");
+        setSnapshot({
+          me: previewOncallMe,
+          personalState: "ok",
+          personalNetworkError: false,
+          teamName: null,
+          groups: null,
+          groupsState: "ok",
+          groupsNetworkError: false,
+          teamPages: null,
+          teamPagesState: "ok",
+          teamPagesNetworkError: false,
+          teamMissing: false,
+        });
       }
       return;
     }
@@ -126,122 +154,48 @@ export default function OncallScreen() {
     const [meOutcome, teamOutcome, groupsOutcome, teamPagesOutcome] = await Promise.all([
       api.getMyOncall().then(
         (value) => ({ state: "ok" as const, value }),
-        (error: unknown) =>
-          isUnsupportedRoute(error)
-            ? { state: "unsupported" as const }
-            : { state: "failed" as const, network: isNetworkError(error) },
+        (error: unknown) => classifyOncallEndpointError(error, isNetworkError),
       ),
       targetTeamId
         ? api.getTeam(targetTeamId).then(
-            (value) => ({ state: "ok" as const, value }),
-            (error: unknown) =>
-              isUnsupportedRoute(error)
-                ? { state: "unsupported" as const }
-                : error instanceof ApiError && error.status === 404
-                  ? { state: "missing" as const }
-                  : { state: "failed" as const, network: isNetworkError(error) },
+            (value) => ({ state: "ok" as const, value: { name: value.team.name } }),
+            (error: unknown) => classifyOncallEndpointError(error, isNetworkError),
           )
         : Promise.resolve(null),
       targetTeamId
         ? api.listOncallGroups(targetTeamId).then(
             (value) => ({ state: "ok" as const, value: value.groups }),
-            (error: unknown) =>
-              isUnsupportedRoute(error)
-                ? { state: "unsupported" as const }
-                : { state: "failed" as const, network: isNetworkError(error) },
+            (error: unknown) => classifyOncallEndpointError(error, isNetworkError),
           )
         : Promise.resolve(null),
       targetTeamId
         ? api.listTeamPages(targetTeamId, { status: "open" }).then(
             (value) => ({ state: "ok" as const, value: value.pages }),
-            (error: unknown) =>
-              isUnsupportedRoute(error)
-                ? { state: "unsupported" as const }
-                : { state: "failed" as const, network: isNetworkError(error) },
+            (error: unknown) => classifyOncallEndpointError(error, isNetworkError),
           )
         : Promise.resolve(null),
     ]);
 
-    if (
-      targetTeamId &&
+    const teamResourceMissing =
+      Boolean(targetTeamId) &&
       (teamOutcome?.state === "missing" ||
-        (teamOutcome?.state === "unsupported" && meOutcome.state === "ok"))
-    ) {
-      if (read.isSameAccount()) {
-        void refreshDirectory().catch(() => {});
-      }
-      if (read.isCurrentRead()) {
-        setTeamName(null);
-        setGroups(null);
-        setGroupsState("ok");
-        setTeamPages(null);
-        setTeamPagesState("ok");
-        setTeamMissing(true);
-        setUnsupported(false);
-        setFailure(null);
-      }
-      return;
+        groupsOutcome?.state === "missing" ||
+        teamPagesOutcome?.state === "missing");
+    if (teamResourceMissing && read.isSameAccount()) {
+      void refreshDirectory().catch(() => {});
     }
 
     if (!read.isCurrentRead()) return;
 
-    if (
-      meOutcome.state === "unsupported" ||
-      groupsOutcome?.state === "unsupported" ||
-      teamPagesOutcome?.state === "unsupported"
-    ) {
-      setUnsupported(true);
-      setTeamMissing(false);
-      setFailure(null);
-      setPersonalState(meOutcome.state === "ok" ? "ok" : "unsupported");
-      if (targetTeamId) {
-        setGroups(null);
-        setGroupsState("unsupported");
-        setTeamPages(null);
-        setTeamPagesState("unsupported");
-      }
-      return;
-    }
-
-    setUnsupported(false);
-    setTeamMissing(false);
-
-    if (meOutcome.state === "ok") {
-      setMe(meOutcome.value);
-      setPersonalState("ok");
-      setFailure(null);
-    } else {
-      setPersonalState("failed");
-      setFailure(meOutcome.network ? "network" : "other");
-    }
-
-    if (targetTeamId) {
-      if (teamOutcome?.state === "ok") setTeamName(teamOutcome.value.team.name);
-
-      if (groupsOutcome?.state === "ok") {
-        setGroups(groupsOutcome.value);
-        setGroupsState("ok");
-        setGroupsNetworkError(false);
-      } else if (groupsOutcome?.state === "failed") {
-        setGroupsState("failed");
-        setGroupsNetworkError(groupsOutcome.network);
-      }
-
-      if (teamPagesOutcome?.state === "ok") {
-        setTeamPages(teamPagesOutcome.value);
-        setTeamPagesState("ok");
-        setTeamPagesNetworkError(false);
-      } else if (teamPagesOutcome?.state === "failed") {
-        setTeamPagesState("failed");
-        setTeamPagesNetworkError(teamPagesOutcome.network);
-      }
-    } else {
-      setTeamName(null);
-      setGroups(null);
-      setGroupsState("ok");
-      setTeamPages(null);
-      setTeamPagesState("ok");
-    }
+    setSnapshot((prev) =>
+      reduceOncallLoad(prev, {
+        teamId: targetTeamId,
+        meOutcome,
+        teamOutcome,
+        groupsOutcome,
+        teamPagesOutcome,
+      }),
+    );
   }, [directoryGeneration, guard, teamId]);
 
   /**
@@ -273,6 +227,20 @@ export default function OncallScreen() {
     if (guard.isMounted()) setRefreshing(false);
   };
 
+  const {
+    me,
+    personalState,
+    personalNetworkError,
+    teamName,
+    groups,
+    groupsState,
+    groupsNetworkError,
+    teamPages,
+    teamPagesState,
+    teamPagesNetworkError,
+    teamMissing,
+  } = snapshot;
+
   const status = oncallStatus(me, now);
   const upcoming = useMemo(
     () => (me?.shifts ?? []).filter((item) => Date.parse(item.startsAt) > now),
@@ -293,82 +261,162 @@ export default function OncallScreen() {
   const rotationTeams = (directory?.teams ?? []).filter((team) => team.oncallGroupCount > 0);
   const title = teamId ? (teamName ? `${teamName} On Call` : "On Call") : "On Call";
 
+  const allUnsupported = teamId
+    ? personalState === "unsupported" &&
+      groupsState === "unsupported" &&
+      teamPagesState === "unsupported"
+    : personalState === "unsupported";
+  const teamUnsupported =
+    Boolean(teamId) && groupsState === "unsupported" && teamPagesState === "unsupported";
+  const initialLoading = teamId
+    ? personalState === "loading" && groupsState === "loading" && teamPagesState === "loading"
+    : personalState === "loading" && !me;
+  const canRefresh = Boolean(
+    me ||
+      groups ||
+      teamPages ||
+      teamMissing ||
+      personalState === "failed" ||
+      groupsState === "failed" ||
+      teamPagesState === "failed",
+  );
+
   return (
     <>
       <Stack.Screen options={{ title }} />
-      <List
-        onRefresh={me || failure || teamMissing ? () => void onRefresh() : undefined}
-        refreshing={refreshing}
-      >
+      <List onRefresh={canRefresh ? () => void onRefresh() : undefined} refreshing={refreshing}>
         {teamMissing ? (
           <EmptyState
             message="It was deleted or you’re no longer a member."
             symbol="person.2"
             title="Team Unavailable"
           />
-        ) : unsupported ? (
+        ) : allUnsupported ? (
           <EmptyState
             message="This SHark server doesn’t support on-call yet."
             symbol="bell.slash"
             title="On Call Isn’t Available"
           />
-        ) : !me ? (
-          failure ? (
-            <ErrorState
-              network={failure === "network"}
-              onRetry={() => {
-                setFailure(null);
-                void reload();
-              }}
-              title="Couldn’t Load On Call"
-            />
-          ) : (
-            <LoadingState />
-          )
+        ) : initialLoading ? (
+          <LoadingState />
+        ) : !teamId && !me && personalState === "failed" ? (
+          <ErrorState
+            network={personalNetworkError}
+            onRetry={() => void reload()}
+            title="Couldn’t Load On Call"
+          />
         ) : (
           <>
-            <Section
-              footer={
-                scopedPages.state === "ok" && pages.length === 0
-                  ? "All quiet. No open pages."
-                  : undefined
-              }
-            >
-              <OncallStatusRow status={status} tinted />
-            </Section>
+            {personalState === "unsupported" ? null : me ? (
+              <Section
+                footer={
+                  scopedPages.state === "ok" && !scopedPages.stale && pages.length === 0
+                    ? "All quiet. No open pages."
+                    : undefined
+                }
+              >
+                <OncallStatusRow status={status} tinted />
+                {personalState === "failed" ? (
+                  <Row
+                    accessibilityHint="Retries refreshing your on-call status"
+                    onPress={() => void reload()}
+                    subtitle="Showing last loaded status. Tap to try again."
+                    symbol="arrow.clockwise"
+                    symbolColor="secondaryLabel"
+                    title="Couldn’t Refresh Status"
+                  />
+                ) : null}
+              </Section>
+            ) : personalState === "failed" ? (
+              <Section>
+                <Row
+                  accessibilityHint="Retries loading your on-call status"
+                  onPress={() => void reload()}
+                  subtitle="Tap to try again."
+                  symbol="exclamationmark.triangle"
+                  symbolColor="secondaryLabel"
+                  title="Couldn’t Load Your Status"
+                />
+              </Section>
+            ) : null}
 
-            {scopedPages.state === "failed" ? (
+            {teamUnsupported ? (
+              <EmptyState
+                message="This SHark server doesn’t support team on-call yet."
+                symbol="bell.slash"
+                title="On Call Isn’t Available"
+              />
+            ) : scopedPages.state === "failed" && !scopedPages.stale ? (
               <ErrorState
-                network={teamPagesNetworkError}
+                network={teamId ? teamPagesNetworkError : personalNetworkError}
                 onRetry={() => void reload()}
                 title="Couldn’t Load Open Pages"
               />
-            ) : scopedPages.state === "ok" && pages.length > 0 ? (
-              <Section detail={String(pages.length)} prominent title="Open Pages">
+            ) : pages.length > 0 || scopedPages.stale ? (
+              <Section
+                detail={pages.length > 0 ? String(pages.length) : undefined}
+                prominent
+                title="Open Pages"
+              >
+                {scopedPages.stale ? (
+                  <Row
+                    accessibilityHint="Retries loading open pages"
+                    onPress={() => void reload()}
+                    subtitle={
+                      pages.length > 0
+                        ? "Showing last loaded pages. Tap to try again."
+                        : "Tap to try again."
+                    }
+                    symbol="arrow.clockwise"
+                    symbolColor="secondaryLabel"
+                    title="Couldn’t Refresh Open Pages"
+                  />
+                ) : null}
                 {pages.map((page) => (
                   <PageRow key={page.id} now={now} page={page} />
                 ))}
               </Section>
             ) : null}
 
-            {teamId && groupsState === "failed" && !groups ? (
+            {!teamId || teamUnsupported ? null : groupsState === "failed" && !groups ? (
               <ErrorState
                 network={groupsNetworkError}
                 onRetry={() => void reload()}
                 title="Couldn’t Load Rotations"
               />
-            ) : teamId && groups && groups.length > 0 ? (
+            ) : groups && groups.length > 0 ? (
               <Section prominent title="Rotations">
+                {groupsState === "failed" ? (
+                  <Row
+                    accessibilityHint="Retries refreshing rotations"
+                    onPress={() => void reload()}
+                    subtitle="Showing last loaded rotations. Tap to try again."
+                    symbol="arrow.clockwise"
+                    symbolColor="secondaryLabel"
+                    title="Couldn’t Refresh Rotations"
+                  />
+                ) : null}
                 {groups.map((group) => (
                   <RotationRow group={group} key={group.id} now={now} viewerId={viewerId} />
                 ))}
               </Section>
-            ) : teamId && groupsState === "ok" && groups?.length === 0 ? (
+            ) : groupsState === "ok" && groups?.length === 0 ? (
               <Section
                 footer="No on-call rotations for this team yet."
                 prominent
                 title="Rotations"
               />
+            ) : groupsState === "failed" && groups?.length === 0 ? (
+              <Section prominent title="Rotations">
+                <Row
+                  accessibilityHint="Retries refreshing rotations"
+                  onPress={() => void reload()}
+                  subtitle="Tap to try again."
+                  symbol="arrow.clockwise"
+                  symbolColor="secondaryLabel"
+                  title="Couldn’t Refresh Rotations"
+                />
+              </Section>
             ) : null}
 
             {!teamId && rotationTeams.length > 0 ? (

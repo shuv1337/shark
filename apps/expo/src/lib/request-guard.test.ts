@@ -1,12 +1,14 @@
-import type { OncallPageDto } from "@hark/contracts";
+import type { OncallPageDto, TeamInviteDto, TeamMemberDto } from "@hark/contracts";
 import { describe, expect, it, vi } from "vitest";
-import { ApiError } from "./api-error";
+import { ApiError, apiErrorFromBody } from "./api-error";
 import {
-  canLoadProtectedResource,
   createRequestGuard,
+  resolveProtectedSheetAction,
+  resolveRootEffectiveUserId,
   runGuardedMutation,
   runPageAction,
 } from "./request-guard";
+import { applyMemberRoleChange, applyRevokedInvite, mergeMonotonicPage } from "./teams";
 
 function makePage(overrides: Partial<OncallPageDto> = {}): OncallPageDto {
   return {
@@ -84,7 +86,9 @@ describe("request-guard & guarded mutations", () => {
       resolveAck = resolve;
     });
 
-    const dismissNotificationsForPage = vi.fn(async () => {});
+    const dismissNotificationsForPage = vi.fn<
+      (pageId: string, shouldProceed?: () => boolean) => Promise<void>
+    >(async () => {});
     const patchDirectoryPage = vi.fn(() => true);
     const evictDirectoryPage = vi.fn(() => true);
     const refreshDirectory = vi.fn(async () => null);
@@ -122,7 +126,10 @@ describe("request-guard & guarded mutations", () => {
     await task;
 
     // Shared effects MUST still run because account generation matches.
-    expect(dismissNotificationsForPage).toHaveBeenCalledWith("page_1");
+    expect(dismissNotificationsForPage).toHaveBeenCalledTimes(1);
+    expect(dismissNotificationsForPage.mock.calls[0]?.[0]).toBe("page_1");
+    const predicate = dismissNotificationsForPage.mock.calls[0]?.[1] as (() => boolean) | undefined;
+    expect(predicate?.()).toBe(true);
     expect(patchDirectoryPage).toHaveBeenCalledWith(acked, 3);
     expect(refreshDirectory).toHaveBeenCalledTimes(1);
     // Screen effects MUST NOT run after unmount.
@@ -179,7 +186,9 @@ describe("request-guard & guarded mutations", () => {
       status: "resolved",
       resolvedBy: { userId: "user_maya", name: "Maya", image: null },
     });
-    const dismissNotificationsForPage = vi.fn(async () => {});
+    const dismissNotificationsForPage = vi.fn<
+      (pageId: string, shouldProceed?: () => boolean) => Promise<void>
+    >(async () => {});
     const patchDirectoryPage = vi.fn(() => true);
     const refreshDirectory = vi.fn(async () => null);
     const onScreenSync = vi.fn();
@@ -209,41 +218,89 @@ describe("request-guard & guarded mutations", () => {
     rejectMutation(new ApiError("Conflict", 409, "conflict"));
     await task;
 
-    expect(dismissNotificationsForPage).toHaveBeenCalledWith("page_1");
+    expect(dismissNotificationsForPage).toHaveBeenCalledTimes(1);
+    expect(dismissNotificationsForPage.mock.calls[0]?.[0]).toBe("page_1");
+    expect(typeof dismissNotificationsForPage.mock.calls[0]?.[1]).toBe("function");
     expect(patchDirectoryPage).toHaveBeenCalledWith(latestFromServer, 5);
     expect(refreshDirectory).toHaveBeenCalledTimes(1);
     expect(onScreenSync).not.toHaveBeenCalled();
     expect(onScreenConflict).not.toHaveBeenCalled();
   });
 
-  it("holds cold /pages/:id load while session is pending and completes once account scope is ready (item 3)", async () => {
-    expect(canLoadProtectedResource(true, false, false)).toBe(false);
-    expect(canLoadProtectedResource(true, true, false)).toBe(false);
-    expect(canLoadProtectedResource(false, false, false)).toBe(false);
-    expect(canLoadProtectedResource(false, true, false)).toBe(true);
-    expect(canLoadProtectedResource(true, false, true)).toBe(true);
+  it("gates cold /pages/:id on root effective account: provisional session waits, settled signed-out leaves (item 1)", async () => {
+    const apiGetPage = vi.fn(async (id: string) => makePage({ id }));
+    const leaveAppTo = vi.fn();
 
-    // Simulate cold launch: initial session pending (gen 0), then session arrives (gen 0 -> 1).
-    let generation = 0;
+    // 1. Provisional session while Apple exchange check/inProgress/rollback or cleanup is pending -> undefined -> "wait", NO fetch.
+    const provisionalCases = [
+      { appleExchangeCheckPending: true },
+      { appleSignInInProgress: true },
+      { appleExchangeRolledBack: true },
+      { cleanupPending: true },
+    ] as const;
+
+    for (const flags of provisionalCases) {
+      const resolved = resolveRootEffectiveUserId({
+        sessionUserId: "user_provisional",
+        isPending: false,
+        cleanupPending: false,
+        appleSignInInProgress: false,
+        appleExchangeCheckPending: false,
+        appleExchangeRolledBack: false,
+        isSimulatorPreview: false,
+        previewUserId: "preview",
+        ...flags,
+      });
+      expect(resolved).toBeUndefined();
+      const action = resolveProtectedSheetAction("pending", false);
+      expect(action).toBe("wait");
+      if (action === "load") await apiGetPage("page_cold");
+    }
+    expect(apiGetPage).not.toHaveBeenCalled();
+
+    // 2. Effective state settles signed-out (e.g. after Apple exchange rollback) -> null -> "leave" -> leaveAppTo("/"), no infinite Loading.
+    const settledSignedOut = resolveRootEffectiveUserId({
+      sessionUserId: null,
+      isPending: false,
+      cleanupPending: false,
+      appleSignInInProgress: false,
+      appleExchangeCheckPending: false,
+      appleExchangeRolledBack: false,
+      isSimulatorPreview: false,
+      previewUserId: "preview",
+    });
+    expect(settledSignedOut).toBeNull();
+    const signedOutAction = resolveProtectedSheetAction("signed-out", false);
+    expect(signedOutAction).toBe("leave");
+    if (signedOutAction === "leave") leaveAppTo("/");
+    expect(leaveAppTo).toHaveBeenCalledWith("/");
+    expect(apiGetPage).not.toHaveBeenCalled();
+
+    // 3. Effective state settles signed-in -> user id -> "load" -> completes fetch cleanly.
+    const settledSignedIn = resolveRootEffectiveUserId({
+      sessionUserId: "user_1",
+      isPending: false,
+      cleanupPending: false,
+      appleSignInInProgress: false,
+      appleExchangeCheckPending: false,
+      appleExchangeRolledBack: false,
+      isSimulatorPreview: false,
+      previewUserId: "preview",
+    });
+    expect(settledSignedIn).toBe("user_1");
+    expect(resolveProtectedSheetAction("signed-in", false)).toBe("load");
+
+    let generation = 1;
     const guard = createRequestGuard(() => generation, "page_cold");
-    const apiGetPage = vi.fn(async (id: string) => makePage({ id, status: "triggered" }));
     const state: { loadedPage: OncallPageDto | null } = { loadedPage: null };
-
-    const tryLoad = async (sessionPending: boolean, hasSession: boolean) => {
-      if (!canLoadProtectedResource(sessionPending, hasSession, false)) return;
+    const loadForAction = async (action: "load" | "wait" | "leave") => {
+      if (action !== "load") return;
       const read = guard.beginRead();
       const page = await apiGetPage(read.target);
       if (!read.isCurrentRead()) return;
-      state.loadedPage = page;
+      state.loadedPage = mergeMonotonicPage(state.loadedPage, page);
     };
 
-    // 1. Cold mount while session is still pending -> no unauthenticated request fired.
-    await tryLoad(true, false);
-    expect(apiGetPage).not.toHaveBeenCalled();
-    expect(state.loadedPage).toBeNull();
-
-    // 2. Session resolves while directory user settles -> generation bumps mid-flight,
-    //    dropping the stale gen-0 read; generation change retries and completes.
     let resolveEarly!: (page: OncallPageDto) => void;
     apiGetPage.mockImplementationOnce(
       () =>
@@ -251,12 +308,11 @@ describe("request-guard & guarded mutations", () => {
           resolveEarly = resolve;
         }),
     );
-    const earlyLoad = tryLoad(false, true);
-    generation = 1; // directoryGeneration increments when setDirectoryUser settles
-    const readyLoad = tryLoad(false, true);
-    resolveEarly(makePage({ id: "page_cold", title: "Stale gen-0" }));
-    await Promise.all([earlyLoad, readyLoad]);
-
+    const early = loadForAction("load");
+    generation = 2;
+    const retried = loadForAction("load");
+    resolveEarly(makePage({ id: "page_cold", title: "Stale gen-1" }));
+    await Promise.all([early, retried]);
     expect(apiGetPage).toHaveBeenCalledTimes(2);
     expect(state.loadedPage?.id).toBe("page_cold");
     expect(state.loadedPage?.title).toBe("API 5xx spike");
@@ -384,5 +440,197 @@ describe("request-guard & guarded mutations", () => {
     expect(evictDirectoryPage).toHaveBeenCalledWith("page_deleted", 7);
     expect(refreshDirectory).toHaveBeenCalledTimes(1);
     expect(onScreenMissing).toHaveBeenCalledTimes(1);
+  });
+
+  it("handles direct 404 'Page not found' from acknowledge/resolve/escalate identically to 409->404 (item 4)", async () => {
+    let generation = 9;
+    const guard = createRequestGuard(() => generation, "page_gone");
+    const evictDirectoryPage = vi.fn(() => true);
+    const refreshDirectory = vi.fn(async () => null);
+    const onScreenMissing = vi.fn();
+    const onScreenError = vi.fn();
+    const readBefore = guard.beginRead();
+
+    await runPageAction({
+      scope: guard.captureAction("page_gone"),
+      invalidateReads: () => {
+        guard.invalidateReads();
+      },
+      send: async () => {
+        throw apiErrorFromBody(404, { error: "Page not found" });
+      },
+      reloadLatest: async () => makePage(),
+      dismissNotificationsForPage: async () => {},
+      patchDirectoryPage: vi.fn(() => true),
+      evictDirectoryPage,
+      refreshDirectory,
+      getViewerId: () => "user_a",
+      onScreenSuccess: vi.fn(),
+      onScreenSync: vi.fn(),
+      onScreenMissing,
+      onScreenConflict: vi.fn(),
+      onScreenError,
+    });
+
+    expect(evictDirectoryPage).toHaveBeenCalledWith("page_gone", 9);
+    expect(refreshDirectory).toHaveBeenCalledTimes(1);
+    expect(onScreenMissing).toHaveBeenCalledTimes(1);
+    expect(onScreenError).not.toHaveBeenCalled();
+    expect(readBefore.isCurrentRead()).toBe(false);
+
+    // Direct 404 after sheet unmount still evicts + refreshes for same account, skips screen callback.
+    const scopeUnmounted = guard.captureAction("page_gone");
+    let reject404!: (err: unknown) => void;
+    const pending = new Promise<OncallPageDto>((_r, reject) => {
+      reject404 = reject;
+    });
+    const evictUnmounted = vi.fn(() => true);
+    const refreshUnmounted = vi.fn(async () => null);
+    const missingUnmounted = vi.fn();
+    const taskUnmounted = runPageAction({
+      scope: scopeUnmounted,
+      invalidateReads: () => {
+        guard.invalidateReads();
+      },
+      send: () => pending,
+      reloadLatest: async () => makePage(),
+      dismissNotificationsForPage: async () => {},
+      patchDirectoryPage: vi.fn(() => true),
+      evictDirectoryPage: evictUnmounted,
+      refreshDirectory: refreshUnmounted,
+      getViewerId: () => "user_a",
+      onScreenSuccess: vi.fn(),
+      onScreenSync: vi.fn(),
+      onScreenMissing: missingUnmounted,
+      onScreenConflict: vi.fn(),
+      onScreenError: vi.fn(),
+    });
+    guard.setMounted(false);
+    reject404(apiErrorFromBody(404, { error: "Page not found" }));
+    await taskUnmounted;
+    expect(evictUnmounted).toHaveBeenCalledWith("page_gone", 9);
+    expect(refreshUnmounted).toHaveBeenCalledTimes(1);
+    expect(missingUnmounted).not.toHaveBeenCalled();
+
+    // Direct 404 after account switch drops eviction and screen effects completely.
+    guard.setMounted(true);
+    const scopeSwitched = guard.captureAction("page_gone");
+    let rejectSwitched!: (err: unknown) => void;
+    const pendingSwitched = new Promise<OncallPageDto>((_r, reject) => {
+      rejectSwitched = reject;
+    });
+    const evictSwitched = vi.fn(() => true);
+    const refreshSwitched = vi.fn(async () => null);
+    const taskSwitched = runPageAction({
+      scope: scopeSwitched,
+      invalidateReads: () => {
+        guard.invalidateReads();
+      },
+      send: () => pendingSwitched,
+      reloadLatest: async () => makePage(),
+      dismissNotificationsForPage: async () => {},
+      patchDirectoryPage: vi.fn(() => true),
+      evictDirectoryPage: evictSwitched,
+      refreshDirectory: refreshSwitched,
+      getViewerId: () => "user_a",
+      onScreenSuccess: vi.fn(),
+      onScreenSync: vi.fn(),
+      onScreenMissing: vi.fn(),
+      onScreenConflict: vi.fn(),
+      onScreenError: vi.fn(),
+    });
+    generation = 10;
+    rejectSwitched(apiErrorFromBody(404, { error: "Page not found" }));
+    await taskSwitched;
+    expect(evictSwitched).not.toHaveBeenCalled();
+    expect(refreshSwitched).not.toHaveBeenCalled();
+  });
+
+  it("applies monotonic page merge on the Page sheet in both escalate-vs-ack response orders (item 2)", async () => {
+    const escalated = makePage({ status: "triggered", escalationStep: 2 });
+    const acked = makePage({
+      status: "acknowledged",
+      escalationStep: 1,
+      acknowledgedAt: "2026-12-01T00:02:00.000Z",
+    });
+
+    // Order A: ack settles first, late escalate settles second -> page stays acknowledged.
+    let sheetA: OncallPageDto | null = makePage({ status: "triggered", escalationStep: 0 });
+    sheetA = mergeMonotonicPage(sheetA, acked);
+    sheetA = mergeMonotonicPage(sheetA, escalated);
+    expect(sheetA.status).toBe("acknowledged");
+
+    // Order B: escalate settles first, ack settles second -> page advances to acknowledged.
+    let sheetB: OncallPageDto | null = makePage({ status: "triggered", escalationStep: 0 });
+    sheetB = mergeMonotonicPage(sheetB, escalated);
+    expect(sheetB.escalationStep).toBe(2);
+    sheetB = mergeMonotonicPage(sheetB, acked);
+    expect(sheetB.status).toBe("acknowledged");
+  });
+
+  it("reapplies optimistic invite revoke and member role edit on success after an interleaved refresh (item 3)", async () => {
+    const generation = 1;
+    const guard = createRequestGuard(() => generation, "team_1");
+    const inv1 = { id: "inv_1" } as TeamInviteDto;
+    const inv2 = { id: "inv_2" } as TeamInviteDto;
+    let invites: TeamInviteDto[] = [inv1, inv2];
+    const memberMaya = { userId: "u_maya", name: "Maya", role: "member" } as TeamMemberDto;
+    let members: TeamMemberDto[] = [memberMaya];
+
+    // 1. Invite revoke: optimistic remove -> interleaved refresh resurrects inv_1 -> revoke succeeds -> reapplies removal + fresh load.
+    let resolveRevoke!: () => void;
+    const revokePromise = new Promise<void>((resolve) => {
+      resolveRevoke = resolve;
+    });
+    invites = applyRevokedInvite(invites, "inv_1");
+    expect(invites.map((i) => i.id)).toEqual(["inv_2"]);
+
+    const revokeReload = vi.fn();
+    const revokeTask = runGuardedMutation({
+      scope: guard.captureAction("team_1"),
+      send: () => revokePromise,
+      onScreenSuccess: () => {
+        guard.invalidateReads();
+        invites = applyRevokedInvite(invites, "inv_1");
+        revokeReload();
+      },
+    });
+
+    // Interleaved refresh completes BEFORE revoke resolves and resurrects inv_1.
+    invites = [inv1, inv2];
+    expect(invites.map((i) => i.id)).toEqual(["inv_1", "inv_2"]);
+
+    resolveRevoke();
+    await revokeTask;
+    expect(invites.map((i) => i.id)).toEqual(["inv_2"]);
+    expect(revokeReload).toHaveBeenCalledTimes(1);
+
+    // 2. Member role edit: optimistic promote -> interleaved refresh resets to member -> update succeeds -> reapplies admin + fresh load.
+    let resolveRole!: () => void;
+    const rolePromise = new Promise<void>((resolve) => {
+      resolveRole = resolve;
+    });
+    members = applyMemberRoleChange(members, "u_maya", "admin");
+    expect(members[0]?.role).toBe("admin");
+
+    const roleReload = vi.fn();
+    const roleTask = runGuardedMutation({
+      scope: guard.captureAction("team_1"),
+      send: () => rolePromise,
+      onScreenSuccess: () => {
+        guard.invalidateReads();
+        members = applyMemberRoleChange(members, "u_maya", "admin");
+        roleReload();
+      },
+    });
+
+    // Interleaved refresh resets role back to "member".
+    members = [{ ...memberMaya, role: "member" }];
+    expect(members[0]?.role).toBe("member");
+
+    resolveRole();
+    await roleTask;
+    expect(members[0]?.role).toBe("admin");
+    expect(roleReload).toHaveBeenCalledTimes(1);
   });
 });

@@ -1,21 +1,26 @@
-import type { AppDto, OncallPageDto } from "@hark/contracts";
+import type { AppDto, OncallGroupDto, OncallPageDto } from "@hark/contracts";
 import { describe, expect, it } from "vitest";
-import { ApiError } from "./api-error";
+import { ApiError, apiErrorFromBody } from "./api-error";
 import { formatUpcoming } from "./dates";
 import {
+  classifyOncallEndpointError,
   classifyPageActionConflict,
   currentShift,
   escalationLabel,
   escalationPolicySummary,
   groupAppsByTeam,
+  isResourceNotFound,
   isUnsupportedRoute,
   joinCodeFromUrl,
+  mergeMonotonicPage,
+  type OncallLoadSnapshot,
   oncallGroupAccessibilityLabel,
   oncallTeamFromUrl,
   openPagesCountLabel,
   pagePushData,
   pagesNeedingResponse,
   pagesNeedYouLabel,
+  reduceOncallLoad,
   resolveScopedOpenPages,
   seatsLabel,
   teamInvitePreviewCode,
@@ -71,10 +76,24 @@ describe("seats", () => {
 });
 
 describe("api error classification", () => {
-  it("treats only a bare 404 as an unsupported server", () => {
+  it("distinguishes bare route 404 (unsupported) from resource 404s like { error: 'Team not found' } (item 5)", () => {
     expect(isUnsupportedRoute(new ApiError("x", 404))).toBe(true);
-    expect(isUnsupportedRoute(new ApiError("x", 404, "not_found"))).toBe(false);
+    expect(isResourceNotFound(new ApiError("x", 404))).toBe(false);
+
+    const bareRoute404 = apiErrorFromBody(404, null);
+    expect(isUnsupportedRoute(bareRoute404)).toBe(true);
+    expect(isResourceNotFound(bareRoute404)).toBe(false);
+
+    const teamNotFound = apiErrorFromBody(404, { error: "Team not found" });
+    expect(isUnsupportedRoute(teamNotFound)).toBe(false);
+    expect(isResourceNotFound(teamNotFound)).toBe(true);
+
+    const codedNotFound = new ApiError("x", 404, "not_found");
+    expect(isUnsupportedRoute(codedNotFound)).toBe(false);
+    expect(isResourceNotFound(codedNotFound)).toBe(true);
+
     expect(isUnsupportedRoute(new ApiError("x", 500))).toBe(false);
+    expect(isResourceNotFound(new ApiError("x", 500))).toBe(false);
   });
 });
 
@@ -295,12 +314,12 @@ describe("page pushes", () => {
     );
   });
 
-  it("never falls back to personal pages when team pages fail or are unsupported (item 5)", () => {
+  it("never falls back to personal pages when team pages fail or are unsupported, and keeps previously loaded same-team pages on transient refresh failure (items 5 & 6)", () => {
     const personalPage = { id: "page_personal", status: "triggered" } as OncallPageDto;
     const teamPage = { id: "page_team", status: "triggered" } as OncallPageDto;
     const resolvedTeamPage = { id: "page_resolved", status: "resolved" } as OncallPageDto;
 
-    // Team pages failed -> MUST report failed with [] and NEVER leak personalPage.
+    // Team pages failed on first load (null) -> MUST report failed with [] and NEVER leak personalPage.
     expect(
       resolveScopedOpenPages({
         teamId: "team_1",
@@ -309,7 +328,18 @@ describe("page pushes", () => {
         teamPages: null,
         teamPagesState: "failed",
       }),
-    ).toEqual({ state: "failed", pages: [] });
+    ).toEqual({ state: "failed", pages: [], stale: false });
+
+    // Team pages failed on refresh with previously loaded pages -> keeps same-team pages with stale: true for Retry.
+    expect(
+      resolveScopedOpenPages({
+        teamId: "team_1",
+        personalPages: [personalPage],
+        personalState: "ok",
+        teamPages: [teamPage, resolvedTeamPage],
+        teamPagesState: "failed",
+      }),
+    ).toEqual({ state: "failed", pages: [teamPage], stale: true });
 
     // Team pages unsupported -> MUST report unsupported with [] and NEVER leak personalPage.
     expect(
@@ -320,7 +350,7 @@ describe("page pushes", () => {
         teamPages: null,
         teamPagesState: "unsupported",
       }),
-    ).toEqual({ state: "unsupported", pages: [] });
+    ).toEqual({ state: "unsupported", pages: [], stale: false });
 
     // Team pages ok + empty -> ok with [] (distinguished from failed/unsupported).
     expect(
@@ -331,7 +361,7 @@ describe("page pushes", () => {
         teamPages: [resolvedTeamPage],
         teamPagesState: "ok",
       }),
-    ).toEqual({ state: "ok", pages: [] });
+    ).toEqual({ state: "ok", pages: [], stale: false });
 
     // Team pages ok with open pages -> returns only team open pages.
     expect(
@@ -342,9 +372,9 @@ describe("page pushes", () => {
         teamPages: [teamPage, resolvedTeamPage],
         teamPagesState: "ok",
       }),
-    ).toEqual({ state: "ok", pages: [teamPage] });
+    ).toEqual({ state: "ok", pages: [teamPage], stale: false });
 
-    // Personal scope uses personal pages and respects failed state.
+    // Personal scope uses personal pages and keeps stale personal pages on refresh failure.
     expect(
       resolveScopedOpenPages({
         teamId: null,
@@ -353,7 +383,17 @@ describe("page pushes", () => {
         teamPages: [teamPage],
         teamPagesState: "ok",
       }),
-    ).toEqual({ state: "ok", pages: [personalPage] });
+    ).toEqual({ state: "ok", pages: [personalPage], stale: false });
+
+    expect(
+      resolveScopedOpenPages({
+        teamId: null,
+        personalPages: [personalPage],
+        personalState: "failed",
+        teamPages: [teamPage],
+        teamPagesState: "ok",
+      }),
+    ).toEqual({ state: "failed", pages: [personalPage], stale: true });
 
     expect(
       resolveScopedOpenPages({
@@ -363,6 +403,125 @@ describe("page pushes", () => {
         teamPages: [teamPage],
         teamPagesState: "ok",
       }),
-    ).toEqual({ state: "failed", pages: [] });
+    ).toEqual({ state: "failed", pages: [], stale: false });
+  });
+
+  it("reduces On Call personal and team sections independently and classifies resource 404 vs route 404 (items 5 & 6)", () => {
+    const emptySnapshot: OncallLoadSnapshot = {
+      me: null,
+      personalState: "loading",
+      personalNetworkError: false,
+      teamName: "Acme",
+      groups: null,
+      groupsState: "loading",
+      groupsNetworkError: false,
+      teamPages: null,
+      teamPagesState: "loading",
+      teamPagesNetworkError: false,
+      teamMissing: false,
+    };
+    const group = { id: "grp_1", name: "Platform" } as OncallGroupDto;
+    const teamPage = { id: "page_t1", status: "triggered" } as OncallPageDto;
+    const personal = { shifts: [], pages: [] };
+
+    // 1. Personal fails while team endpoints succeed -> team sections stay ok!
+    const personalFailed = reduceOncallLoad(emptySnapshot, {
+      teamId: "team_1",
+      meOutcome: classifyOncallEndpointError(new ApiError("boom", 500), () => false),
+      teamOutcome: { state: "ok", value: { name: "Acme" } },
+      groupsOutcome: { state: "ok", value: [group] },
+      teamPagesOutcome: { state: "ok", value: [teamPage] },
+    });
+    expect(personalFailed.personalState).toBe("failed");
+    expect(personalFailed.me).toBeNull();
+    expect(personalFailed.teamMissing).toBe(false);
+    expect(personalFailed.groupsState).toBe("ok");
+    expect(personalFailed.groups).toEqual([group]);
+    expect(personalFailed.teamPagesState).toBe("ok");
+    expect(personalFailed.teamPages).toEqual([teamPage]);
+
+    // 2. Subsequent transient refresh failure on team pages keeps previously loaded teamPages and groups.
+    const teamRefreshFailed = reduceOncallLoad(personalFailed, {
+      teamId: "team_1",
+      meOutcome: { state: "ok", value: personal },
+      teamOutcome: { state: "ok", value: { name: "Acme" } },
+      groupsOutcome: { state: "failed", network: true },
+      teamPagesOutcome: { state: "failed", network: true },
+    });
+    expect(teamRefreshFailed.personalState).toBe("ok");
+    expect(teamRefreshFailed.me).toEqual(personal);
+    expect(teamRefreshFailed.groupsState).toBe("failed");
+    expect(teamRefreshFailed.groups).toEqual([group]);
+    expect(teamRefreshFailed.teamPagesState).toBe("failed");
+    expect(teamRefreshFailed.teamPages).toEqual([teamPage]);
+
+    // 3. Resource 404 `{ error: "Team not found" }` -> teamMissing = true and clears team data, leaving personal intact.
+    const missingTeam = reduceOncallLoad(teamRefreshFailed, {
+      teamId: "team_1",
+      meOutcome: { state: "ok", value: personal },
+      teamOutcome: classifyOncallEndpointError(
+        apiErrorFromBody(404, { error: "Team not found" }),
+        () => false,
+      ),
+      groupsOutcome: classifyOncallEndpointError(
+        apiErrorFromBody(404, { error: "Team not found" }),
+        () => false,
+      ),
+      teamPagesOutcome: classifyOncallEndpointError(
+        apiErrorFromBody(404, { error: "Team not found" }),
+        () => false,
+      ),
+    });
+    expect(missingTeam.teamMissing).toBe(true);
+    expect(missingTeam.groups).toBeNull();
+    expect(missingTeam.teamPages).toBeNull();
+    expect(missingTeam.personalState).toBe("ok");
+
+    // 4. Bare route 404 -> unsupported (NOT teamMissing).
+    const unsupportedServer = reduceOncallLoad(emptySnapshot, {
+      teamId: "team_1",
+      meOutcome: classifyOncallEndpointError(apiErrorFromBody(404, null), () => false),
+      teamOutcome: classifyOncallEndpointError(apiErrorFromBody(404, null), () => false),
+      groupsOutcome: classifyOncallEndpointError(apiErrorFromBody(404, null), () => false),
+      teamPagesOutcome: classifyOncallEndpointError(apiErrorFromBody(404, null), () => false),
+    });
+    expect(unsupportedServer.teamMissing).toBe(false);
+    expect(unsupportedServer.personalState).toBe("unsupported");
+    expect(unsupportedServer.groupsState).toBe("unsupported");
+    expect(unsupportedServer.teamPagesState).toBe("unsupported");
+  });
+
+  it("merges pages monotonically by status rank, escalation step, and timestamp (item 2)", () => {
+    const base = {
+      id: "page_1",
+      status: "triggered",
+      escalationStep: 1,
+      repeatCount: 0,
+      acknowledgedAt: null,
+      resolvedAt: null,
+      createdAt: "2026-12-01T00:00:00.000Z",
+    } as OncallPageDto;
+    const escalated = { ...base, escalationStep: 2 } as OncallPageDto;
+    const acked = {
+      ...base,
+      status: "acknowledged",
+      escalationStep: 1,
+      acknowledgedAt: "2026-12-01T00:02:00.000Z",
+    } as OncallPageDto;
+    const resolved = {
+      ...base,
+      status: "resolved",
+      escalationStep: 1,
+      resolvedAt: "2026-12-01T00:04:00.000Z",
+    } as OncallPageDto;
+    const olderUpdated = { ...base, updatedAt: "2026-12-01T00:01:00.000Z" } as OncallPageDto;
+    const newerUpdated = { ...base, updatedAt: "2026-12-01T00:03:00.000Z" } as OncallPageDto;
+
+    expect(mergeMonotonicPage(acked, escalated)).toBe(acked);
+    expect(mergeMonotonicPage(escalated, acked)).toBe(acked);
+    expect(mergeMonotonicPage(resolved, acked)).toBe(resolved);
+    expect(mergeMonotonicPage(escalated, base)).toBe(escalated);
+    expect(mergeMonotonicPage(newerUpdated, olderUpdated)).toBe(newerUpdated);
+    expect(mergeMonotonicPage(olderUpdated, newerUpdated)).toBe(newerUpdated);
   });
 });

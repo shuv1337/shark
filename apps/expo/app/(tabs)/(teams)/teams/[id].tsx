@@ -31,6 +31,8 @@ import {
 import { backOr } from "../../../../src/lib/navigation";
 import { runGuardedMutation } from "../../../../src/lib/request-guard";
 import {
+  applyMemberRoleChange,
+  applyRevokedInvite,
   canManageTeam,
   isUnsupportedRoute,
   oncallGroupAccessibilityLabel,
@@ -291,13 +293,15 @@ export default function TeamScreen() {
         onPress: () => {
           if (!scope.isCurrentScreen()) return;
           animateListChange();
-          setInvites((current) => current.filter((entry) => entry.id !== item.id));
+          setInvites((current) => applyRevokedInvite(current, item.id));
           if (simulatorPreview) return;
           void runGuardedMutation({
             scope,
             send: () => api.revokeTeamInvite(targetTeam.id, item.id),
             onScreenSuccess: () => {
               guard.invalidateReads();
+              setInvites((current) => applyRevokedInvite(current, item.id));
+              void load();
             },
             onScreenError: (cause) => {
               alertFailure("Couldn’t Revoke Invite", cause);
@@ -313,9 +317,7 @@ export default function TeamScreen() {
     if (!team) return;
     const targetTeam = team;
     const scope = guard.captureAction(targetTeam.id);
-    setMembers((current) =>
-      current.map((entry) => (entry.userId === member.userId ? { ...entry, role } : entry)),
-    );
+    setMembers((current) => applyMemberRoleChange(current, member.userId, role));
     if (simulatorPreview) return;
     void runGuardedMutation({
       scope,
@@ -325,6 +327,8 @@ export default function TeamScreen() {
       },
       onScreenSuccess: () => {
         guard.invalidateReads();
+        setMembers((current) => applyMemberRoleChange(current, member.userId, role));
+        void load();
       },
       onScreenError: (cause) => {
         alertFailure("Couldn’t Change Role", cause);

@@ -7,10 +7,11 @@ import { AppState } from "react-native";
 import { api, type OncallMeDto } from "./api";
 import { previewApps, previewOncallMe, previewTeams } from "./inbox-preview";
 import { previewPending, previewProjects } from "./project-preview";
-import { isUnsupportedRoute, onPageClaimed } from "./teams";
+import { isUnsupportedRoute, mergeMonotonicPage, onPageClaimed } from "./teams";
 import { cacheApps, cachedApp, evictCachedApp, setAppCacheScope } from "./web-apps";
 
 export type DirectorySectionState = "ok" | "unsupported" | "failed";
+export type EffectiveAccountState = "pending" | "signed-in" | "signed-out";
 
 /**
  * Shared snapshot for tab bar badges, the pages accessory, the Apps and Teams
@@ -36,6 +37,7 @@ function isSimulatorPreview(): boolean {
 }
 
 let activeUserId: string | null = null;
+let accountState: EffectiveAccountState = "pending";
 let scopeGeneration = 0;
 let current: Directory | null = null;
 let currentJson = "";
@@ -112,15 +114,59 @@ export function flushDirectoryNotifications(): void {
 }
 
 /**
+ * Marks the root effective account state as `"pending"` while auth, local
+ * cleanup, or Apple native-token exchange reconciliation is still settling.
+ * Does not wipe an already-loaded user generation; screens like `/pages/:id`
+ * wait without firing unauthenticated requests until the root settles.
+ */
+export function setEffectiveAccountPending(options?: { notify?: boolean }): void {
+  if (accountState === "pending") return;
+  accountState = "pending";
+  if (options?.notify === false) {
+    pendingNotify = true;
+  } else {
+    notify();
+  }
+}
+
+export function getEffectiveAccountState(): EffectiveAccountState {
+  return accountState;
+}
+
+export function getActiveUserId(): string | null {
+  return accountState === "signed-in" ? activeUserId : null;
+}
+
+export function useEffectiveAccountState(): EffectiveAccountState {
+  return useSyncExternalStore(subscribe, () => accountState);
+}
+
+export function useActiveUserId(): string | null {
+  return useSyncExternalStore(subscribe, getActiveUserId);
+}
+
+/**
  * Switches the active user scope (or clears it on sign-out with `null`).
  * Drops any cached snapshot, cached apps, and pending loads from the previous
  * user so in-flight responses for an earlier account are ignored. When
  * transitioning to signed-out (`null`), clears the OS badge to `0`.
  */
 export function setDirectoryUser(userId: string | null, options?: { notify?: boolean }): boolean {
-  if (userId === activeUserId) return false;
+  const nextAccountState: EffectiveAccountState = userId === null ? "signed-out" : "signed-in";
+  if (userId === activeUserId) {
+    if (accountState !== nextAccountState) {
+      accountState = nextAccountState;
+      if (options?.notify === false) {
+        pendingNotify = true;
+      } else {
+        notify();
+      }
+    }
+    return false;
+  }
   const previousUserId = activeUserId;
   activeUserId = userId;
+  accountState = nextAccountState;
   scopeGeneration += 1;
   current = null;
   currentJson = "";
@@ -153,6 +199,7 @@ export function setDirectoryUser(userId: string | null, options?: { notify?: boo
  */
 export function clearDirectoryForSignOut(): void {
   activeUserId = null;
+  accountState = "signed-out";
   scopeGeneration += 1;
   current = null;
   currentJson = "";
@@ -179,18 +226,28 @@ export function useDirectoryGeneration(): number {
 
 /**
  * Patches a single page in the CURRENT directory snapshot at apply time without
- * republishing a stale render-time snapshot. Records the current load epoch so
- * an older in-flight directory load cannot restore pre-mutation page state.
+ * republishing a stale render-time snapshot. Uses monotonic page merging so a
+ * late escalation response can never regress a newer acknowledged/resolved
+ * status or higher escalation step, and records the load epoch so an older
+ * in-flight directory load cannot restore pre-mutation page state.
  */
 export function patchDirectoryPage(page: OncallPageDto, expectedGeneration?: number): boolean {
   if (expectedGeneration !== undefined && expectedGeneration !== scopeGeneration) return false;
-  patchedPageAtLoad.set(page.id, { atLoad: loadsStarted, page });
+  const existingPatch = patchedPageAtLoad.get(page.id);
+  const existingInStore = current?.oncall?.pages.find((item) => item.id === page.id) ?? null;
+  // Never revive a page that was already evicted by an authoritative 404.
+  if (existingPatch && existingPatch.page === null) return false;
+  let merged = existingPatch?.page ? mergeMonotonicPage(existingPatch.page, page) : page;
+  if (existingInStore) {
+    merged = mergeMonotonicPage(existingInStore, merged);
+  }
+  patchedPageAtLoad.set(page.id, { atLoad: loadsStarted, page: merged });
   if (!current?.oncall) return false;
   let found = false;
   const nextPages = current.oncall.pages.map((item) => {
     if (item.id !== page.id) return item;
     found = true;
-    return page;
+    return merged;
   });
   if (!found) return false;
   return publishDirectory(
@@ -406,13 +463,22 @@ function startLoad(generation: number, preview: boolean): Promise<Directory | nu
       for (const [evictedId, evictedAt] of evictedAppAtLoad) {
         if (loadNumber > evictedAt) evictedAppAtLoad.delete(evictedId);
       }
-      let oncall = loaded.oncall;
+      // On transient refresh failures within the same generation, keep the last
+      // successful teams/oncall snapshot while keeping the section state `"failed"`.
+      const teams =
+        loaded.teamsState === "failed" && current?.teams !== null && current?.teams !== undefined
+          ? current.teams
+          : loaded.teams;
+      let oncall =
+        loaded.oncallState === "failed" && current?.oncall !== null && current?.oncall !== undefined
+          ? current.oncall
+          : loaded.oncall;
       if (oncall && patchedPageAtLoad.size > 0) {
         const nextPages: OncallPageDto[] = [];
         for (const page of oncall.pages) {
           const patch = patchedPageAtLoad.get(page.id);
           if (patch && loadNumber <= patch.atLoad) {
-            if (patch.page !== null) nextPages.push(patch.page);
+            if (patch.page !== null) nextPages.push(mergeMonotonicPage(patch.page, page));
           } else {
             nextPages.push(page);
           }
@@ -429,6 +495,7 @@ function startLoad(generation: number, preview: boolean): Promise<Directory | nu
       const directory = {
         ...loaded,
         apps,
+        teams,
         oncall,
         unread: Math.max(0, loaded.unread + unreadNotYetLoaded()),
       };

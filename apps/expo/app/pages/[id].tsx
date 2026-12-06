@@ -1,6 +1,6 @@
 import type { OncallPageDto } from "@hark/contracts";
 import * as Device from "expo-device";
-import { Redirect, Stack, useLocalSearchParams } from "expo-router";
+import { Stack, useLocalSearchParams } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import {
@@ -20,23 +20,30 @@ import {
   evictDirectoryPage,
   patchDirectoryPage,
   refreshDirectory,
+  useActiveUserId,
   useDirectory,
   useDirectoryGeneration,
+  useEffectiveAccountState,
 } from "../../src/lib/app-directory";
-import { useSession } from "../../src/lib/auth";
 import { formatAgo, formatDateTime, spokenTime } from "../../src/lib/dates";
 import { alertFailure, haptic } from "../../src/lib/haptics";
 import { openTopLevelDestination } from "../../src/lib/inbox-body";
 import { previewPages, previewViewer } from "../../src/lib/inbox-preview";
 import { isPad } from "../../src/lib/layout";
-import { backOr, leaveSheetThenPush } from "../../src/lib/navigation";
+import { backOr, leaveAppTo, leaveSheetThenPush } from "../../src/lib/navigation";
 import { dismissNotificationsForPage } from "../../src/lib/notification-withdrawals";
 import {
   type ActionScope,
-  canLoadProtectedResource,
+  resolveProtectedSheetAction,
   runPageAction,
 } from "../../src/lib/request-guard";
-import { escalationLabel, onPageClaimed, pageStatusLabel, unbroken } from "../../src/lib/teams";
+import {
+  escalationLabel,
+  mergeMonotonicPage,
+  onPageClaimed,
+  pageStatusLabel,
+  unbroken,
+} from "../../src/lib/teams";
 import { useRequestGuard } from "../../src/lib/use-request-guard";
 import { hostOf } from "../../src/lib/web-apps";
 import { spoken } from "../../src/ui/a11y";
@@ -181,12 +188,13 @@ function useToolbarRoom(): { fits: (items: readonly BarItem[]) => boolean; measu
  * acknowledged or resolved.
  */
 export default function PageSheet() {
-  const { data: session, isPending } = useSession();
   const stacked = useStackedRows();
   const toolbar = useToolbarRoom();
   const [bottomInset, setBottomInset] = useState(0);
   const directory = useDirectory();
   const directoryGeneration = useDirectoryGeneration();
+  const accountState = useEffectiveAccountState();
+  const effectiveUserId = useActiveUserId();
   const params = useLocalSearchParams<{ id: string; intent?: string }>();
   const id = String(params.id);
   const [page, setPage] = useState<OncallPageDto | null>(null);
@@ -194,10 +202,11 @@ export default function PageSheet() {
   const [busy, setBusy] = useState<Busy>(null);
   const [now, setNow] = useState(() => Date.now());
   const intentHandled = useRef(false);
+  const leftForSignOut = useRef(false);
   const directoryRef = useRef(directory);
-  const viewerId = simulatorPreview ? previewViewer.userId : session?.user.id;
+  const viewerId = simulatorPreview ? previewViewer.userId : (effectiveUserId ?? undefined);
   const viewerRef = useRef(viewerId);
-  const readyForLoad = canLoadProtectedResource(isPending, Boolean(session), simulatorPreview);
+  const sheetAction = resolveProtectedSheetAction(accountState, simulatorPreview);
   const guard = useRequestGuard(id, () => {
     intentHandled.current = false;
     setPage(null);
@@ -213,23 +222,36 @@ export default function PageSheet() {
     viewerRef.current = viewerId;
   }, [viewerId]);
 
+  // If the root's effective account settles signed-out (e.g. after Apple
+  // exchange rollback or cold launch without a session), dismiss this sheet
+  // and route to sign-in instead of spinning on Loading.
+  useEffect(() => {
+    if (sheetAction !== "leave") {
+      leftForSignOut.current = false;
+      return;
+    }
+    if (leftForSignOut.current) return;
+    leftForSignOut.current = true;
+    leaveAppTo("/");
+  }, [sheetAction]);
+
   // biome-ignore lint/correctness/useExhaustiveDependencies: id and directoryGeneration trigger reloads when target or account scope changes.
   const load = useCallback(async (): Promise<OncallPageDto | null> => {
-    if (!readyForLoad) return null;
+    if (sheetAction !== "load") return null;
     const read = guard.beginRead();
     const targetId = read.target;
 
     if (simulatorPreview) {
       const preview = previewPages.find((item) => item.id === targetId) ?? previewPages[0] ?? null;
       if (!read.isCurrentRead()) return null;
-      setPage((current) => (current?.id === targetId ? current : preview));
+      setPage((current) => (preview ? mergeMonotonicPage(current, preview) : null));
       setFailure(preview ? null : "missing");
       return preview;
     }
     try {
       const result = await api.getPage(targetId);
       if (!read.isCurrentRead()) return null;
-      setPage(result.page);
+      setPage((current) => mergeMonotonicPage(current, result.page));
       setFailure(null);
       // Keep the Teams badge, pages accessory, and Open Pages aligned.
       const known = directoryRef.current?.oncall?.pages.find((item) => item.id === targetId);
@@ -253,7 +275,7 @@ export default function PageSheet() {
       setFailure(isNetworkError(cause) ? "network" : "other");
       return null;
     }
-  }, [directoryGeneration, guard, id, readyForLoad]);
+  }, [directoryGeneration, guard, id, sheetAction]);
 
   useEffect(() => {
     void load();
@@ -323,12 +345,12 @@ export default function PageSheet() {
         onBeforeSend: () => setBusy(action),
         onScreenSuccess: (next) => {
           haptic.success();
-          setPage(next);
+          setPage((current) => mergeMonotonicPage(current, next));
           setFailure(null);
           setNow(Date.now());
         },
         onScreenSync: (latest) => {
-          setPage(latest);
+          setPage((current) => mergeMonotonicPage(current, latest));
           setFailure(null);
           setNow(Date.now());
         },
@@ -435,7 +457,7 @@ export default function PageSheet() {
     );
   };
 
-  if (!isPending && !session && !simulatorPreview) return <Redirect href="/" />;
+  if (sheetAction === "leave") return null;
 
   const resolved = page?.status === "resolved";
   const foldToolbar = triggered && !toolbar.fits(OPEN_TOOLBAR);

@@ -119,4 +119,87 @@ describe("pending-invite replay (item 7)", () => {
     await expect(replay).resolves.toBe(false);
     expect(openJoin).not.toHaveBeenCalled();
   });
+
+  it("does not open Join on delete failure, keeps code, and retries on next ready/app-active (item 7)", async () => {
+    const readPendingCode = vi.fn(async () => "JOIN_RETRY_DEL");
+    const deletePendingCode = vi
+      .fn<() => Promise<void>>()
+      .mockRejectedValueOnce(new Error("Keychain locked"))
+      .mockResolvedValueOnce(undefined);
+    const openJoin = vi.fn();
+
+    const replayer = createPendingInviteReplayer({
+      getGeneration: () => 1,
+      isSignedInReady: () => true,
+      readPendingCode,
+      deletePendingCode,
+      openJoin,
+    });
+
+    // Attempt 1: delete fails -> MUST NOT open Join.
+    await expect(replayer.replayIfReady()).resolves.toBe(false);
+    expect(deletePendingCode).toHaveBeenCalledTimes(1);
+    expect(openJoin).not.toHaveBeenCalled();
+
+    // Attempt 2 (e.g. next app-active): delete succeeds -> opens Join once.
+    await expect(replayer.replayIfReady()).resolves.toBe(true);
+    expect(deletePendingCode).toHaveBeenCalledTimes(2);
+    expect(openJoin).toHaveBeenCalledTimes(1);
+    expect(openJoin.mock.calls[0]?.[0]).toBe("JOIN_RETRY_DEL");
+
+    // Attempt 3: already consumed for this generation -> no-op.
+    await expect(replayer.replayIfReady()).resolves.toBe(false);
+    expect(readPendingCode).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries SecureStore read failures up to the bounded maxAttempts cap (item 7)", async () => {
+    const readPendingCode = vi
+      .fn<() => Promise<string | null>>()
+      .mockRejectedValueOnce(new Error("Storage busy"))
+      .mockResolvedValueOnce("JOIN_AFTER_READ_RETRY");
+    const deletePendingCode = vi.fn(async () => {});
+    const openJoin = vi.fn();
+
+    const replayer = createPendingInviteReplayer({
+      getGeneration: () => 1,
+      isSignedInReady: () => true,
+      readPendingCode,
+      deletePendingCode,
+      openJoin,
+      maxAttempts: 2,
+    });
+
+    // Attempt 1 fails on read -> retryable.
+    await expect(replayer.replayIfReady()).resolves.toBe(false);
+    expect(openJoin).not.toHaveBeenCalled();
+
+    // Attempt 2 succeeds -> deletes and opens Join.
+    await expect(replayer.replayIfReady()).resolves.toBe(true);
+    expect(deletePendingCode).toHaveBeenCalledTimes(1);
+    expect(openJoin).toHaveBeenCalledTimes(1);
+    expect(openJoin.mock.calls[0]?.[0]).toBe("JOIN_AFTER_READ_RETRY");
+
+    // Bounded cap stops infinite retries on persistent failures within one generation.
+    let generation = 2;
+    const alwaysFail = vi.fn<() => Promise<string | null>>(async () => {
+      throw new Error("Persistent keychain error");
+    });
+    const bounded = createPendingInviteReplayer({
+      getGeneration: () => generation,
+      isSignedInReady: () => true,
+      readPendingCode: alwaysFail,
+      deletePendingCode: vi.fn(async () => {}),
+      openJoin: vi.fn(),
+      maxAttempts: 2,
+    });
+    await expect(bounded.replayIfReady()).resolves.toBe(false);
+    await expect(bounded.replayIfReady()).resolves.toBe(false);
+    await expect(bounded.replayIfReady()).resolves.toBe(false);
+    expect(alwaysFail).toHaveBeenCalledTimes(2);
+
+    // New generation resets the bounded counter.
+    generation = 3;
+    await expect(bounded.replayIfReady()).resolves.toBe(false);
+    expect(alwaysFail).toHaveBeenCalledTimes(3);
+  });
 });

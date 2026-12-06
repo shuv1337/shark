@@ -62,18 +62,30 @@ function presentedPageId(payload: unknown): string | null {
   return null;
 }
 
-/** Clears an on-call page from Notification Center once someone else claims it. */
-export async function dismissNotificationsForPage(pageId: string): Promise<number> {
+/**
+ * Clears an on-call page from Notification Center once someone else claims it
+ * or the active user acknowledges/resolves it. When `shouldProceed` is passed,
+ * re-checks it before enumerating, after `getPresentedNotificationsAsync()`
+ * resolves, and before each dismissal so an account change cannot clear the
+ * incoming account's notifications.
+ */
+export async function dismissNotificationsForPage(
+  pageId: string,
+  shouldProceed?: () => boolean,
+): Promise<number> {
+  if (shouldProceed && !shouldProceed()) return 0;
   const presented = await Notifications.getPresentedNotificationsAsync();
+  if (shouldProceed && !shouldProceed()) return 0;
   const matching = presented.filter(
     (notification) => presentedPageId(notification.request.content.data) === pageId,
   );
-  await Promise.all(
-    matching.map((notification) =>
-      Notifications.dismissNotificationAsync(notification.request.identifier),
-    ),
-  );
-  return matching.length;
+  let dismissed = 0;
+  for (const notification of matching) {
+    if (shouldProceed && !shouldProceed()) break;
+    await Notifications.dismissNotificationAsync(notification.request.identifier);
+    dismissed += 1;
+  }
+  return dismissed;
 }
 
 function presentedEventId(payload: unknown): string | null {

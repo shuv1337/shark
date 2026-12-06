@@ -39,11 +39,13 @@ import {
   evictAppFromDirectory,
   evictDirectoryPage,
   getDirectoryGeneration,
+  getEffectiveAccountState,
   patchDirectoryPage,
   publishDirectory,
   publishInboxCounts,
   refreshDirectory,
   setDirectoryUser,
+  setEffectiveAccountPending,
 } from "./app-directory";
 import { cacheApps, cachedApp } from "./web-apps";
 
@@ -406,5 +408,125 @@ describe("app-directory user scoping", () => {
     // Authoritative 404 eviction removes page_2 from the current snapshot.
     expect(evictDirectoryPage("page_2", gen)).toBe(true);
     expect(evictDirectoryPage("page_2", gen - 1)).toBe(false);
+  });
+
+  it("never regresses page status or escalation step in patchDirectoryPage or in-flight directory merge (item 2)", async () => {
+    const basePage = makePage("page_1", "triggered");
+    const escalatedPage: OncallPageDto = {
+      ...basePage,
+      status: "triggered",
+      escalationStep: 2,
+    };
+    const ackedPage: OncallPageDto = {
+      ...basePage,
+      status: "acknowledged",
+      escalationStep: 1,
+      acknowledgedAt: "2026-12-01T00:02:00.000Z",
+    };
+    const resolvedPage: OncallPageDto = {
+      ...basePage,
+      status: "resolved",
+      escalationStep: 1,
+      resolvedAt: "2026-12-01T00:05:00.000Z",
+    };
+
+    // Order A: ack lands first, late escalate lands second + in-flight refresh returns escalated -> stays acknowledged.
+    let resolveRefreshA!: (value: { apps: AppDto[] }) => void;
+    state.listApps.mockResolvedValueOnce({ apps: [] }).mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveRefreshA = resolve;
+      }),
+    );
+    state.getMyOncall
+      .mockResolvedValueOnce({ shifts: [], pages: [basePage] })
+      .mockResolvedValueOnce({ shifts: [], pages: [escalatedPage] });
+
+    setDirectoryUser("user_order_a");
+    const genA = getDirectoryGeneration();
+    await refreshDirectory();
+    const inFlightA = refreshDirectory();
+
+    expect(patchDirectoryPage(ackedPage, genA)).toBe(true);
+    // Late escalate arrives AFTER ack -> MUST NOT regress status to "triggered".
+    expect(patchDirectoryPage(escalatedPage, genA)).toBe(true);
+
+    resolveRefreshA({ apps: [] });
+    const mergedA = await inFlightA;
+    expect(mergedA?.oncall?.pages[0]?.status).toBe("acknowledged");
+
+    // Order B: escalate lands first, ack lands second, and an in-flight refresh with an even newer "resolved" advances cleanly.
+    let resolveRefreshB!: (value: { apps: AppDto[] }) => void;
+    state.listApps.mockResolvedValueOnce({ apps: [] }).mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveRefreshB = resolve;
+      }),
+    );
+    state.getMyOncall
+      .mockResolvedValueOnce({ shifts: [], pages: [basePage] })
+      .mockResolvedValueOnce({ shifts: [], pages: [resolvedPage] });
+
+    setDirectoryUser("user_order_b");
+    const genB = getDirectoryGeneration();
+    await refreshDirectory();
+    const inFlightB = refreshDirectory();
+
+    expect(patchDirectoryPage(escalatedPage, genB)).toBe(true);
+    expect(patchDirectoryPage(ackedPage, genB)).toBe(true);
+
+    resolveRefreshB({ apps: [] });
+    const mergedB = await inFlightB;
+    expect(mergedB?.oncall?.pages[0]?.status).toBe("resolved");
+  });
+
+  it("keeps last successful current.teams and current.oncall on transient refresh failure within the same generation (item 6)", async () => {
+    const teamA = { id: "team_a", name: "Acme" } as TeamDto;
+    const oncallA: OncallMeDto = { shifts: [], pages: [makePage("page_a", "triggered")] };
+
+    state.listApps.mockResolvedValue({ apps: [] });
+    state.listTeams
+      .mockResolvedValueOnce({ teams: [teamA] })
+      .mockRejectedValueOnce(new ApiError("Server error", 500, "internal_error"));
+    state.getMyOncall
+      .mockResolvedValueOnce(oncallA)
+      .mockRejectedValueOnce(new TypeError("Network error"));
+
+    setDirectoryUser("user_a");
+    const first = await refreshDirectory();
+    expect(first?.teams).toEqual([teamA]);
+    expect(first?.teamsState).toBe("ok");
+    expect(first?.oncall).toEqual(oncallA);
+    expect(first?.oncallState).toBe("ok");
+
+    // Transient refresh failure in the SAME generation keeps previous teams & oncall with "failed" state.
+    const afterFailure = await refreshDirectory();
+    expect(afterFailure?.teams).toEqual([teamA]);
+    expect(afterFailure?.teamsState).toBe("failed");
+    expect(afterFailure?.oncall).toEqual(oncallA);
+    expect(afterFailure?.oncallState).toBe("failed");
+
+    // Switching to another account clears previous data so User A's teams/oncall never leak to User B.
+    state.listTeams.mockRejectedValueOnce(new ApiError("Server error", 500, "internal_error"));
+    state.getMyOncall.mockRejectedValueOnce(new TypeError("Network error"));
+    setDirectoryUser("user_b");
+    const userB = await refreshDirectory();
+    expect(userB?.teams).toBeNull();
+    expect(userB?.teamsState).toBe("failed");
+    expect(userB?.oncall).toBeNull();
+    expect(userB?.oncallState).toBe("failed");
+  });
+
+  it("tracks root effective account transitions between pending, signed-out, and signed-in (item 1)", () => {
+    setEffectiveAccountPending();
+    expect(getEffectiveAccountState()).toBe("pending");
+
+    // Settling to signed-out when activeUserId is already null still transitions accountState.
+    setDirectoryUser(null);
+    expect(getEffectiveAccountState()).toBe("signed-out");
+
+    setEffectiveAccountPending();
+    expect(getEffectiveAccountState()).toBe("pending");
+
+    setDirectoryUser("user_signed_in");
+    expect(getEffectiveAccountState()).toBe("signed-in");
   });
 });

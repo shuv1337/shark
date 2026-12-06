@@ -15,6 +15,7 @@ import {
   flushDirectoryNotifications,
   getDirectoryGeneration,
   setDirectoryUser,
+  setEffectiveAccountPending,
   useDirectoryGeneration,
 } from "../src/lib/app-directory";
 import {
@@ -72,6 +73,7 @@ import {
   createPendingInviteReplayer,
   type PendingInviteReplayer,
 } from "../src/lib/pending-invite-replay";
+import { resolveRootEffectiveUserId } from "../src/lib/request-guard";
 import { PENDING_JOIN_CODE_KEY } from "../src/lib/teams";
 import { webAppFromNotificationData } from "../src/lib/web-apps";
 import { useLargeText } from "../src/ui/list";
@@ -172,15 +174,20 @@ export default function RootLayout() {
   // Resolve the active user scope synchronously BEFORE rendering the keyed tree
   // so directory, inbox-cache, and retry-queue generations are already aligned
   // when screens mount and their first loads are never dropped by a later reset.
-  const resolvedUserId: string | null | undefined =
-    effectiveSession?.user.id ??
-    (isSimulatorPreview
-      ? previewViewer.userId
-      : cleanupPending || isPending || exchangePending
-        ? undefined
-        : null);
+  const resolvedUserId: string | null | undefined = resolveRootEffectiveUserId({
+    sessionUserId: session?.user.id,
+    isPending,
+    cleanupPending,
+    appleSignInInProgress,
+    appleExchangeCheckPending,
+    appleExchangeRolledBack,
+    isSimulatorPreview,
+    previewUserId: previewViewer.userId,
+  });
   if (resolvedUserId !== undefined) {
     setDirectoryUser(resolvedUserId, { notify: false });
+  } else {
+    setEffectiveAccountPending({ notify: false });
   }
 
   // Track an epoch key that bumps ONLY when a previously signed-in user leaves
@@ -283,9 +290,9 @@ export default function RootLayout() {
 
   const prevUserId = useRef<string | null | undefined>(resolvedUserId);
   useEffect(() => {
-    if (resolvedUserId === undefined) return;
     flushDirectoryNotifications();
     flushInboxCacheNotifications();
+    if (resolvedUserId === undefined) return;
     pruneNotificationDetailForScope({
       userId: resolvedUserId,
       generation: getInboxCacheGeneration(),
@@ -493,6 +500,16 @@ function LaunchNotificationResponse({
     if (!signedInReady) return;
     void inviteReplayer.current?.replayIfReady();
   }, [directoryGeneration, signedInReady]);
+
+  // Retry bounded SecureStore read/delete failures when returning to foreground.
+  useEffect(() => {
+    const subscription = AppState.addEventListener("change", (state) => {
+      if (state === "active" && signedInReadyRef.current) {
+        void inviteReplayer.current?.replayIfReady();
+      }
+    });
+    return () => subscription.remove();
+  }, []);
 
   return null;
 }

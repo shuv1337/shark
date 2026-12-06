@@ -140,7 +140,7 @@ export default function TeamsScreen() {
   return (
     <>
       <TabRootToolbar>
-        {teamsState === "ok" && teams ? (
+        {teams ? (
           <Stack.Toolbar.Button accessibilityLabel="New Team" icon="plus" onPress={newTeam} />
         ) : null}
       </TabRootToolbar>
@@ -163,21 +163,28 @@ export default function TeamsScreen() {
             symbol="person.2"
             title="Teams Aren’t Available"
           />
-        ) : teamsState === "failed" || teams === null ? (
+        ) : teams === null ? (
           <ErrorState
             onRetry={() => void refreshDirectory().catch(() => {})}
             title="Couldn’t Load Teams"
           />
         ) : teams.length === 0 ? (
-          <EmptyState
-            actionTitle="Create a Team"
-            message={
-              "Create a team to share apps with the people you work with and take turns being on call. Got an invite? Open the link your teammate\u00A0sent."
-            }
-            onAction={newTeam}
-            symbol="person.2"
-            title="No Teams Yet"
-          />
+          teamsState === "failed" ? (
+            <ErrorState
+              onRetry={() => void refreshDirectory().catch(() => {})}
+              title="Couldn’t Load Teams"
+            />
+          ) : (
+            <EmptyState
+              actionTitle="Create a Team"
+              message={
+                "Create a team to share apps with the people you work with and take turns being on call. Got an invite? Open the link your teammate\u00A0sent."
+              }
+              onAction={newTeam}
+              symbol="person.2"
+              title="No Teams Yet"
+            />
+          )
         ) : (
           <>
             {showOncall ? (
@@ -192,7 +199,19 @@ export default function TeamsScreen() {
                     title="Couldn’t Load On Call"
                   />
                 ) : (
-                  <OncallStatusRow onPress={() => router.push("/oncall")} status={status} />
+                  <>
+                    <OncallStatusRow onPress={() => router.push("/oncall")} status={status} />
+                    {oncallState === "failed" ? (
+                      <Row
+                        accessibilityHint="Retries refreshing your on-call status"
+                        onPress={() => void refreshDirectory().catch(() => {})}
+                        subtitle="Showing last loaded status. Tap to try again."
+                        symbol="arrow.clockwise"
+                        symbolColor="secondaryLabel"
+                        title="Couldn’t Refresh On Call"
+                      />
+                    ) : null}
+                  </>
                 )}
               </Section>
             ) : null}
@@ -208,6 +227,16 @@ export default function TeamsScreen() {
               prominent
               title="Your Teams"
             >
+              {teamsState === "failed" ? (
+                <Row
+                  accessibilityHint="Retries refreshing your teams"
+                  onPress={() => void refreshDirectory().catch(() => {})}
+                  subtitle="Showing last loaded teams. Tap to try again."
+                  symbol="arrow.clockwise"
+                  symbolColor="secondaryLabel"
+                  title="Couldn’t Refresh Teams"
+                />
+              ) : null}
               {teams.map((team) => (
                 <Row
                   accessibilityHint="Shows members, invites and on-call groups"
