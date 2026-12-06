@@ -3,9 +3,9 @@ import { describe, expect, it, vi } from "vitest";
 import {
   ACTIVITY_FILTERS,
   activityFilterOption,
-  activityItemKindLabel,
+  activityItemDotTone,
   activityItemStateLabel,
-  activityItemTone,
+  activityItemTextTone,
   canLoadMoreCursor,
   createCursorPageGuard,
   mergeActivityPage,
@@ -43,29 +43,33 @@ describe("activity feed pure helpers", () => {
     expect(activityFilterOption("all").label).toBe("All Activity");
   });
 
-  it("formats item kind, state label, and adaptive tone", () => {
-    expect(activityItemKindLabel("live_activity")).toBe("Live Activity");
-    expect(activityItemKindLabel("interaction")).toBe("Interaction");
-    expect(activityItemKindLabel("notification")).toBe("Notification");
-
+  it("uses decorative dot tones and accessible text tones (never warning text) with consistent status capitalization", () => {
     const waiting = sampleItem({ needsAction: true, status: "pending", result: null });
-    expect(activityItemTone(waiting)).toBe("warning");
+    expect(activityItemDotTone(waiting)).toBe("warning");
+    expect(activityItemTextTone(waiting)).toBe("label");
     expect(activityItemStateLabel(waiting)).toBe("Needs Action");
 
     const failed = sampleItem({ status: "failed", result: null });
-    expect(activityItemTone(failed)).toBe("danger");
+    expect(activityItemDotTone(failed)).toBe("danger");
+    expect(activityItemTextTone(failed)).toBe("danger");
     expect(activityItemStateLabel(failed)).toBe("Failed");
 
     const noDevices = sampleItem({ status: "no_devices", result: null });
-    expect(activityItemTone(noDevices)).toBe("danger");
-    expect(activityItemStateLabel(noDevices)).toBe("No devices");
+    expect(activityItemDotTone(noDevices)).toBe("danger");
+    expect(activityItemTextTone(noDevices)).toBe("danger");
+    expect(activityItemStateLabel(noDevices)).toBe("No Devices");
+
+    const partial = sampleItem({ status: "partial", result: null });
+    expect(activityItemStateLabel(partial)).toBe("Partially Delivered");
 
     const active = sampleItem({ kind: "live_activity", status: "active", result: "Running" });
-    expect(activityItemTone(active)).toBe("accent");
+    expect(activityItemDotTone(active)).toBe("accent");
+    expect(activityItemTextTone(active)).toBe("accent");
     expect(activityItemStateLabel(active)).toBe("Running");
 
-    const settled = sampleItem({ status: "accepted", result: "Delivered" });
-    expect(activityItemTone(settled)).toBe("secondaryLabel");
+    const settled = sampleItem({ status: "accepted", result: null });
+    expect(activityItemDotTone(settled)).toBe("secondaryLabel");
+    expect(activityItemTextTone(settled)).toBe("secondaryLabel");
     expect(activityItemStateLabel(settled)).toBe("Delivered");
   });
 
@@ -84,18 +88,20 @@ describe("activity feed pure helpers", () => {
     expect(refreshed.map((item) => item.id)).toEqual(["c"]);
   });
 
-  it("gates cursor load-more on cursor presence, idle state, and explicit retry", () => {
+  it("gates cursor load-more on cursor presence, idle state, retry, and page-1 refresh state", () => {
     expect(canLoadMoreCursor(null, "idle")).toBe(false);
     expect(canLoadMoreCursor("cur_1", "idle")).toBe(true);
+    expect(canLoadMoreCursor("cur_1", "idle", false, true)).toBe(false);
     expect(canLoadMoreCursor("cur_1", "loading")).toBe(false);
     expect(canLoadMoreCursor("cur_1", "more")).toBe(false);
     expect(canLoadMoreCursor("cur_1", "error")).toBe(false);
     expect(canLoadMoreCursor("cur_1", "moreFailed", false)).toBe(false);
     expect(canLoadMoreCursor("cur_1", "moreFailed", true)).toBe(true);
+    expect(canLoadMoreCursor("cur_1", "moreFailed", true, true)).toBe(false);
     expect(canLoadMoreCursor(null, "moreFailed", true)).toBe(false);
   });
 
-  it("drops stale cursor pages on filter/refresh invalidation, generation bump, or sign-out", () => {
+  it("blocks load-more during page-1 refresh with a new head item and drops stale old-cursor pages", () => {
     let generation = 1;
     let active = true;
     const guard = createCursorPageGuard(
@@ -103,26 +109,61 @@ describe("activity feed pure helpers", () => {
       () => active,
     );
 
-    const snap1 = guard.capture();
-    expect(guard.isCurrent(snap1)).toBe(true);
+    // Initial page 1: [item_2, item_3], cursor = "cur_old".
+    let items = [sampleItem({ id: "item_2" }), sampleItem({ id: "item_3" })];
+    let nextCursor: string | null = "cur_old";
 
-    // Filter change or pull-to-refresh invalidates the in-flight cursor page.
-    guard.invalidate();
-    expect(guard.isCurrent(snap1)).toBe(false);
+    // A load-more starts with the old cursor before refresh begins.
+    const oldCursorSnap = guard.capture();
+    expect(oldCursorSnap).not.toBeNull();
+    if (!oldCursorSnap) throw new Error("expected snapshot");
 
-    const snap2 = guard.capture();
-    expect(guard.isCurrent(snap2)).toBe(true);
+    // Page-1 refresh starts (a new head item `item_1` arrived on the server).
+    const refreshToken = guard.beginFirstPage();
+    expect(guard.isFirstPageInFlight()).toBe(true);
 
-    // Account switch / cache reset bumps generation -> stale page dropped.
+    // While page-1 refresh is in flight, new load-more attempts are blocked.
+    expect(canLoadMoreCursor(nextCursor, "idle", false, guard.isFirstPageInFlight())).toBe(false);
+    expect(guard.capture()).toBeNull();
+
+    // Refresh completes with new head item [item_1, item_2] and new cursor "cur_new".
+    items = mergeActivityPage(
+      [],
+      [sampleItem({ id: "item_1" }), sampleItem({ id: "item_2" })],
+      false,
+    );
+    nextCursor = "cur_new";
+    guard.endFirstPage(refreshToken);
+    expect(guard.isFirstPageInFlight()).toBe(false);
+
+    // The stale old-cursor load-more arrives late: must NOT append or overwrite `cur_new`.
+    expect(guard.isCurrent(oldCursorSnap)).toBe(false);
+    if (guard.isCurrent(oldCursorSnap)) {
+      items = mergeActivityPage(items, [sampleItem({ id: "stale_4" })], true);
+      nextCursor = "cur_stale_next";
+    }
+    expect(items.map((item) => item.id)).toEqual(["item_1", "item_2"]);
+    expect(nextCursor).toBe("cur_new");
+
+    // Subsequent load-more with the refreshed cursor succeeds.
+    const freshSnap = guard.capture();
+    expect(freshSnap).not.toBeNull();
+    if (!freshSnap) throw new Error("expected fresh snapshot");
+    expect(guard.isCurrent(freshSnap)).toBe(true);
+    items = mergeActivityPage(items, [sampleItem({ id: "item_3" })], true);
+    nextCursor = null;
+    expect(items.map((item) => item.id)).toEqual(["item_1", "item_2", "item_3"]);
+
+    // Generation bump or sign-out drops any in-flight cursor load.
+    const genSnap = guard.capture();
+    if (!genSnap) throw new Error("expected gen snapshot");
     generation = 2;
-    expect(guard.isCurrent(snap2)).toBe(false);
+    expect(guard.isCurrent(genSnap)).toBe(false);
 
-    const snap3 = guard.capture();
-    expect(guard.isCurrent(snap3)).toBe(true);
-
-    // Sign-out or unmount makes guard inactive -> stale page dropped.
+    const activeSnap = guard.capture();
+    if (!activeSnap) throw new Error("expected active snapshot");
     active = false;
-    expect(guard.isCurrent(snap3)).toBe(false);
+    expect(guard.isCurrent(activeSnap)).toBe(false);
   });
 
   it("does not retry a generation-mismatched refresh after sign-out (inactive)", async () => {

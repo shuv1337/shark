@@ -1,4 +1,16 @@
-import { linkDestinationLabel } from "./inbox-body";
+/**
+ * Short, human-readable destination: the host for http(s), otherwise the
+ * scheme plus host (e.g. `shortcuts://run-shortcut`). Null when unparseable.
+ */
+export function linkDestinationLabel(value: string): string | null {
+  try {
+    const url = new URL(value);
+    if (url.protocol === "http:" || url.protocol === "https:") return url.host;
+    return url.host ? `${url.protocol}//${url.host}` : url.protocol;
+  } catch {
+    return null;
+  }
+}
 
 /** "Open Link" plus where it goes, e.g. `Open Link · ci.example.com`. */
 export function openLinkLabel(url: string): string {

@@ -1,13 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
-
-vi.mock("react-native", () => ({
-  Linking: { openURL: vi.fn(async () => undefined) },
-  Alert: { alert: vi.fn() },
-}));
-vi.mock("./navigation", () => ({
-  goTo: vi.fn(),
-}));
-
+import { describe, expect, it } from "vitest";
 import {
   appDestinationLabel,
   deliverySummaryLabel,

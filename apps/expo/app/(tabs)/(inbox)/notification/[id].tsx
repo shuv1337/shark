@@ -30,6 +30,7 @@ import {
   notificationStatusLabel,
   openLinkLabel,
 } from "../../../../src/lib/notification-format";
+import { createNotificationReadCoordinator } from "../../../../src/lib/notification-read-queue";
 import { spoken } from "../../../../src/ui/a11y";
 import { SourceAvatar } from "../../../../src/ui/avatar";
 import { Button } from "../../../../src/ui/button";
@@ -57,8 +58,8 @@ type Failure = "not_found" | "network" | "other";
 /**
  * One notification, read like a message: who sent it and when, the title, the
  * body with tappable links, then what it opens (its web app or link) and the
- * delivery details. Opening it marks it read, except while it is only
- * previewed from a project row (touch and hold).
+ * delivery details. Opening it marks it read (except while previewed), and all
+ * read/unread writes are serialized per ID so the latest user intent always wins.
  */
 export default function NotificationDetailScreen() {
   const { data: session, isPending: sessionPending } = useSession();
@@ -77,7 +78,6 @@ export default function NotificationDetailScreen() {
   const [notification, setNotification] = useState<InboxNotificationDetailDto | null>(null);
   const [loading, setLoading] = useState(true);
   const [failure, setFailure] = useState<Failure | null>(null);
-  const [togglingRead, setTogglingRead] = useState(false);
 
   // Opening marks read once per notification & generation; toggling it back to
   // unread here must stick. Keyed by generation + ID: a deep link can reuse
@@ -93,6 +93,12 @@ export default function NotificationDetailScreen() {
   const readyRef = useRef(signedIn);
   readyRef.current = signedIn;
   const refreshSequence = useRef(createRefreshSequence()).current;
+  const readCoordinator = useRef(
+    createNotificationReadCoordinator(
+      getInboxCacheGeneration,
+      () => mounted.current && readyRef.current,
+    ),
+  ).current;
 
   useEffect(() => {
     mounted.current = true;
@@ -166,10 +172,8 @@ export default function NotificationDetailScreen() {
 
   // Mark read only after the full content loaded, and never while the screen
   // is a touch-and-hold preview or its prefetched copy (it may never be
-  // opened). A preview that is tapped open becomes this same screen, focused,
-  // so this runs then. Optimistic, so the bar button and State row read
-  // "read" from the first frame instead of flipping a moment later (a layout
-  // effect: the change lands before the loaded content is drawn).
+  // opened). Serialized through `readCoordinator` so an explicit "Mark as
+  // Unread" queued right after open always wins both on screen and on server.
   const unreadOnArrival = notification?.id === compositeId && notification.readAt === null;
   useLayoutEffect(() => {
     const generation = getInboxCacheGeneration();
@@ -177,61 +181,68 @@ export default function NotificationDetailScreen() {
     if (previewed || !focused || !unreadOnArrival || markedOnOpen.current === openKey) return;
     if (isSimulatorPreview) return;
     markedOnOpen.current = openKey;
+    const targetId = compositeId;
     const sameNotification = (current: InboxNotificationDetailDto | null) =>
-      current !== null && current.id === compositeId;
+      current !== null && current.id === targetId;
     setNotification((current) =>
       sameNotification(current) && current
         ? { ...current, readAt: new Date().toISOString() }
         : current,
     );
-    void changeUnreadCount(-1, api.markNotificationRead(compositeId))
-      .then((marked) => {
-        if (!mounted.current || generation !== getInboxCacheGeneration()) return;
+    void readCoordinator.enqueue(targetId, {
+      write: () => changeUnreadCount(-1, api.markNotificationRead(targetId)),
+      onLatestSuccess: (marked) => {
         setNotification((current) =>
           sameNotification(current) && current ? { ...current, readAt: marked.readAt } : current,
         );
-      })
-      .catch(() => {
-        if (!mounted.current || generation !== getInboxCacheGeneration()) return;
+      },
+      onLatestError: () => {
         // It stays unread; the next open retries (not this one, so a failing
         // server is never asked in a loop).
         setNotification((current) =>
           sameNotification(current) && current ? { ...current, readAt: null } : current,
         );
-      });
-  }, [compositeId, focused, previewed, unreadOnArrival]);
+      },
+    });
+  }, [compositeId, focused, previewed, readCoordinator, unreadOnArrival]);
 
-  const toggleRead = async () => {
-    if (!notification || togglingRead) return;
+  const toggleRead = () => {
+    if (!notification) return;
     const generation = getInboxCacheGeneration();
     const targetId = notification.id;
+    const previousReadAt = notification.readAt;
+    const markRead = previousReadAt === null;
     // Whatever happens next is the person's choice, not the automatic mark.
     markedOnOpen.current = `${generation}:${targetId}`;
-    setTogglingRead(true);
-    try {
-      if (notification.readAt === null) {
-        const marked = isSimulatorPreview
-          ? { readAt: new Date().toISOString() }
-          : await changeUnreadCount(-1, api.markNotificationRead(targetId));
-        if (!mounted.current || generation !== getInboxCacheGeneration()) return;
-        setNotification((current) =>
-          current && current.id === targetId ? { ...current, readAt: marked.readAt } : current,
-        );
-      } else {
+    const optimisticReadAt = markRead ? new Date().toISOString() : null;
+    setNotification((current) =>
+      current && current.id === targetId ? { ...current, readAt: optimisticReadAt } : current,
+    );
+    void readCoordinator.enqueue(targetId, {
+      write: async () => {
+        if (markRead) {
+          const marked = isSimulatorPreview
+            ? { readAt: optimisticReadAt ?? new Date().toISOString() }
+            : await changeUnreadCount(-1, api.markNotificationRead(targetId));
+          return marked.readAt;
+        }
         if (!isSimulatorPreview) {
           await changeUnreadCount(1, api.markNotificationUnread(targetId));
         }
-        if (!mounted.current || generation !== getInboxCacheGeneration()) return;
+        return null;
+      },
+      onLatestSuccess: (settledReadAt) => {
         setNotification((current) =>
-          current && current.id === targetId ? { ...current, readAt: null } : current,
+          current && current.id === targetId ? { ...current, readAt: settledReadAt } : current,
         );
-      }
-    } catch (error) {
-      if (!mounted.current || generation !== getInboxCacheGeneration()) return;
-      alertFailure("Couldn’t Update Notification", error);
-    } finally {
-      if (mounted.current) setTogglingRead(false);
-    }
+      },
+      onLatestError: (error) => {
+        setNotification((current) =>
+          current && current.id === targetId ? { ...current, readAt: previousReadAt } : current,
+        );
+        alertFailure("Couldn’t Update Notification", error);
+      },
+    });
   };
 
   if (!sessionPending && !signedIn) return <Redirect href="/" />;
@@ -249,11 +260,7 @@ export default function NotificationDetailScreen() {
       */}
       {previewed ? null : (
         <Stack.Toolbar placement="right">
-          <Stack.Toolbar.Button
-            disabled={togglingRead}
-            hidden={!notification && !loading}
-            onPress={() => void toggleRead()}
-          >
+          <Stack.Toolbar.Button hidden={!notification && !loading} onPress={() => toggleRead()}>
             {notification && !read ? "Mark as Read" : "Mark as Unread"}
           </Stack.Toolbar.Button>
         </Stack.Toolbar>

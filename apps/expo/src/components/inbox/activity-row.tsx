@@ -2,9 +2,9 @@ import type { InboxItemDto } from "@hark/contracts";
 import { memo } from "react";
 import { StyleSheet, View } from "react-native";
 import {
-  activityItemKindLabel,
+  activityItemDotTone,
   activityItemStateLabel,
-  activityItemTone,
+  activityItemTextTone,
 } from "../../lib/activity-feed";
 import { formatListDate } from "../../lib/dates";
 import { spoken } from "../../ui/a11y";
@@ -13,6 +13,7 @@ import { Cell, Chevron, useStackedRows, useTextMeasure } from "../../ui/list";
 import { StatusDot } from "../../ui/status-dot";
 import { Text } from "../../ui/text";
 import { colors, metrics, space } from "../../ui/tokens";
+import { activityKindLabel } from "./format";
 
 export const ACTIVITY_AVATAR = 30;
 const MIN_HEIGHT = 76;
@@ -34,9 +35,10 @@ export const ActivityRow = memo(function ActivityRow({ item, margin, onPress }: 
   const wide = measure !== null;
   const unread = !item.readAt;
   const time = formatListDate(item.occurredAt);
-  const kind = activityItemKindLabel(item.kind);
+  const kind = activityKindLabel(item.kind);
   const stateLabel = activityItemStateLabel(item);
-  const tone = activityItemTone(item);
+  const dotTone = activityItemDotTone(item);
+  const textTone = activityItemTextTone(item);
   const titleVariant = unread ? "headline" : "subheadline";
 
   const timeText = (
@@ -88,8 +90,13 @@ export const ActivityRow = memo(function ActivityRow({ item, margin, onPress }: 
           </Text>
         ) : null}
         <View style={styles.stateLine}>
-          <StatusDot color={tone} size={7} />
-          <Text color={tone} numberOfLines={stacked ? undefined : 1} variant="footnote">
+          <StatusDot color={dotTone} size={7} />
+          <Text
+            color={textTone}
+            numberOfLines={stacked ? undefined : 1}
+            variant="footnote"
+            weight={item.needsAction ? "600" : undefined}
+          >
             {stateLabel}
           </Text>
         </View>

@@ -7,7 +7,12 @@ import {
   NOTIFICATION_DOT_GAP,
   NotificationRow,
 } from "../../../../src/components/notification-row";
-import { createCursorPageGuard, mergeActivityPage } from "../../../../src/lib/activity-feed";
+import {
+  type ActivityFeedStatus,
+  canLoadMoreCursor,
+  createCursorPageGuard,
+  mergeActivityPage,
+} from "../../../../src/lib/activity-feed";
 import { api } from "../../../../src/lib/api";
 import { changeUnreadCount } from "../../../../src/lib/app-directory";
 import { useSession } from "../../../../src/lib/auth";
@@ -31,6 +36,7 @@ import {
   normalizeReadThroughToken,
   projectSummaryUnread,
 } from "../../../../src/lib/project-inbox";
+import { Button } from "../../../../src/ui/button";
 import {
   EmptyState,
   ErrorState,
@@ -43,6 +49,7 @@ import {
   useHorizontalSafeArea,
   useScreenMargin,
 } from "../../../../src/ui/list";
+import { Text } from "../../../../src/ui/text";
 import { colors, space } from "../../../../src/ui/tokens";
 
 const PAGE_SIZE = 30;
@@ -69,11 +76,10 @@ export default function ProjectScreen() {
   // Authoritative unread count from the project summary API. It also covers
   // unread rows beyond the loaded page, so mark-all stays available for them.
   const [summaryUnread, setSummaryUnread] = useState<number | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [loadingMore, setLoadingMore] = useState(false);
+  const [status, setStatus] = useState<ActivityFeedStatus>("loading");
   const [refreshing, setRefreshing] = useState(false);
   const [markingAll, setMarkingAll] = useState(false);
-  const [loadFailure, setLoadFailure] = useState<LoadFailure | null>(null);
+  const [loadFailure, setLoadFailure] = useState<LoadFailure>("other");
   // Server-issued snapshot boundary for mark-all-read: the server only marks
   // rows this token covered, so notifications arriving after the load stay
   // unread even when their timestamps tie with the newest loaded row.
@@ -106,15 +112,14 @@ export default function ProjectScreen() {
     setNextCursor(null);
     setSummaryUnread(null);
     setReadThrough(null);
-    setLoadFailure(null);
-    setLoading(true);
-    setLoadingMore(false);
+    setStatus("loading");
   }, [cursorGuard, projectParam]);
 
   const loadFirstPage = useCallback(
     async (unread: boolean): Promise<"applied" | "superseded" | "inactive"> => {
-      cursorGuard.invalidate();
-      setLoadingMore(false);
+      // Block load-more and drop any stale cursor while page 1 is in flight.
+      const firstPageToken = cursorGuard.beginFirstPage();
+      setNextCursor(null);
       try {
         return await runGenerationAwareRefresh({
           sequence: refreshSequence,
@@ -148,20 +153,23 @@ export default function ProjectScreen() {
           },
           apply: (result, _generation, checkStatus) => {
             if (checkStatus() !== "apply" || !mounted.current) return false;
-            setItems(result.items);
+            setItems(mergeActivityPage([], result.items, false));
             setReadThrough(result.readThrough);
             setNextCursor(result.nextCursor);
             if (result.summaryUnread !== undefined) setSummaryUnread(result.summaryUnread);
-            setLoadFailure(null);
+            loadedOnce.current = true;
+            setStatus("idle");
             return true;
           },
         });
       } catch (error) {
         if (mounted.current && readyRef.current) {
-          // Rows already on screen stay; only an empty list shows the failure.
           setLoadFailure(isNetworkError(error) ? "network" : "other");
+          setStatus("error");
         }
         return "applied";
+      } finally {
+        cursorGuard.endFirstPage(firstPageToken);
       }
     },
     [cursorGuard, projectParam, refreshSequence],
@@ -173,33 +181,52 @@ export default function ProjectScreen() {
   useFocusEffect(
     useCallback(() => {
       if (!signedIn) return;
-      if (!loadedOnce.current) setLoading(true);
-      void loadFirstPage(unreadOnly).then((outcome) => {
-        if (!mounted.current || outcome !== "applied") return;
-        loadedOnce.current = true;
-        setLoading(false);
-      });
+      if (!loadedOnce.current) setStatus("loading");
+      void loadFirstPage(unreadOnly);
     }, [loadFirstPage, signedIn, unreadOnly]),
   );
 
-  const loadMore = async () => {
-    if (!nextCursor || loadingMore || isSimulatorPreview || !signedIn) return;
+  const setFilterUnreadOnly = useCallback(
+    (next: boolean) => {
+      if (next === unreadOnly) return;
+      loadedOnce.current = false;
+      cursorGuard.invalidate();
+      setItems([]);
+      setNextCursor(null);
+      setReadThrough(null);
+      setStatus("loading");
+      setUnreadOnly(next);
+    },
+    [cursorGuard, unreadOnly],
+  );
+
+  const loadMore = async (retry = false) => {
+    if (
+      !canLoadMoreCursor(nextCursor, status, retry, cursorGuard.isFirstPageInFlight()) ||
+      isSimulatorPreview ||
+      !signedIn
+    ) {
+      return;
+    }
+    const cursor = nextCursor;
+    if (!cursor) return;
     const snap = cursorGuard.capture();
-    setLoadingMore(true);
+    if (!snap) return;
+    setStatus("more");
     try {
       const page = await api.listInboxNotifications({
         project: projectParam,
         unread: unreadOnly,
-        cursor: nextCursor,
+        cursor,
         limit: PAGE_SIZE,
       });
       if (!cursorGuard.isCurrent(snap)) return;
       setItems((current) => mergeActivityPage(current, page.items, true));
       setNextCursor(page.nextCursor);
+      setStatus("idle");
     } catch {
-      // Keep the loaded slice; reaching the end again retries.
-    } finally {
-      if (cursorGuard.isCurrent(snap)) setLoadingMore(false);
+      if (!cursorGuard.isCurrent(snap)) return;
+      setStatus("moreFailed");
     }
   };
 
@@ -280,16 +307,15 @@ export default function ProjectScreen() {
   };
 
   const retry = () => {
-    setLoading(true);
-    void loadFirstPage(unreadOnly).then((outcome) => {
-      if (mounted.current && outcome === "applied") setLoading(false);
-    });
+    setStatus("loading");
+    void loadFirstPage(unreadOnly);
   };
 
   const unreadCount = loadedUnreadCount(items);
   const markAllAvailable = canMarkAllRead(unreadCount, summaryUnread, readThrough);
   // Nothing to filter or mark: the project has no notifications at all.
-  const emptyProject = !loading && !loadFailure && !unreadOnly && items.length === 0;
+  const emptyProject =
+    status !== "loading" && status !== "error" && !unreadOnly && items.length === 0;
 
   const renderItem = useCallback(
     ({ item }: { item: InboxNotificationSummaryDto }) => (
@@ -328,7 +354,7 @@ export default function ProjectScreen() {
               ? "line.3.horizontal.decrease.circle.fill"
               : "line.3.horizontal.decrease.circle"
           }
-          onPress={() => setUnreadOnly((on) => !on)}
+          onPress={() => setFilterUnreadOnly(!unreadOnly)}
           selected={unreadOnly}
         />
         <Stack.Toolbar.Menu accessibilityLabel="More" hidden={emptyProject} icon="ellipsis">
@@ -345,13 +371,17 @@ export default function ProjectScreen() {
         ItemSeparatorComponent={Separator}
         ListHeaderComponent={
           unreadOnly ? (
-            <FilterLine label="Unread" margin={margin} onShowAll={() => setUnreadOnly(false)} />
+            <FilterLine
+              label="Unread"
+              margin={margin}
+              onShowAll={() => setFilterUnreadOnly(false)}
+            />
           ) : null
         }
         ListEmptyComponent={
-          loading ? (
+          status === "loading" ? (
             <LoadingState />
-          ) : loadFailure ? (
+          ) : status === "error" ? (
             <ErrorState
               network={loadFailure === "network"}
               onRetry={retry}
@@ -372,21 +402,28 @@ export default function ProjectScreen() {
           )
         }
         ListFooterComponent={
-          loadingMore ? (
+          status === "more" ? (
             <View style={styles.footer}>
               <ActivityIndicator accessibilityLabel="Loading more" />
+            </View>
+          ) : status === "moreFailed" ? (
+            <View style={styles.footer}>
+              <Text align="center" color="secondaryLabel" variant="footnote">
+                Couldn’t load more notifications.
+              </Text>
+              <Button onPress={() => void loadMore(true)} title="Try Again" variant="plain" />
             </View>
           ) : null
         }
         contentContainerStyle={safeArea}
         contentInsetAdjustmentBehavior="automatic"
-        data={loading ? [] : items}
+        data={status === "loading" || status === "error" ? [] : items}
         initialNumToRender={12}
         keyExtractor={(item) => item.id}
         onEndReached={() => void loadMore()}
         onEndReachedThreshold={0.4}
         refreshControl={
-          loading ? undefined : (
+          status === "loading" ? undefined : (
             <RefreshControl onRefresh={() => void onRefresh()} refreshing={refreshing} />
           )
         }
@@ -405,6 +442,7 @@ const styles = StyleSheet.create({
   },
   footer: {
     alignItems: "center",
+    gap: space.xs,
     paddingVertical: space.l,
   },
 });

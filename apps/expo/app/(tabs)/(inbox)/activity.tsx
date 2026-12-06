@@ -80,7 +80,9 @@ export default function ActivityScreen() {
       target: InboxFilter,
       options?: { keepExistingOnError?: boolean },
     ): Promise<"applied" | "superseded" | "inactive"> => {
-      cursorGuard.invalidate();
+      // Block load-more and drop any stale cursor while page 1 is in flight.
+      const firstPageToken = cursorGuard.beginFirstPage();
+      setNextCursor(null);
       try {
         return await runGenerationAwareRefresh({
           sequence: refreshSequence,
@@ -129,6 +131,8 @@ export default function ActivityScreen() {
           }
         }
         return "applied";
+      } finally {
+        cursorGuard.endFirstPage(firstPageToken);
       }
     },
     [cursorGuard, refreshSequence],
@@ -162,10 +166,17 @@ export default function ActivityScreen() {
   };
 
   const loadMore = async (retry = false) => {
-    if (!canLoadMoreCursor(nextCursor, status, retry) || isSimulatorPreview || !signedIn) return;
+    if (
+      !canLoadMoreCursor(nextCursor, status, retry, cursorGuard.isFirstPageInFlight()) ||
+      isSimulatorPreview ||
+      !signedIn
+    ) {
+      return;
+    }
     const cursor = nextCursor;
     if (!cursor) return;
     const snap = cursorGuard.capture();
+    if (!snap) return;
     setStatus("more");
     try {
       const result = await api.listInbox(filter, cursor);
@@ -290,7 +301,7 @@ export default function ActivityScreen() {
         ListHeaderComponent={header}
         contentContainerStyle={safeArea}
         contentInsetAdjustmentBehavior="automatic"
-        data={status === "loading" ? [] : items}
+        data={status === "loading" || status === "error" ? [] : items}
         initialNumToRender={12}
         keyExtractor={(item) => item.id}
         onEndReached={() => void loadMore()}

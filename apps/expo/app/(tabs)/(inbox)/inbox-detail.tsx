@@ -1,8 +1,9 @@
 import type { InboxDetailDto } from "@hark/contracts";
-import { Redirect, Stack, useLocalSearchParams } from "expo-router";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Alert, Image, StyleSheet, TextInput, useColorScheme, View } from "react-native";
+import { Redirect, Stack, useIsFocused, useLocalSearchParams } from "expo-router";
+import { useCallback, useEffect, useReducer, useRef, useState } from "react";
+import { Alert, AppState, Image, StyleSheet, TextInput, useColorScheme, View } from "react-native";
 import { BodyText } from "../../../src/components/inbox/body-text";
+import { activityItemStateLabel } from "../../../src/lib/activity-feed";
 import { ApiError, api } from "../../../src/lib/api";
 import { getDirectoryGeneration, refreshDirectory } from "../../../src/lib/app-directory";
 import { useSession } from "../../../src/lib/auth";
@@ -10,6 +11,12 @@ import { formatDateTime } from "../../../src/lib/dates";
 import { alertFailure, haptic } from "../../../src/lib/haptics";
 import { openTopLevelDestination } from "../../../src/lib/inbox-body";
 import { answerFailure, getInboxCacheGeneration } from "../../../src/lib/inbox-cache";
+import {
+  initialInboxDetailState,
+  onInboxDetailTap,
+  reduceInboxDetail,
+  type SubmittedOutcome,
+} from "../../../src/lib/inbox-detail-state";
 import { isSimulatorPreview, previewInboxDetailForId } from "../../../src/lib/inbox-preview";
 import { createRefreshSequence, runGenerationAwareRefresh } from "../../../src/lib/inbox-refresh";
 import { submitInboxInteraction } from "../../../src/lib/interactions";
@@ -27,28 +34,28 @@ import { StatusDot } from "../../../src/ui/status-dot";
 import { Text } from "../../../src/ui/text";
 import { colors, paletteForScheme, radius, space, typography } from "../../../src/ui/tokens";
 
-type LoadFailure = "not_found" | "network" | "other";
-
 /**
- * Durable inbox item detail and notification-tap landing. Built on `List` and
- * `src/ui` primitives with generation-aware loading and interaction submission.
+ * Durable inbox item detail and notification-tap landing. Models load, submit,
+ * queued/submitted outcome, and reload failures as one explicit state machine
+ * so a failed follow-up GET never re-enables submitted action buttons.
  */
 export default function InboxDetailScreen() {
   const { data: session, isPending: sessionPending } = useSession();
   const signedIn = Boolean(session || isSimulatorPreview);
+  const focused = useIsFocused();
   const wide = useStackedRows();
   const params = useLocalSearchParams<{ id?: string }>();
   const id = typeof params.id === "string" ? params.id : "";
 
-  const [detail, setDetail] = useState<InboxDetailDto | null>(null);
-  const [loading, setLoading] = useState(Boolean(id));
-  const [failure, setFailure] = useState<LoadFailure | null>(null);
+  const [state, dispatch] = useReducer(reduceInboxDetail, id, initialInboxDetailState);
   const [reply, setReply] = useState("");
-  const [responding, setResponding] = useState(false);
 
   const mounted = useRef(true);
   const readyRef = useRef(signedIn);
   readyRef.current = signedIn;
+  const focusedRef = useRef(focused);
+  focusedRef.current = focused;
+  const currentIdRef = useRef(id);
   const refreshSequence = useRef(createRefreshSequence()).current;
 
   useEffect(() => {
@@ -60,15 +67,12 @@ export default function InboxDetailScreen() {
 
   const load = useCallback(async () => {
     if (!id) {
-      setDetail(null);
-      setFailure("not_found");
-      setLoading(false);
+      dispatch({ type: "reset", id: "" });
       return;
     }
-    setLoading(true);
-    setFailure(null);
+    dispatch({ type: "load_start" });
     try {
-      const outcome = await runGenerationAwareRefresh({
+      await runGenerationAwareRefresh({
         sequence: refreshSequence,
         getGeneration: getInboxCacheGeneration,
         isActive: () => mounted.current && readyRef.current,
@@ -82,8 +86,7 @@ export default function InboxDetailScreen() {
         },
         apply: ({ value, directoryGeneration }, cacheGeneration, checkStatus) => {
           if (checkStatus() !== "apply" || !mounted.current) return false;
-          setDetail(value);
-          setFailure(null);
+          dispatch({ type: "load_success", detail: value });
           if (!(isSimulatorPreview && id.startsWith("preview-"))) {
             void api
               .markInboxItemRead(id)
@@ -101,60 +104,87 @@ export default function InboxDetailScreen() {
           return true;
         },
       });
-      if (mounted.current && outcome === "applied") {
-        setLoading(false);
-      }
     } catch (reason) {
       if (!mounted.current || !readyRef.current) return;
-      if (reason instanceof ApiError && reason.status === 404) {
-        setFailure("not_found");
-      } else {
-        setFailure(isNetworkError(reason) ? "network" : "other");
-      }
-      setLoading(false);
+      dispatch({
+        type: "load_failure",
+        notFound: reason instanceof ApiError && reason.status === 404,
+        network: isNetworkError(reason),
+      });
     }
   }, [id, refreshSequence]);
 
   useEffect(() => {
+    if (currentIdRef.current !== id) {
+      currentIdRef.current = id;
+      dispatch({ type: "reset", id });
+      setReply("");
+    }
     if (!signedIn) return;
-    setDetail((current) => (current && current.item.id !== id ? null : current));
-    setReply("");
     void load();
   }, [id, load, signedIn]);
 
+  // Reload when another tap for this same inboxId arrives while on top, or when
+  // the app returns to the foreground (e.g. after a lock-screen response).
+  useEffect(() => {
+    if (!signedIn || !id) return;
+    const isPreviewItem = isSimulatorPreview && id.startsWith("preview-");
+    const unsubscribeTap = onInboxDetailTap((tappedId) => {
+      if (tappedId === id && !isPreviewItem && mounted.current && readyRef.current) {
+        void load();
+      }
+    });
+    const appStateSub = AppState.addEventListener("change", (nextState) => {
+      if (
+        nextState === "active" &&
+        focusedRef.current &&
+        !isPreviewItem &&
+        mounted.current &&
+        readyRef.current
+      ) {
+        void load();
+      }
+    });
+    return () => {
+      unsubscribeTap();
+      appStateSub.remove();
+    };
+  }, [id, load, signedIn]);
+
   const respond = async (action: "approve" | "deny" | "yes" | "no" | "reply") => {
-    const available = detail?.item.action;
-    if (!available || responding) return;
+    if (state.kind !== "loaded" || state.submitting || state.submitted) return;
+    const available = state.detail.item.action;
+    if (!available) return;
     if (action === "reply" && !reply.trim()) return;
     const cacheGeneration = getInboxCacheGeneration();
     const directoryGeneration = getDirectoryGeneration();
-    setResponding(true);
+    dispatch({ type: "submit_start" });
     try {
       if (isSimulatorPreview && id.startsWith("preview-")) {
         haptic.success();
-        setDetail((current) =>
-          current
-            ? {
-                ...current,
-                item: {
-                  ...current.item,
-                  status: "completed",
-                  result:
-                    action === "approve"
-                      ? "Approved"
-                      : action === "deny"
-                        ? "Denied"
-                        : action === "reply"
-                          ? "Replied"
-                          : action === "yes"
-                            ? "Yes"
-                            : "No",
-                  needsAction: false,
-                  action: null,
-                },
-              }
-            : current,
-        );
+        dispatch({ type: "submit_succeeded", interactionId: available.interactionId, action });
+        dispatch({
+          type: "load_success",
+          detail: {
+            ...state.detail,
+            item: {
+              ...state.detail.item,
+              status: "completed",
+              result:
+                action === "approve"
+                  ? "Approved"
+                  : action === "deny"
+                    ? "Denied"
+                    : action === "reply"
+                      ? "Replied"
+                      : action === "yes"
+                        ? "Yes"
+                        : "No",
+              needsAction: false,
+              action: null,
+            },
+          },
+        });
         setReply("");
         return;
       }
@@ -167,41 +197,46 @@ export default function InboxDetailScreen() {
       if (!mounted.current || cacheGeneration !== getInboxCacheGeneration()) return;
       haptic.success();
       setReply("");
+      dispatch({ type: "submit_succeeded", interactionId: available.interactionId, action });
       await load();
       if (directoryGeneration === getDirectoryGeneration()) {
         void refreshDirectory().catch(() => {});
       }
     } catch (reason) {
       if (!mounted.current || cacheGeneration !== getInboxCacheGeneration()) return;
+      dispatch({ type: "submit_failed" });
       alertFailure("Couldn’t Save Response", answerFailure(reason));
-    } finally {
-      if (mounted.current) setResponding(false);
     }
   };
 
   const dismiss = async () => {
-    const available = detail?.item.action;
-    if (!available || responding) return;
+    if (state.kind !== "loaded" || state.submitting || state.submitted) return;
+    const available = state.detail.item.action;
+    if (!available) return;
     const cacheGeneration = getInboxCacheGeneration();
     const directoryGeneration = getDirectoryGeneration();
-    setResponding(true);
+    dispatch({ type: "submit_start" });
     try {
       if (isSimulatorPreview && id.startsWith("preview-")) {
         haptic.success();
-        setDetail((current) =>
-          current
-            ? {
-                ...current,
-                item: {
-                  ...current.item,
-                  status: "canceled",
-                  result: "Canceled",
-                  needsAction: false,
-                  action: null,
-                },
-              }
-            : current,
-        );
+        dispatch({
+          type: "submit_succeeded",
+          interactionId: available.interactionId,
+          action: "dismiss",
+        });
+        dispatch({
+          type: "load_success",
+          detail: {
+            ...state.detail,
+            item: {
+              ...state.detail.item,
+              status: "canceled",
+              result: "Canceled",
+              needsAction: false,
+              action: null,
+            },
+          },
+        });
         return;
       }
       try {
@@ -213,20 +248,24 @@ export default function InboxDetailScreen() {
       if (!mounted.current || cacheGeneration !== getInboxCacheGeneration()) return;
       haptic.success();
       setReply("");
+      dispatch({
+        type: "submit_succeeded",
+        interactionId: available.interactionId,
+        action: "dismiss",
+      });
       await load();
       if (directoryGeneration === getDirectoryGeneration()) {
         void refreshDirectory().catch(() => {});
       }
     } catch (reason) {
       if (!mounted.current || cacheGeneration !== getInboxCacheGeneration()) return;
+      dispatch({ type: "submit_failed" });
       alertFailure("Couldn’t Dismiss Request", reason);
-    } finally {
-      if (mounted.current) setResponding(false);
     }
   };
 
   const confirmDismiss = () => {
-    Alert.alert("Dismiss this request?", "The agent will see it as canceled.", [
+    Alert.alert("Dismiss This Request?", "The agent will see it as canceled.", [
       { text: "Keep", style: "cancel" },
       { text: "Dismiss", style: "destructive", onPress: () => void dismiss() },
     ]);
@@ -238,18 +277,21 @@ export default function InboxDetailScreen() {
     <>
       <Stack.Screen options={{ title: "Notification" }} />
       <List reading={!wide}>
-        {detail ? (
+        {state.kind === "loaded" ? (
           <InboxDetailContent
-            detail={detail}
+            detail={state.detail}
             onDismiss={confirmDismiss}
             onReply={setReply}
             onRespond={(action) => void respond(action)}
+            onRetryRefresh={() => void load()}
+            refreshing={state.refreshing}
             reply={reply}
-            responding={responding}
+            submitted={state.submitted}
+            submitting={state.submitting}
           />
-        ) : loading ? (
+        ) : state.kind === "loading" ? (
           <LoadingState />
-        ) : failure === "not_found" ? (
+        ) : state.kind === "not_found" ? (
           <EmptyState
             message="Return to All Activity to view delivered events."
             symbol="tray"
@@ -257,7 +299,7 @@ export default function InboxDetailScreen() {
           />
         ) : (
           <ErrorState
-            network={failure === "network"}
+            network={state.network}
             onRetry={() => void load()}
             title="Couldn’t Load Notification"
           />
@@ -270,23 +312,27 @@ export default function InboxDetailScreen() {
 function InboxDetailContent({
   detail,
   reply,
-  responding,
+  submitting,
+  refreshing,
+  submitted,
   onDismiss,
   onReply,
   onRespond,
+  onRetryRefresh,
 }: {
   detail: InboxDetailDto;
   reply: string;
-  responding: boolean;
+  submitting: boolean;
+  refreshing: boolean;
+  submitted: SubmittedOutcome | null;
   onDismiss: () => void;
   onReply: (value: string) => void;
   onRespond: (action: "approve" | "deny" | "yes" | "no" | "reply") => void;
+  onRetryRefresh: () => void;
 }) {
   const { item, events } = detail;
   const occurred = formatDateTime(item.occurredAt);
-  const statusValue = (item.result ?? item.status)
-    .replaceAll("_", " ")
-    .replace(/^\w/, (letter) => letter.toUpperCase());
+  const statusValue = activityItemStateLabel(item);
 
   return (
     <>
@@ -327,14 +373,20 @@ function InboxDetailContent({
         </Section>
       ) : null}
 
-      {item.action ? (
+      {submitted ? (
+        <SubmittedPanel
+          onRetryRefresh={onRetryRefresh}
+          refreshing={refreshing}
+          submitted={submitted}
+        />
+      ) : item.action ? (
         <ActionPanel
           action={item.action}
           onDismiss={onDismiss}
           onReply={onReply}
           onRespond={onRespond}
           reply={reply}
-          responding={responding}
+          responding={submitting}
         />
       ) : (
         <Section title="Details">
@@ -369,6 +421,42 @@ function InboxDetailContent({
         </Section>
       ) : null}
     </>
+  );
+}
+
+function SubmittedPanel({
+  submitted,
+  refreshing,
+  onRetryRefresh,
+}: {
+  submitted: SubmittedOutcome;
+  refreshing: boolean;
+  onRetryRefresh: () => void;
+}) {
+  return (
+    <Section title="Response">
+      <Cell style={styles.actionCell}>
+        <View style={styles.outcomeLine}>
+          <StatusDot color={submitted.refreshFailed ? "warning" : "accent"} size={8} />
+          <Text variant="headline">{submitted.label}</Text>
+        </View>
+        <Text color="secondaryLabel" variant="subheadline">
+          {submitted.refreshFailed
+            ? `${submitted.note}. Couldn’t refresh the latest status.`
+            : submitted.note}
+        </Text>
+        {submitted.refreshFailed || submitted.note.startsWith("Queued") ? (
+          <Button
+            busy={refreshing}
+            busyTitle="Refreshing…"
+            onPress={onRetryRefresh}
+            spinner
+            title={submitted.refreshFailed ? "Retry Refresh" : "Refresh Status"}
+            variant="bordered"
+          />
+        ) : null}
+      </Cell>
+    </Section>
   );
 }
 
@@ -485,6 +573,11 @@ const styles = StyleSheet.create({
     alignItems: "stretch",
     gap: space.s,
     paddingVertical: space.m,
+  },
+  outcomeLine: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: space.xs,
   },
   actionRow: {
     flexDirection: "row",

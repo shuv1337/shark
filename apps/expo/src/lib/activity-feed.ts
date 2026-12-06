@@ -5,6 +5,7 @@ import {
   isInboxItemDeliveryFailure,
 } from "@hark/contracts";
 import type { ColorName } from "../ui/tokens";
+import { notificationStatusLabel } from "./notification-format";
 
 export interface ActivityFilterOption {
   value: InboxFilter;
@@ -54,14 +55,21 @@ export function activityFilterOption(filter: InboxFilter): ActivityFilterOption 
   return ACTIVITY_FILTERS.find((option) => option.value === filter) ?? DEFAULT_ACTIVITY_FILTER;
 }
 
-export function activityItemKindLabel(kind: InboxItemDto["kind"]): string {
-  if (kind === "live_activity") return "Live Activity";
-  if (kind === "interaction") return "Interaction";
-  return "Notification";
+/** Decorative dot tint for durable inbox rows. */
+export function activityItemDotTone(item: InboxItemDto): ColorName {
+  if (item.needsAction) return "warning";
+  if (isInboxItemDeliveryFailure(item)) return "danger";
+  if (isInboxItemActive(item)) return "accent";
+  return "secondaryLabel";
 }
 
-export function activityItemTone(item: InboxItemDto): ColorName {
-  if (item.needsAction) return "warning";
+/**
+ * Accessible text colour for durable inbox status labels (>= 4.5:1 contrast in
+ * both light and dark). Uses `label` (with 600 weight in the row) instead of
+ * the decorative `warning` amber for needs-action items.
+ */
+export function activityItemTextTone(item: InboxItemDto): ColorName {
+  if (item.needsAction) return "label";
   if (isInboxItemDeliveryFailure(item)) return "danger";
   if (isInboxItemActive(item)) return "accent";
   return "secondaryLabel";
@@ -69,12 +77,16 @@ export function activityItemTone(item: InboxItemDto): ColorName {
 
 export function activityItemStateLabel(item: InboxItemDto): string {
   if (item.needsAction) return "Needs Action";
-  const raw = item.result ?? item.status;
-  return raw.replaceAll("_", " ").replace(/^\w/, (letter) => letter.toUpperCase());
+  if (item.result) {
+    return item.result.replace(/^\w/, (letter) => letter.toUpperCase());
+  }
+  const mapped = notificationStatusLabel(item.status);
+  if (mapped !== item.status) return mapped;
+  return item.status.replaceAll("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
 }
 
 /**
- * Merges a durable inbox page into the current list. Replaces when `append` is
+ * Merges a paginated list into the current items. Replaces when `append` is
  * false (first page / refresh), and appends deduplicated by `id` when true.
  */
 export function mergeActivityPage<T extends { id: string }>(
@@ -92,22 +104,41 @@ export function canLoadMoreCursor(
   nextCursor: string | null,
   status: ActivityFeedStatus,
   retry = false,
+  firstPageInFlight = false,
 ): boolean {
-  if (!nextCursor) return false;
+  if (!nextCursor || firstPageInFlight) return false;
   return status === "idle" || (retry && status === "moreFailed");
 }
 
+export interface CursorPageSnapshot {
+  epoch: number;
+  generation: number;
+}
+
 /**
- * Guards cursor-based "load more" fetches against superseding refreshes/filter
- * changes (`epoch`) and cache/account generation bumps (`generation`).
+ * Guards cursor-based "load more" fetches against:
+ * - an in-flight page-1 refresh (`beginFirstPage` / `endFirstPage`),
+ * - superseding filter/project switches (`invalidate`), and
+ * - cache/account generation bumps (`getGeneration`).
+ *
+ * While a page-1 refresh is in flight, `capture()` returns `null` (blocking
+ * old-cursor load-more requests) and any already-in-flight cursor load fails
+ * `isCurrent()` so it cannot append stale items or overwrite the refreshed
+ * cursor.
  */
 export interface CursorPageGuard {
-  /** Bumps the epoch when a new first-page load or filter change starts. */
+  /** Starts a page-1 refresh: invalidates prior cursors and blocks load-more until ended. */
+  beginFirstPage(): number;
+  /** Ends the page-1 refresh started by `token`. */
+  endFirstPage(token: number): void;
+  /** True while a page-1 refresh is currently in flight. */
+  isFirstPageInFlight(): boolean;
+  /** Invalidates any in-flight cursor load (e.g. filter or project switch). */
   invalidate(): void;
-  /** Captures the current epoch + generation before issuing a cursor request. */
-  capture(): { epoch: number; generation: number };
-  /** True only when no invalidation, generation bump, or unmount occurred. */
-  isCurrent(snapshot: { epoch: number; generation: number }): boolean;
+  /** Captures epoch + generation before a cursor request, or `null` when blocked. */
+  capture(): CursorPageSnapshot | null;
+  /** True only when no page-1 refresh is in flight, epoch & generation match, and active. */
+  isCurrent(snapshot: CursorPageSnapshot): boolean;
 }
 
 export function createCursorPageGuard(
@@ -115,15 +146,38 @@ export function createCursorPageGuard(
   isActive: () => boolean = () => true,
 ): CursorPageGuard {
   let epoch = 0;
+  let nextFirstPageToken = 0;
+  let activeFirstPageToken: number | null = null;
   return {
+    beginFirstPage() {
+      epoch += 1;
+      nextFirstPageToken += 1;
+      activeFirstPageToken = nextFirstPageToken;
+      return activeFirstPageToken;
+    },
+    endFirstPage(token: number) {
+      if (activeFirstPageToken === token) {
+        activeFirstPageToken = null;
+        epoch += 1;
+      }
+    },
+    isFirstPageInFlight() {
+      return activeFirstPageToken !== null;
+    },
     invalidate() {
       epoch += 1;
     },
     capture() {
+      if (!isActive() || activeFirstPageToken !== null) return null;
       return { epoch, generation: getGeneration() };
     },
     isCurrent(snapshot) {
-      return isActive() && snapshot.epoch === epoch && snapshot.generation === getGeneration();
+      return (
+        isActive() &&
+        activeFirstPageToken === null &&
+        snapshot.epoch === epoch &&
+        snapshot.generation === getGeneration()
+      );
     },
   };
 }

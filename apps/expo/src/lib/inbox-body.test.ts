@@ -242,6 +242,47 @@ describe("openExternalLink, openBodyLink, and openTopLevelDestination", () => {
     expect(openUrl).toHaveBeenCalledWith("https://evil.example/join/TEAM2026");
     warn.mockRestore();
   });
+
+  it("linkifies and dispatches allowlisted shark:// and hark:// join/oncall body links while keeping other self-links plain/blocked", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const openUrl = vi.fn(async () => undefined);
+    const confirm = vi.fn(async () => true);
+    const openInternal = vi.fn();
+
+    const body =
+      "Join shark://join/PREVIEW1, legacy hark://join/TEAM99, override shark://oncall?team=ops, ignore shark://settings and hark://web/app_1, docs https://example.com/runbook.";
+    const segments = linkifyBody(body);
+    const emittedUrls = segments.filter((segment) => segment.url).map((segment) => segment.url);
+
+    expect(emittedUrls).toEqual([
+      "shark://join/PREVIEW1",
+      "hark://join/TEAM99",
+      "shark://oncall?team=ops",
+      "https://example.com/runbook",
+    ]);
+
+    // Dispatch every emitted link through `openBodyLink`: internal links route in-app,
+    // external links prompt with "Open Link?".
+    for (const url of emittedUrls) {
+      if (!url) continue;
+      expect(await openBodyLink(url, { openUrl, confirm, openInternal }), url).toBe(true);
+    }
+    expect(openInternal.mock.calls.map(([dest]) => dest)).toEqual([
+      { pathname: "/join/[code]", params: { code: "PREVIEW1" } },
+      { pathname: "/join/[code]", params: { code: "TEAM99" } },
+      { pathname: "/oncall", params: { team: "ops" } },
+    ]);
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(confirm).toHaveBeenCalledWith("https://example.com/runbook", "example.com");
+    expect(openUrl).toHaveBeenCalledTimes(1);
+    expect(openUrl).toHaveBeenCalledWith("https://example.com/runbook");
+
+    // Arbitrary self-links remain blocked even if passed directly to `openBodyLink`.
+    expect(await openBodyLink("shark://settings", { openUrl, confirm, openInternal })).toBe(false);
+    expect(await openBodyLink("hark://web/app_1", { openUrl, confirm, openInternal })).toBe(false);
+    expect(openInternal).toHaveBeenCalledTimes(3);
+    warn.mockRestore();
+  });
 });
 
 describe("linkDestinationLabel", () => {

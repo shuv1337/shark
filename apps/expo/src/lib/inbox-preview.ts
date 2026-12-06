@@ -99,7 +99,7 @@ export const previewInboxItems: InboxItemDto[] = [
     sourceName: "Acme",
     sourceImageUrl: null,
     title: "Invited to Acme team",
-    body: "You were invited to join Acme on SHark. Open the link to review the team invite.",
+    body: "You were invited to join Acme on SHark. Open shark://join/PREVIEW1 to review the team invite.",
     imageUrl: null,
     url: "shark://join/PREVIEW1",
     status: "accepted",

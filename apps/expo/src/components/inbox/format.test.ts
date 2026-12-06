@@ -48,6 +48,7 @@ describe("inbox formatting helpers", () => {
     expect(isRefusal("Approved")).toBe(false);
     expect(activityKindLabel("live_activity")).toBe("Live Activity");
     expect(activityKindLabel("response")).toBe("Response");
+    expect(activityKindLabel("interaction")).toBe("Interaction");
     expect(activityKindLabel("notification")).toBe("Notification");
   });
 

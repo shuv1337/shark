@@ -1,6 +1,7 @@
 import { tapDestinationUrlSchema } from "@hark/contracts";
 import { Alert, Linking } from "react-native";
 import { goTo } from "./navigation";
+import { linkDestinationLabel } from "./notification-format";
 import { parseSshuvDestination } from "./sshuv-destination";
 import { joinCodeFromUrl, oncallTeamFromUrl } from "./teams";
 
@@ -22,7 +23,12 @@ export interface BodySegment {
 const URL_PATTERN = /\b[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s<>"'`]+/g;
 const TRAILING_PUNCTUATION = /[.,;:!?)\]}>]+$/;
 
-/** Splits a plaintext body into text and validated link segments. */
+/**
+ * Splits a plaintext body into text and validated link segments.
+ * Emits allowlisted internal `shark://` / `hark://` join and on-call links
+ * alongside external HTTP(S) links; arbitrary self-links and non-HTTP schemes
+ * remain plain text.
+ */
 export function linkifyBody(body: string): BodySegment[] {
   const segments: BodySegment[] = [];
   let lastIndex = 0;
@@ -30,8 +36,10 @@ export function linkifyBody(body: string): BodySegment[] {
     const raw = match[0];
     const index = match.index ?? 0;
     const trimmed = raw.replace(TRAILING_PUNCTUATION, "");
-    // Only linkify destinations that pass the shared tap-destination rules.
-    if (!tapDestinationUrlSchema.safeParse(trimmed).success) continue;
+    const isAllowedInternal = internalDestinationForUrl(trimmed) !== null;
+    const isAllowedExternal =
+      tapDestinationUrlSchema.safeParse(trimmed).success && !isSelfUrl(trimmed);
+    if (!isAllowedInternal && !isAllowedExternal) continue;
     if (index > lastIndex) segments.push({ text: body.slice(lastIndex, index) });
     segments.push({ text: trimmed, url: trimmed });
     lastIndex = index + trimmed.length;
@@ -78,19 +86,7 @@ export function isSelfUrl(value: string): boolean {
   }
 }
 
-/**
- * Short, human-readable destination: the host for http(s), otherwise the
- * scheme plus host (e.g. `shortcuts://run-shortcut`). Null when unparseable.
- */
-export function linkDestinationLabel(value: string): string | null {
-  try {
-    const url = new URL(value);
-    if (url.protocol === "http:" || url.protocol === "https:") return url.host;
-    return url.host ? `${url.protocol}//${url.host}` : url.protocol;
-  } catch {
-    return null;
-  }
-}
+export { linkDestinationLabel } from "./notification-format";
 
 export type InternalLinkDestination =
   | { pathname: "/join/[code]"; params: { code: string } }
@@ -189,13 +185,20 @@ export async function openExternalLink(
   return true;
 }
 
-/** Opens a link found inside body text. */
+/**
+ * Opens a link found inside body text:
+ * - Recognized internal `shark://` / `hark://` join and on-call links dispatch
+ *   in-app through `openTopLevelDestination`.
+ * - Arbitrary self-links stay blocked.
+ * - External links follow `openExternalLink` (SSHuv exempt, HTTP(S) prompts
+ *   with "Open Link?").
+ */
 export function openBodyLink(
   url: string,
   runtime: OpenBodyLinkRuntime = defaultRuntime,
   options?: OpenExternalLinkOptions,
 ): Promise<boolean> {
-  return openExternalLink(url, runtime, options);
+  return openTopLevelDestination(url, runtime, options);
 }
 
 /**

@@ -1,13 +1,15 @@
 import { Redirect, Stack } from "expo-router";
-import { useEffect, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 import { StyleSheet, View } from "react-native";
 import { BodyText } from "../../../src/components/inbox/body-text";
 import { useSession } from "../../../src/lib/auth";
 import { formatDateTime } from "../../../src/lib/dates";
-import { isSimulatorPreview } from "../../../src/lib/inbox-preview";
+import { getInboxCacheGeneration } from "../../../src/lib/inbox-cache";
+import { isSimulatorPreview, previewViewer } from "../../../src/lib/inbox-preview";
 import {
   clearNotificationDetail,
   getNotificationDetail,
+  type NotificationDetail,
   subscribeNotificationDetail,
 } from "../../../src/lib/notification-detail";
 import { spoken } from "../../../src/ui/a11y";
@@ -19,16 +21,27 @@ import { space } from "../../../src/ui/tokens";
 
 /**
  * Fallback notification-tap landing when a tapped push carries no durable
- * `inboxId`. Subscribes to the in-memory detail store so warm taps update in
- * place while the screen is already open.
+ * `inboxId`. Subscribes to the user/generation-scoped detail store so warm
+ * taps update in place without leaking across accounts.
  */
 export default function NotificationDetailScreen() {
   const { data: session, isPending: sessionPending } = useSession();
-  const signedIn = Boolean(session || isSimulatorPreview);
+  const activeUserId = session?.user.id ?? (isSimulatorPreview ? previewViewer.userId : null);
+  const signedIn = Boolean(activeUserId);
   const wide = useStackedRows();
-  const detail = useSyncExternalStore(subscribeNotificationDetail, getNotificationDetail);
+  const getScopedDetail = useCallback(
+    () =>
+      getNotificationDetail({
+        userId: activeUserId,
+        generation: getInboxCacheGeneration(),
+      }),
+    [activeUserId],
+  );
+  const detail = useSyncExternalStore(subscribeNotificationDetail, getScopedDetail);
+  const shownDetailRef = useRef<NotificationDetail | null>(null);
+  shownDetailRef.current = detail;
 
-  useEffect(() => () => clearNotificationDetail(), []);
+  useEffect(() => () => clearNotificationDetail(shownDetailRef.current), []);
 
   if (!sessionPending && !signedIn) return <Redirect href="/" />;
 
