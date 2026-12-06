@@ -39,6 +39,7 @@ import {
   followLink,
   goTo,
   linkWhileRunning,
+  nextStackEpoch,
   normalizeSystemPath,
   SHEET_ROUTES,
   setCurrentPath,
@@ -389,5 +390,18 @@ describe("navigation URL table", () => {
       }),
       target: "apps-stack",
     });
+  });
+
+  it("bumps root stack epoch only when a previously signed-in user leaves or switches", () => {
+    // Sign-in or cold launch keeps epoch (SignInScreen stays mounted during Apple token exchange).
+    expect(nextStackEpoch(null, "user_a", 0)).toBe(0);
+    expect(nextStackEpoch(undefined, "user_a", 0)).toBe(0);
+    // Same user keeps epoch.
+    expect(nextStackEpoch("user_a", "user_a", 0)).toBe(0);
+    // Sign-out (A -> null) and direct switch (A -> B) bump epoch.
+    expect(nextStackEpoch("user_a", null, 0)).toBe(1);
+    expect(nextStackEpoch("user_a", "user_b", 0)).toBe(1);
+    // Pending session never bumps epoch.
+    expect(nextStackEpoch("user_a", undefined, 2)).toBe(2);
   });
 });

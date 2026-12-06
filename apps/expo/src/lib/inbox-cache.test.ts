@@ -16,6 +16,7 @@ const state = vi.hoisted(() => ({
     | ((id: string, input: Record<string, unknown>) => Promise<unknown>)
     | undefined,
   calls: [] as string[],
+  onStoreSet: undefined as ((key: string) => void) | undefined,
   userChangeListeners: new Set<(userId: string | null) => void>(),
   directoryRefreshes: 0,
 }));
@@ -38,6 +39,7 @@ vi.mock("expo-secure-store", () => ({
   setItemAsync: async (key: string, value: string) => {
     state.calls.push(`store:set:${key}`);
     state.store.set(key, value);
+    state.onStoreSet?.(key);
   },
   deleteItemAsync: async (key: string) => {
     state.calls.push(`store:del:${key}`);
@@ -143,6 +145,7 @@ beforeEach(() => {
   state.respondError = undefined;
   state.respond = undefined;
   state.calls = [];
+  state.onStoreSet = undefined;
   state.userChangeListeners.clear();
   state.directoryRefreshes = 0;
 });
@@ -536,6 +539,29 @@ describe("inbox-cache sendAnswer, slow-attempt recovery, and error classificatio
     expect(state.calls.some((call) => call.startsWith("store:set:"))).toBe(false);
     expect(state.calls.some((call) => call.startsWith("api:respond"))).toBe(false);
     expect(state.store.size).toBe(0);
+  });
+
+  it("releases the answering lock if cache generation changes right after saveAnswerBeforeSending", async () => {
+    const cache = await import("./inbox-cache");
+    const interactions = await import("./interactions");
+    const item = interaction("int_post_save_mismatch");
+
+    state.onStoreSet = (key) => {
+      if (key === "hark.interaction.responseQueue.v1") {
+        cache.resetInboxCache();
+      }
+    };
+
+    await expect(cache.sendAnswer(item, { action: "approve" })).rejects.toThrow(/Session changed/i);
+    expect(state.calls.some((call) => call.startsWith("api:respond"))).toBe(false);
+
+    // Because answering.delete(item.id) ran before throwing, the saved item is
+    // visible to visitQueuedAnswers instead of stranded behind the answering lock.
+    let seen: string[] = [];
+    await interactions.visitQueuedAnswers((answers) => {
+      seen = answers.map((entry) => entry.interactionId);
+    });
+    expect(seen).toEqual(["int_post_save_mismatch"]);
   });
 
   it("surfaces a queued non-terminal 409 digest mismatch via onQueuedAnswerFailure instead of silently restoring buttons", async () => {

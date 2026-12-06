@@ -275,6 +275,11 @@ export function leaveAnswerToQueue(interactionId: string): void {
   void flushInteractionResponses().catch(() => {});
 }
 
+/** Releases an in-flight `answering` marker when an in-app send aborts before posting. */
+export function releaseAnswering(interactionId: string): void {
+  answering.delete(interactionId);
+}
+
 /**
  * The server settled the answer (took it, or refused it and the person was
  * told): it leaves the queue, and a flush pass that read it before is told to

@@ -30,6 +30,7 @@ import {
   destinationPath,
   goTo,
   leaveAppTo,
+  nextStackEpoch,
   rootTransitionEnded,
   setCurrentPath,
   useNavigationForLinks,
@@ -111,19 +112,15 @@ export default function RootLayout() {
     setDirectoryUser(resolvedUserId, { notify: false });
   }
 
-  const prevUserId = useRef<string | null | undefined>(resolvedUserId);
-  useEffect(() => {
-    if (resolvedUserId === undefined) return;
-    flushDirectoryNotifications();
-    flushInboxCacheNotifications();
-    const previous = prevUserId.current;
-    prevUserId.current = resolvedUserId;
-    // Switching away from a signed-in account (sign-out or direct A->B) clears
-    // any user-A root route or sheet params before the new tree settles.
-    if (previous && previous !== resolvedUserId) {
-      leaveAppTo("/");
-    }
-  }, [resolvedUserId]);
+  // Track an epoch key that bumps ONLY when a previously signed-in user leaves
+  // (`A -> null`) or changes (`A -> B`), never on `null/undefined -> A`, so
+  // SignInScreen stays mounted during Apple's native-token exchange.
+  const lastUserId = useRef<string | null | undefined>(resolvedUserId);
+  const epoch = useRef(0);
+  if (resolvedUserId !== undefined) {
+    epoch.current = nextStackEpoch(lastUserId.current, resolvedUserId, epoch.current);
+    lastUserId.current = resolvedUserId;
+  }
 
   const openNotificationDestination = useRef<(destination: Destination) => void>((destination) => {
     const path = destinationPath(destination);
@@ -180,6 +177,22 @@ export default function RootLayout() {
     });
   }
 
+  const prevUserId = useRef<string | null | undefined>(resolvedUserId);
+  useEffect(() => {
+    if (resolvedUserId === undefined) return;
+    flushDirectoryNotifications();
+    flushInboxCacheNotifications();
+    const previous = prevUserId.current;
+    prevUserId.current = resolvedUserId;
+    // Switching away from a signed-in account (sign-out or direct A->B): close
+    // the notification tap gate first so taps during the transition wait instead
+    // of being wiped by `leaveAppTo("/")`, then clear user-A routes.
+    if (previous && previous !== resolvedUserId) {
+      tapGate.current?.setReady(false);
+      leaveAppTo("/");
+    }
+  }, [resolvedUserId]);
+
   const [fontsLoaded, fontError] = useFonts({
     Inter_400Regular,
     Inter_500Medium,
@@ -231,10 +244,9 @@ export default function RootLayout() {
   const navigationTheme = navigationThemeForScheme(colorScheme);
   const stackOptions = stackScreenOptionsForScheme(colorScheme);
   const sheetOptions = sheetOptionsForScheme(colorScheme);
-  // Key the entire navigator tree (tabs + root sheets/screens) by active user
-  // so sign-out -> sign-in and direct A -> B account switches structurally
-  // unmount and remount every screen without leaking local state.
-  const stackKey = resolvedUserId ? `user:${resolvedUserId}` : "signed-out";
+  // Key the root stack by an epoch that bumps only on sign-out or A -> B
+  // account switches, preserving SignInScreen across sign-in and cold launch.
+  const stackKey = `s${epoch.current}`;
 
   return (
     <ThemeProvider value={navigationTheme}>

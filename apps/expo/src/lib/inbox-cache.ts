@@ -11,6 +11,7 @@ import {
   getQueueGeneration,
   leaveAnswerToQueue,
   onQueuedResponseDone,
+  releaseAnswering,
   removeQueuedAnswer,
   saveAnswerBeforeSending,
   visitQueuedAnswers,
@@ -607,6 +608,7 @@ export async function sendAnswer(
   const input = { ...answer, actionDigest: interaction.actionDigest };
   await saveAnswerBeforeSending(interaction.id, input, queueGen);
   if (generation !== cacheGeneration || queueGen !== getQueueGeneration()) {
+    releaseAnswering(interaction.id);
     throw new Error("Session changed before answer could be sent.");
   }
   attemptMeta.set(interaction.id, {
