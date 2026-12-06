@@ -12,6 +12,7 @@ import {
   canLoadMoreCursor,
   createCursorPageGuard,
   mergeActivityPage,
+  recoverAfterFirstPageFailure,
 } from "../../../../src/lib/activity-feed";
 import { api } from "../../../../src/lib/api";
 import { changeUnreadCount } from "../../../../src/lib/app-directory";
@@ -85,6 +86,13 @@ export default function ProjectScreen() {
   // unread even when their timestamps tie with the newest loaded row.
   const [readThrough, setReadThrough] = useState<string | null>(null);
 
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const nextCursorRef = useRef(nextCursor);
+  nextCursorRef.current = nextCursor;
+  const statusRef = useRef(status);
+  statusRef.current = status;
+  const savedCursorRef = useRef<string | null>(null);
   const mounted = useRef(true);
   const readyRef = useRef(signedIn);
   readyRef.current = signedIn;
@@ -108,6 +116,10 @@ export default function ProjectScreen() {
     projectRef.current = projectParam;
     loadedOnce.current = false;
     cursorGuard.invalidate();
+    savedCursorRef.current = null;
+    itemsRef.current = [];
+    nextCursorRef.current = null;
+    statusRef.current = "loading";
     setItems([]);
     setNextCursor(null);
     setSummaryUnread(null);
@@ -117,8 +129,12 @@ export default function ProjectScreen() {
 
   const loadFirstPage = useCallback(
     async (unread: boolean): Promise<"applied" | "superseded" | "inactive"> => {
-      // Block load-more and drop any stale cursor while page 1 is in flight.
+      // Save cursor before page 1 starts so a same-project refresh failure can
+      // restore pagination while still blocking load-more during the refresh.
+      const savedCursor = savedCursorRef.current ?? nextCursorRef.current;
+      savedCursorRef.current = savedCursor;
       const firstPageToken = cursorGuard.beginFirstPage();
+      nextCursorRef.current = null;
       setNextCursor(null);
       try {
         return await runGenerationAwareRefresh({
@@ -153,7 +169,12 @@ export default function ProjectScreen() {
           },
           apply: (result, _generation, checkStatus) => {
             if (checkStatus() !== "apply" || !mounted.current) return false;
-            setItems(mergeActivityPage([], result.items, false));
+            savedCursorRef.current = null;
+            const nextItems = mergeActivityPage([], result.items, false);
+            itemsRef.current = nextItems;
+            nextCursorRef.current = result.nextCursor;
+            statusRef.current = "idle";
+            setItems(nextItems);
             setReadThrough(result.readThrough);
             setNextCursor(result.nextCursor);
             if (result.summaryUnread !== undefined) setSummaryUnread(result.summaryUnread);
@@ -164,8 +185,17 @@ export default function ProjectScreen() {
         });
       } catch (error) {
         if (mounted.current && readyRef.current) {
+          const recovered = recoverAfterFirstPageFailure({
+            hasItems: itemsRef.current.length > 0,
+            savedCursor,
+            currentStatus: statusRef.current,
+          });
+          savedCursorRef.current = null;
+          nextCursorRef.current = recovered.nextCursor;
+          statusRef.current = recovered.status;
+          setNextCursor(recovered.nextCursor);
           setLoadFailure(isNetworkError(error) ? "network" : "other");
-          setStatus("error");
+          setStatus(recovered.status);
         }
         return "applied";
       } finally {
@@ -191,6 +221,10 @@ export default function ProjectScreen() {
       if (next === unreadOnly) return;
       loadedOnce.current = false;
       cursorGuard.invalidate();
+      savedCursorRef.current = null;
+      itemsRef.current = [];
+      nextCursorRef.current = null;
+      statusRef.current = "loading";
       setItems([]);
       setNextCursor(null);
       setReadThrough(null);
@@ -212,6 +246,7 @@ export default function ProjectScreen() {
     if (!cursor) return;
     const snap = cursorGuard.capture();
     if (!snap) return;
+    statusRef.current = "more";
     setStatus("more");
     try {
       const page = await api.listInboxNotifications({
@@ -221,11 +256,18 @@ export default function ProjectScreen() {
         limit: PAGE_SIZE,
       });
       if (!cursorGuard.isCurrent(snap)) return;
-      setItems((current) => mergeActivityPage(current, page.items, true));
+      setItems((current) => {
+        const merged = mergeActivityPage(current, page.items, true);
+        itemsRef.current = merged;
+        return merged;
+      });
+      nextCursorRef.current = page.nextCursor;
+      statusRef.current = "idle";
       setNextCursor(page.nextCursor);
       setStatus("idle");
     } catch {
       if (!cursorGuard.isCurrent(snap)) return;
+      statusRef.current = "moreFailed";
       setStatus("moreFailed");
     }
   };

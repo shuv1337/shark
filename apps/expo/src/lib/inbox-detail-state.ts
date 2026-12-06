@@ -2,22 +2,35 @@ import type { InboxDetailDto } from "@hark/contracts";
 
 export type InboxDetailActionKind = "approve" | "deny" | "yes" | "no" | "reply" | "dismiss";
 
+export type SubmittedOutcomeKind = "submitted" | "queued" | "already_resolved";
+
 export interface SubmittedOutcome {
   interactionId: string;
-  action: InboxDetailActionKind;
-  /** Human-readable outcome label ("Approved", "Denied", "Yes", "No", "Replied", "Dismissed"). */
+  kind: SubmittedOutcomeKind;
+  action?: InboxDetailActionKind;
+  /** Human-readable outcome label ("Approved", "Denied", "Yes", "No", "Replied", "Dismissed", "Already resolved"). */
   label: string;
   /** Delivery/sync note shown under the outcome label. */
   note: string;
-  /** True when the follow-up GET failed after submission succeeded or was queued. */
+  /** True when a follow-up GET failed after submission/409 and needs a manual retry. */
   refreshFailed: boolean;
   refreshFailureNetwork: boolean;
 }
 
 /**
- * Explicit state machine for `InboxDetailScreen`. Tracks the submitted/queued
- * outcome independently from server reload failures so a failed follow-up GET
- * never re-enables already-submitted action buttons.
+ * Explicit state machine for `InboxDetailScreen`.
+ *
+ * Invariants:
+ * - A GET (`load_success` / `load_failure`) finishing while `submitting` is
+ *   true NEVER clears `submitting` or re-enables actions; only the submission's
+ *   own settlement (`submit_succeeded`, `dismiss_already_resolved`, `submit_failed`)
+ *   or a route `reset` releases it.
+ * - `"queued"` is set ONLY when the persisted retry queue confirms the answer
+ *   is still queued (`queuedAction` from `visitQueuedAnswers` or `queued: true`
+ *   after submit); never inferred solely from the server item still being open.
+ * - `queued_failed` clears `submitted` (restoring actions if the item is still
+ *   open); `queued_delivered` transitions out of queued while a reload fetches
+ *   the authoritative server outcome.
  */
 export type InboxDetailState =
   | { kind: "loading"; id: string }
@@ -35,11 +48,19 @@ export type InboxDetailState =
 export type InboxDetailEvent =
   | { type: "reset"; id: string }
   | { type: "load_start" }
-  | { type: "load_success"; detail: InboxDetailDto }
+  | { type: "load_success"; detail: InboxDetailDto; queuedAction?: InboxDetailActionKind | null }
   | { type: "load_failure"; notFound: boolean; network: boolean }
   | { type: "submit_start" }
-  | { type: "submit_succeeded"; interactionId: string; action: InboxDetailActionKind }
-  | { type: "submit_failed" };
+  | {
+      type: "submit_succeeded";
+      interactionId: string;
+      action: InboxDetailActionKind;
+      queued: boolean;
+    }
+  | { type: "dismiss_already_resolved"; interactionId: string }
+  | { type: "submit_failed" }
+  | { type: "queued_failed"; interactionId: string }
+  | { type: "queued_delivered"; interactionId: string };
 
 const ACTION_LABELS: Record<InboxDetailActionKind, string> = {
   approve: "Approved",
@@ -73,19 +94,16 @@ export function reduceInboxDetail(
       return { kind: "loading", id: state.id };
 
     case "load_success": {
+      // Never release an active submit lock from a racing GET.
+      const submitting = state.kind === "loaded" ? state.submitting : false;
       const nextAction = event.detail.item.action;
       let submitted: SubmittedOutcome | null = null;
-      if (
-        state.kind === "loaded" &&
-        state.submitted &&
-        nextAction &&
-        nextAction.interactionId === state.submitted.interactionId
-      ) {
-        // Server still shows the interaction open (e.g. response queued offline):
-        // keep buttons disabled and reflect the queued state instead of letting
-        // the user double-submit.
+      if (nextAction && event.queuedAction) {
         submitted = {
-          ...state.submitted,
+          interactionId: nextAction.interactionId,
+          kind: "queued",
+          action: event.queuedAction,
+          label: submittedActionLabel(event.queuedAction),
           note: "Queued — waiting to sync with server",
           refreshFailed: false,
           refreshFailureNetwork: false,
@@ -95,7 +113,7 @@ export function reduceInboxDetail(
         kind: "loaded",
         id: state.id,
         detail: event.detail,
-        submitting: false,
+        submitting,
         refreshing: false,
         submitted,
       };
@@ -103,10 +121,10 @@ export function reduceInboxDetail(
 
     case "load_failure":
       if (state.kind === "loaded") {
+        // Never release an active submit lock from a failed racing GET.
         if (state.submitted) {
           return {
             ...state,
-            submitting: false,
             refreshing: false,
             submitted: {
               ...state.submitted,
@@ -129,11 +147,37 @@ export function reduceInboxDetail(
       return {
         ...state,
         submitting: false,
+        submitted: event.queued
+          ? {
+              interactionId: event.interactionId,
+              kind: "queued",
+              action: event.action,
+              label: submittedActionLabel(event.action),
+              note: "Queued — waiting to sync with server",
+              refreshFailed: false,
+              refreshFailureNetwork: false,
+            }
+          : {
+              interactionId: event.interactionId,
+              kind: "submitted",
+              action: event.action,
+              label: submittedActionLabel(event.action),
+              note: event.action === "dismiss" ? "Request dismissed" : "Response saved",
+              refreshFailed: false,
+              refreshFailureNetwork: false,
+            },
+      };
+
+    case "dismiss_already_resolved":
+      if (state.kind !== "loaded") return state;
+      return {
+        ...state,
+        submitting: false,
         submitted: {
           interactionId: event.interactionId,
-          action: event.action,
-          label: submittedActionLabel(event.action),
-          note: event.action === "dismiss" ? "Request dismissed" : "Response saved",
+          kind: "already_resolved",
+          label: "Already resolved",
+          note: "This request was already handled elsewhere.",
           refreshFailed: false,
           refreshFailureNetwork: false,
         },
@@ -142,14 +186,75 @@ export function reduceInboxDetail(
     case "submit_failed":
       if (state.kind !== "loaded") return state;
       return { ...state, submitting: false };
+
+    case "queued_failed":
+      if (state.kind !== "loaded" || state.submitted?.interactionId !== event.interactionId) {
+        return state;
+      }
+      return { ...state, submitted: null };
+
+    case "queued_delivered":
+      if (state.kind !== "loaded" || state.submitted?.interactionId !== event.interactionId) {
+        return state;
+      }
+      return {
+        ...state,
+        submitted: {
+          ...state.submitted,
+          kind: "submitted",
+          note: "Response delivered",
+          refreshFailed: false,
+          refreshFailureNetwork: false,
+        },
+      };
   }
+}
+
+export const TAP_RELOAD_COALESCE_MS = 1_000;
+
+export interface DetailReloadCoalescer {
+  /** Records the initial mount/param load so a simultaneous tap doesn't duplicate it. */
+  markInitialLoad(now?: number): void;
+  /** True if a same-id tap should start a reload (only when focused/top and outside coalesce window). */
+  shouldReloadOnTap(focused: boolean, now?: number): boolean;
+  /** True if AppState becoming active should start a reload (only when focused and not right after a tap/initial load). */
+  shouldReloadOnActive(focused: boolean, now?: number): boolean;
+}
+
+/**
+ * Coalesces overlapping foreground/tap reloads on an already-open
+ * `InboxDetailScreen` so a background tap that foregrounds the screen triggers
+ * a single GET, hidden non-top screens stay quiet, and a newly mounted screen
+ * owns its initial load.
+ */
+export function createDetailReloadCoalescer(
+  windowMs = TAP_RELOAD_COALESCE_MS,
+): DetailReloadCoalescer {
+  let lastTriggerAt = Number.NEGATIVE_INFINITY;
+  return {
+    markInitialLoad(now = Date.now()) {
+      lastTriggerAt = now;
+    },
+    shouldReloadOnTap(focused: boolean, now = Date.now()) {
+      if (!focused) return false;
+      if (now - lastTriggerAt < windowMs) return false;
+      lastTriggerAt = now;
+      return true;
+    },
+    shouldReloadOnActive(focused: boolean, now = Date.now()) {
+      if (!focused) return false;
+      if (now - lastTriggerAt < windowMs) return false;
+      lastTriggerAt = now;
+      return true;
+    },
+  };
 }
 
 const tapListeners = new Set<(id: string) => void>();
 
 /**
- * Notifies an already-open `InboxDetailScreen` that a push tap arrived for
- * `id` so it reloads even when Expo Router leaves the same route on top.
+ * Notifies an already-open, focused `InboxDetailScreen` that a push tap arrived
+ * for `id` so it reloads even when Expo Router leaves the same route on top.
  */
 export function notifyInboxDetailTap(id: string): void {
   for (const listener of tapListeners) listener(id);

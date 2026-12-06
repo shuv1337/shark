@@ -11,6 +11,7 @@ import {
   canLoadMoreCursor,
   createCursorPageGuard,
   mergeActivityPage,
+  recoverAfterFirstPageFailure,
 } from "../../../src/lib/activity-feed";
 import { api } from "../../../src/lib/api";
 import { getDirectoryGeneration, refreshDirectory } from "../../../src/lib/app-directory";
@@ -59,6 +60,11 @@ export default function ActivityScreen() {
 
   const itemsRef = useRef(items);
   itemsRef.current = items;
+  const nextCursorRef = useRef(nextCursor);
+  nextCursorRef.current = nextCursor;
+  const statusRef = useRef(status);
+  statusRef.current = status;
+  const savedCursorRef = useRef<string | null>(null);
   const mounted = useRef(true);
   const readyRef = useRef(signedIn);
   readyRef.current = signedIn;
@@ -76,12 +82,13 @@ export default function ActivityScreen() {
   }, []);
 
   const loadFirstPage = useCallback(
-    async (
-      target: InboxFilter,
-      options?: { keepExistingOnError?: boolean },
-    ): Promise<"applied" | "superseded" | "inactive"> => {
-      // Block load-more and drop any stale cursor while page 1 is in flight.
+    async (target: InboxFilter): Promise<"applied" | "superseded" | "inactive"> => {
+      // Save cursor before page 1 starts so a same-filter refresh failure keeps
+      // rows and restores the cursor while still blocking load-more mid-refresh.
+      const savedCursor = savedCursorRef.current ?? nextCursorRef.current;
+      savedCursorRef.current = savedCursor;
       const firstPageToken = cursorGuard.beginFirstPage();
+      nextCursorRef.current = null;
       setNextCursor(null);
       try {
         return await runGenerationAwareRefresh({
@@ -108,7 +115,12 @@ export default function ActivityScreen() {
           },
           apply: (result, _generation, checkStatus) => {
             if (checkStatus() !== "apply" || !mounted.current) return false;
-            setItems(mergeActivityPage([], result.items, false));
+            savedCursorRef.current = null;
+            const nextItems = mergeActivityPage([], result.items, false);
+            itemsRef.current = nextItems;
+            nextCursorRef.current = result.nextCursor;
+            statusRef.current = "idle";
+            setItems(nextItems);
             setNextCursor(result.nextCursor);
             setUnresolvedCount(result.unresolvedCount);
             setStatus("idle");
@@ -121,14 +133,17 @@ export default function ActivityScreen() {
         });
       } catch (error) {
         if (mounted.current && readyRef.current) {
-          if (options?.keepExistingOnError && itemsRef.current.length > 0) {
-            setStatus((current) =>
-              current === "more" || current === "loading" ? "idle" : current,
-            );
-          } else {
-            setFailure(isNetworkError(error) ? "network" : "other");
-            setStatus("error");
-          }
+          const recovered = recoverAfterFirstPageFailure({
+            hasItems: itemsRef.current.length > 0,
+            savedCursor,
+            currentStatus: statusRef.current,
+          });
+          savedCursorRef.current = null;
+          nextCursorRef.current = recovered.nextCursor;
+          statusRef.current = recovered.status;
+          setNextCursor(recovered.nextCursor);
+          setFailure(isNetworkError(error) ? "network" : "other");
+          setStatus(recovered.status);
         }
         return "applied";
       } finally {
@@ -142,7 +157,7 @@ export default function ActivityScreen() {
     useCallback(() => {
       if (!signedIn) return;
       if (!loadedOnce.current) setStatus("loading");
-      void loadFirstPage(filter, { keepExistingOnError: loadedOnce.current });
+      void loadFirstPage(filter);
     }, [filter, loadFirstPage, signedIn]),
   );
 
@@ -150,7 +165,7 @@ export default function ActivityScreen() {
     if (!signedIn) return;
     const subscription = Notifications.addNotificationReceivedListener(() => {
       if (mounted.current && readyRef.current) {
-        void loadFirstPage(filter, { keepExistingOnError: true });
+        void loadFirstPage(filter);
       }
     });
     return () => subscription.remove();
@@ -159,7 +174,7 @@ export default function ActivityScreen() {
   const onRefresh = async () => {
     setRefreshing(true);
     try {
-      await loadFirstPage(filter, { keepExistingOnError: true });
+      await loadFirstPage(filter);
     } finally {
       if (mounted.current) setRefreshing(false);
     }
@@ -177,16 +192,24 @@ export default function ActivityScreen() {
     if (!cursor) return;
     const snap = cursorGuard.capture();
     if (!snap) return;
+    statusRef.current = "more";
     setStatus("more");
     try {
       const result = await api.listInbox(filter, cursor);
       if (!cursorGuard.isCurrent(snap)) return;
-      setItems((current) => mergeActivityPage(current, result.items, true));
+      setItems((current) => {
+        const merged = mergeActivityPage(current, result.items, true);
+        itemsRef.current = merged;
+        return merged;
+      });
+      nextCursorRef.current = result.nextCursor;
+      statusRef.current = "idle";
       setNextCursor(result.nextCursor);
       setUnresolvedCount(result.unresolvedCount);
       setStatus("idle");
     } catch {
       if (!cursorGuard.isCurrent(snap)) return;
+      statusRef.current = "moreFailed";
       setStatus("moreFailed");
     }
   };
@@ -195,12 +218,17 @@ export default function ActivityScreen() {
     (value: InboxFilter) => {
       if (value === filter) return;
       loadedOnce.current = false;
+      cursorGuard.invalidate();
+      savedCursorRef.current = null;
+      itemsRef.current = [];
+      nextCursorRef.current = null;
+      statusRef.current = "loading";
       setItems([]);
       setNextCursor(null);
       setStatus("loading");
       setFilter(value);
     },
-    [filter],
+    [cursorGuard, filter],
   );
 
   const openDetail = useCallback(

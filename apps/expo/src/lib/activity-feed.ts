@@ -110,6 +110,36 @@ export function canLoadMoreCursor(
   return status === "idle" || (retry && status === "moreFailed");
 }
 
+export interface RefreshFailureRecovery {
+  status: ActivityFeedStatus;
+  nextCursor: string | null;
+}
+
+/**
+ * Computes the next feed status and cursor when a page-1 refresh fails:
+ * - When rows are already shown (same filter / same project refresh): keeps
+ *   the rows, restores the cursor saved before page 1 started, and restores a
+ *   retryable status (`"moreFailed"` stays `"moreFailed"` so Try Again works;
+ *   `"more"` or `"loading"` returns to `"idle"`).
+ * - When the list is empty (initial load, or after a filter/project switch
+ *   which cleared rows and cursor): transitions to full-screen `"error"`.
+ */
+export function recoverAfterFirstPageFailure(params: {
+  hasItems: boolean;
+  savedCursor: string | null;
+  currentStatus: ActivityFeedStatus;
+}): RefreshFailureRecovery {
+  if (!params.hasItems) {
+    return { status: "error", nextCursor: null };
+  }
+  const nextStatus: ActivityFeedStatus =
+    params.currentStatus === "moreFailed" ? "moreFailed" : "idle";
+  return {
+    status: nextStatus,
+    nextCursor: params.savedCursor,
+  };
+}
+
 export interface CursorPageSnapshot {
   epoch: number;
   generation: number;

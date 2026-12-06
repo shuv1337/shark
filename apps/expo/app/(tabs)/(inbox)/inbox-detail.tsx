@@ -12,6 +12,8 @@ import { alertFailure, haptic } from "../../../src/lib/haptics";
 import { openTopLevelDestination } from "../../../src/lib/inbox-body";
 import { answerFailure, getInboxCacheGeneration } from "../../../src/lib/inbox-cache";
 import {
+  createDetailReloadCoalescer,
+  type InboxDetailActionKind,
   initialInboxDetailState,
   onInboxDetailTap,
   reduceInboxDetail,
@@ -19,7 +21,11 @@ import {
 } from "../../../src/lib/inbox-detail-state";
 import { isSimulatorPreview, previewInboxDetailForId } from "../../../src/lib/inbox-preview";
 import { createRefreshSequence, runGenerationAwareRefresh } from "../../../src/lib/inbox-refresh";
-import { submitInboxInteraction } from "../../../src/lib/interactions";
+import {
+  onQueuedResponseDone,
+  submitInboxInteraction,
+  visitQueuedAnswers,
+} from "../../../src/lib/interactions";
 import {
   deliverySummaryLabel,
   openLinkLabel,
@@ -34,10 +40,23 @@ import { StatusDot } from "../../../src/ui/status-dot";
 import { Text } from "../../../src/ui/text";
 import { colors, paletteForScheme, radius, space, typography } from "../../../src/ui/tokens";
 
+async function findQueuedAction(interactionId: string): Promise<InboxDetailActionKind | null> {
+  let found: InboxDetailActionKind | null = null;
+  try {
+    await visitQueuedAnswers((answers) => {
+      const match = answers.find((entry) => entry.interactionId === interactionId);
+      if (match) found = match.input.action;
+    });
+  } catch {
+    // Storage unreadable: never fabricate queued state.
+  }
+  return found;
+}
+
 /**
  * Durable inbox item detail and notification-tap landing. Models load, submit,
- * queued/submitted outcome, and reload failures as one explicit state machine
- * so a failed follow-up GET never re-enables submitted action buttons.
+ * persisted queued state, 409 already-resolved state, and reload failures as
+ * one explicit state machine.
  */
 export default function InboxDetailScreen() {
   const { data: session, isPending: sessionPending } = useSession();
@@ -50,6 +69,8 @@ export default function InboxDetailScreen() {
   const [state, dispatch] = useReducer(reduceInboxDetail, id, initialInboxDetailState);
   const [reply, setReply] = useState("");
 
+  const stateRef = useRef(state);
+  stateRef.current = state;
   const mounted = useRef(true);
   const readyRef = useRef(signedIn);
   readyRef.current = signedIn;
@@ -57,6 +78,7 @@ export default function InboxDetailScreen() {
   focusedRef.current = focused;
   const currentIdRef = useRef(id);
   const refreshSequence = useRef(createRefreshSequence()).current;
+  const reloadCoalescer = useRef(createDetailReloadCoalescer()).current;
 
   useEffect(() => {
     mounted.current = true;
@@ -79,14 +101,21 @@ export default function InboxDetailScreen() {
         fetch: async () => {
           const directoryGeneration = getDirectoryGeneration();
           if (isSimulatorPreview && id.startsWith("preview-")) {
-            return { value: previewInboxDetailForId(id), directoryGeneration };
+            return {
+              value: previewInboxDetailForId(id),
+              queuedAction: null as InboxDetailActionKind | null,
+              directoryGeneration,
+            };
           }
           const value = await api.getInboxItem(id);
-          return { value, directoryGeneration };
+          const queuedAction = value.item.action
+            ? await findQueuedAction(value.item.action.interactionId)
+            : null;
+          return { value, queuedAction, directoryGeneration };
         },
-        apply: ({ value, directoryGeneration }, cacheGeneration, checkStatus) => {
+        apply: ({ value, queuedAction, directoryGeneration }, cacheGeneration, checkStatus) => {
           if (checkStatus() !== "apply" || !mounted.current) return false;
-          dispatch({ type: "load_success", detail: value });
+          dispatch({ type: "load_success", detail: value, queuedAction });
           if (!(isSimulatorPreview && id.startsWith("preview-"))) {
             void api
               .markInboxItemRead(id)
@@ -121,26 +150,34 @@ export default function InboxDetailScreen() {
       setReply("");
     }
     if (!signedIn) return;
+    reloadCoalescer.markInitialLoad();
     void load();
-  }, [id, load, signedIn]);
+  }, [id, load, reloadCoalescer, signedIn]);
 
-  // Reload when another tap for this same inboxId arrives while on top, or when
-  // the app returns to the foreground (e.g. after a lock-screen response).
+  // Reload when another tap for this same inboxId arrives while focused on top,
+  // or when the app returns to the foreground — coalesced so a background tap
+  // that foregrounds the screen triggers a single GET and hidden screens stay quiet.
   useEffect(() => {
     if (!signedIn || !id) return;
     const isPreviewItem = isSimulatorPreview && id.startsWith("preview-");
     const unsubscribeTap = onInboxDetailTap((tappedId) => {
-      if (tappedId === id && !isPreviewItem && mounted.current && readyRef.current) {
+      if (
+        tappedId === id &&
+        !isPreviewItem &&
+        mounted.current &&
+        readyRef.current &&
+        reloadCoalescer.shouldReloadOnTap(focusedRef.current)
+      ) {
         void load();
       }
     });
     const appStateSub = AppState.addEventListener("change", (nextState) => {
       if (
         nextState === "active" &&
-        focusedRef.current &&
         !isPreviewItem &&
         mounted.current &&
-        readyRef.current
+        readyRef.current &&
+        reloadCoalescer.shouldReloadOnActive(focusedRef.current)
       ) {
         void load();
       }
@@ -149,7 +186,32 @@ export default function InboxDetailScreen() {
       unsubscribeTap();
       appStateSub.remove();
     };
-  }, [id, load, signedIn]);
+  }, [id, load, reloadCoalescer, signedIn]);
+
+  // Subscribe to retry-queue verdicts for the currently displayed interaction
+  // so delivered queued answers reload to server truth and terminal failures
+  // clear queued state, restore open actions, and surface `answerFailure`.
+  useEffect(() => {
+    if (!signedIn) return;
+    const expectedGeneration = getInboxCacheGeneration();
+    return onQueuedResponseDone((interactionId, delivered, error) => {
+      if (!mounted.current || !readyRef.current) return;
+      if (expectedGeneration !== getInboxCacheGeneration()) return;
+      const current = stateRef.current;
+      if (current.kind !== "loaded") return;
+      const activeInteractionId =
+        current.submitted?.interactionId ?? current.detail.item.action?.interactionId ?? null;
+      if (activeInteractionId !== interactionId) return;
+      if (delivered) {
+        dispatch({ type: "queued_delivered", interactionId });
+        void load();
+      } else {
+        dispatch({ type: "queued_failed", interactionId });
+        alertFailure("Couldn’t Save Response", answerFailure(error));
+        void load();
+      }
+    });
+  }, [load, signedIn]);
 
   const respond = async (action: "approve" | "deny" | "yes" | "no" | "reply") => {
     if (state.kind !== "loaded" || state.submitting || state.submitted) return;
@@ -162,7 +224,12 @@ export default function InboxDetailScreen() {
     try {
       if (isSimulatorPreview && id.startsWith("preview-")) {
         haptic.success();
-        dispatch({ type: "submit_succeeded", interactionId: available.interactionId, action });
+        dispatch({
+          type: "submit_succeeded",
+          interactionId: available.interactionId,
+          action,
+          queued: false,
+        });
         dispatch({
           type: "load_success",
           detail: {
@@ -184,6 +251,7 @@ export default function InboxDetailScreen() {
               action: null,
             },
           },
+          queuedAction: null,
         });
         setReply("");
         return;
@@ -195,9 +263,16 @@ export default function InboxDetailScreen() {
           : { action, actionDigest: available.actionDigest },
       );
       if (!mounted.current || cacheGeneration !== getInboxCacheGeneration()) return;
+      const stillQueued = (await findQueuedAction(available.interactionId)) !== null;
+      if (!mounted.current || cacheGeneration !== getInboxCacheGeneration()) return;
       haptic.success();
       setReply("");
-      dispatch({ type: "submit_succeeded", interactionId: available.interactionId, action });
+      dispatch({
+        type: "submit_succeeded",
+        interactionId: available.interactionId,
+        action,
+        queued: stillQueued,
+      });
       await load();
       if (directoryGeneration === getDirectoryGeneration()) {
         void refreshDirectory().catch(() => {});
@@ -223,6 +298,7 @@ export default function InboxDetailScreen() {
           type: "submit_succeeded",
           interactionId: available.interactionId,
           action: "dismiss",
+          queued: false,
         });
         dispatch({
           type: "load_success",
@@ -236,23 +312,36 @@ export default function InboxDetailScreen() {
               action: null,
             },
           },
+          queuedAction: null,
         });
         return;
       }
+      let alreadyResolved = false;
       try {
         await api.dismissInteraction(available.interactionId);
       } catch (reason) {
-        // Already resolved elsewhere; the reload shows the outcome.
-        if (!(reason instanceof ApiError && reason.status === 409)) throw reason;
+        if (reason instanceof ApiError && reason.status === 409) {
+          alreadyResolved = true;
+        } else {
+          throw reason;
+        }
       }
       if (!mounted.current || cacheGeneration !== getInboxCacheGeneration()) return;
-      haptic.success();
       setReply("");
-      dispatch({
-        type: "submit_succeeded",
-        interactionId: available.interactionId,
-        action: "dismiss",
-      });
+      if (alreadyResolved) {
+        dispatch({
+          type: "dismiss_already_resolved",
+          interactionId: available.interactionId,
+        });
+      } else {
+        haptic.success();
+        dispatch({
+          type: "submit_succeeded",
+          interactionId: available.interactionId,
+          action: "dismiss",
+          queued: false,
+        });
+      }
       await load();
       if (directoryGeneration === getDirectoryGeneration()) {
         void refreshDirectory().catch(() => {});
@@ -433,25 +522,38 @@ function SubmittedPanel({
   refreshing: boolean;
   onRetryRefresh: () => void;
 }) {
+  const showRetry =
+    submitted.refreshFailed || submitted.kind === "queued" || submitted.kind === "already_resolved";
+  const buttonTitle =
+    submitted.refreshFailed || submitted.kind === "already_resolved"
+      ? "Retry Refresh"
+      : "Refresh Status";
   return (
     <Section title="Response">
       <Cell style={styles.actionCell}>
         <View style={styles.outcomeLine}>
-          <StatusDot color={submitted.refreshFailed ? "warning" : "accent"} size={8} />
+          <StatusDot
+            color={
+              submitted.refreshFailed || submitted.kind === "already_resolved"
+                ? "warning"
+                : "accent"
+            }
+            size={8}
+          />
           <Text variant="headline">{submitted.label}</Text>
         </View>
         <Text color="secondaryLabel" variant="subheadline">
           {submitted.refreshFailed
-            ? `${submitted.note}. Couldn’t refresh the latest status.`
+            ? `${submitted.note} Couldn’t refresh the latest status.`
             : submitted.note}
         </Text>
-        {submitted.refreshFailed || submitted.note.startsWith("Queued") ? (
+        {showRetry ? (
           <Button
             busy={refreshing}
             busyTitle="Refreshing…"
             onPress={onRetryRefresh}
             spinner
-            title={submitted.refreshFailed ? "Retry Refresh" : "Refresh Status"}
+            title={buttonTitle}
             variant="bordered"
           />
         ) : null}

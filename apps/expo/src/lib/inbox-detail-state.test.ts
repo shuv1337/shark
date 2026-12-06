@@ -1,10 +1,12 @@
 import type { InboxDetailDto } from "@hark/contracts";
 import { describe, expect, it, vi } from "vitest";
 import {
+  createDetailReloadCoalescer,
   initialInboxDetailState,
   notifyInboxDetailTap,
   onInboxDetailTap,
   reduceInboxDetail,
+  TAP_RELOAD_COALESCE_MS,
 } from "./inbox-detail-state";
 
 function sampleDetail(withAction = true): InboxDetailDto {
@@ -47,20 +49,26 @@ describe("inbox-detail state machine", () => {
     let state = initialInboxDetailState("ibox:1");
     expect(state).toEqual({ kind: "loading", id: "ibox:1" });
 
-    state = reduceInboxDetail(state, { type: "load_success", detail: sampleDetail(true) });
+    state = reduceInboxDetail(state, {
+      type: "load_success",
+      detail: sampleDetail(true),
+      queuedAction: null,
+    });
     expect(state.kind).toBe("loaded");
 
     state = reduceInboxDetail(state, { type: "submit_start" });
     expect(state.kind === "loaded" && state.submitting).toBe(true);
 
-    // Approve succeeds (or is durably queued).
+    // Approve succeeds on server.
     state = reduceInboxDetail(state, {
       type: "submit_succeeded",
       interactionId: "int_1",
       action: "approve",
+      queued: false,
     });
     expect(state.kind === "loaded" && state.submitted).toEqual({
       interactionId: "int_1",
+      kind: "submitted",
       action: "approve",
       label: "Approved",
       note: "Response saved",
@@ -78,6 +86,7 @@ describe("inbox-detail state machine", () => {
     expect(state.refreshing).toBe(false);
     expect(state.submitted).toMatchObject({
       interactionId: "int_1",
+      kind: "submitted",
       label: "Approved",
       refreshFailed: true,
       refreshFailureNetwork: true,
@@ -85,7 +94,11 @@ describe("inbox-detail state machine", () => {
 
     // Retry Refresh succeeds with server-confirmed resolved detail -> submitted banner clears.
     state = reduceInboxDetail(state, { type: "load_start" });
-    state = reduceInboxDetail(state, { type: "load_success", detail: sampleDetail(false) });
+    state = reduceInboxDetail(state, {
+      type: "load_success",
+      detail: sampleDetail(false),
+      queuedAction: null,
+    });
     expect(state.kind).toBe("loaded");
     if (state.kind !== "loaded") throw new Error("expected loaded");
     expect(state.submitted).toBeNull();
@@ -93,39 +106,140 @@ describe("inbox-detail state machine", () => {
     expect(state.detail.item.result).toBe("Approved");
   });
 
-  it("keeps buttons disabled as queued when follow-up GET still returns the same open action", () => {
+  it("keeps Queued ONLY while the persisted queue holds the answer and handles queued_failed / queued_delivered", () => {
+    // Entry with a persisted queued answer restores Queued state immediately.
     let state = reduceInboxDetail(initialInboxDetailState("ibox:1"), {
       type: "load_success",
       detail: sampleDetail(true),
+      queuedAction: "reply",
     });
-    state = reduceInboxDetail(state, { type: "submit_start" });
-    state = reduceInboxDetail(state, {
-      type: "submit_succeeded",
-      interactionId: "int_1",
-      action: "reply",
-    });
-    state = reduceInboxDetail(state, { type: "load_success", detail: sampleDetail(true) });
     expect(state.kind).toBe("loaded");
     if (state.kind !== "loaded") throw new Error("expected loaded");
     expect(state.submitted).toMatchObject({
       interactionId: "int_1",
+      kind: "queued",
+      action: "reply",
       label: "Replied",
       note: "Queued — waiting to sync with server",
-      refreshFailed: false,
+    });
+
+    // Terminal failure from onQueuedResponseDone clears submitted and restores open actions.
+    state = reduceInboxDetail(state, { type: "queued_failed", interactionId: "int_1" });
+    expect(state.kind === "loaded" && state.submitted).toBeNull();
+
+    // Never infer Queued from "still open" when persisted queue has no entry.
+    state = reduceInboxDetail(state, {
+      type: "submit_succeeded",
+      interactionId: "int_1",
+      action: "approve",
+      queued: true,
+    });
+    state = reduceInboxDetail(state, {
+      type: "load_success",
+      detail: sampleDetail(true),
+      queuedAction: null,
+    });
+    expect(state.kind === "loaded" && state.submitted).toBeNull();
+
+    // When queued answer delivers, queued_delivered transitions out of queued until reload settles.
+    state = reduceInboxDetail(state, {
+      type: "submit_succeeded",
+      interactionId: "int_1",
+      action: "approve",
+      queued: true,
+    });
+    state = reduceInboxDetail(state, { type: "queued_delivered", interactionId: "int_1" });
+    expect(state.kind === "loaded" && state.submitted).toMatchObject({
+      interactionId: "int_1",
+      kind: "submitted",
+      note: "Response delivered",
     });
   });
 
-  it("leaves buttons enabled when submission itself fails before saving", () => {
+  it("never clears submitting lock when a racing GET succeeds or fails during submission", () => {
     let state = reduceInboxDetail(initialInboxDetailState("ibox:1"), {
       type: "load_success",
       detail: sampleDetail(true),
+      queuedAction: null,
     });
     state = reduceInboxDetail(state, { type: "submit_start" });
+    expect(state.kind === "loaded" && state.submitting).toBe(true);
+
+    // Foreground/tap GET completes while submission is still in flight.
+    state = reduceInboxDetail(state, {
+      type: "load_success",
+      detail: sampleDetail(true),
+      queuedAction: null,
+    });
+    expect(state.kind === "loaded" && state.submitting).toBe(true);
+
+    // Another GET fails while submission is still in flight.
+    state = reduceInboxDetail(state, { type: "load_failure", notFound: false, network: true });
+    expect(state.kind === "loaded" && state.submitting).toBe(true);
+
+    // Only the submission's own settlement releases `submitting`.
     state = reduceInboxDetail(state, { type: "submit_failed" });
+    expect(state.kind === "loaded" && state.submitting).toBe(false);
+    expect(state.kind === "loaded" && state.submitted).toBeNull();
+  });
+
+  it("shows Already resolved (not Dismissed) on dismiss 409 with Retry Refresh until server outcome loads", () => {
+    let state = reduceInboxDetail(initialInboxDetailState("ibox:1"), {
+      type: "load_success",
+      detail: sampleDetail(true),
+      queuedAction: null,
+    });
+    state = reduceInboxDetail(state, { type: "submit_start" });
+    state = reduceInboxDetail(state, {
+      type: "dismiss_already_resolved",
+      interactionId: "int_1",
+    });
     expect(state.kind).toBe("loaded");
     if (state.kind !== "loaded") throw new Error("expected loaded");
     expect(state.submitting).toBe(false);
-    expect(state.submitted).toBeNull();
+    expect(state.submitted).toMatchObject({
+      interactionId: "int_1",
+      kind: "already_resolved",
+      label: "Already resolved",
+      refreshFailed: false,
+    });
+
+    // If follow-up GET fails, stays Already resolved with refreshFailed = true.
+    state = reduceInboxDetail(state, { type: "load_failure", notFound: false, network: true });
+    expect(state.kind === "loaded" && state.submitted).toMatchObject({
+      kind: "already_resolved",
+      label: "Already resolved",
+      refreshFailed: true,
+    });
+
+    // Once reload succeeds, displays the real server outcome.
+    state = reduceInboxDetail(state, {
+      type: "load_success",
+      detail: sampleDetail(false),
+      queuedAction: null,
+    });
+    expect(state.kind === "loaded" && state.submitted).toBeNull();
+    expect(state.kind === "loaded" && state.detail.item.result).toBe("Approved");
+  });
+
+  it("coalesces background tap + AppState active reloads, ignores hidden screens, and lets newly mounted detail own initial load", () => {
+    const coalescer = createDetailReloadCoalescer(TAP_RELOAD_COALESCE_MS);
+
+    // Newly mounted detail marks initial load -> simultaneous tap/active within window is skipped.
+    coalescer.markInitialLoad(1_000);
+    expect(coalescer.shouldReloadOnTap(true, 1_100)).toBe(false);
+    expect(coalescer.shouldReloadOnActive(true, 1_200)).toBe(false);
+
+    // Hidden non-top screen ignores both tap and active even after coalesce window.
+    expect(coalescer.shouldReloadOnTap(false, 5_000)).toBe(false);
+    expect(coalescer.shouldReloadOnActive(false, 5_000)).toBe(false);
+
+    // Background tap foregrounding an open top detail triggers one GET (tap wins, active within 1s skipped).
+    expect(coalescer.shouldReloadOnTap(true, 5_000)).toBe(true);
+    expect(coalescer.shouldReloadOnActive(true, 5_200)).toBe(false);
+
+    // Later AppState active after coalesce window triggers a reload.
+    expect(coalescer.shouldReloadOnActive(true, 7_000)).toBe(true);
   });
 
   it("notifies active same-id tap listeners and stops after unsubscribe", () => {

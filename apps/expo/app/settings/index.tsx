@@ -30,6 +30,7 @@ import { resetInboxCache } from "../../src/lib/inbox-cache";
 import { previewTeams } from "../../src/lib/inbox-preview";
 import { clearInteractionResponses, DEVICE_ID_KEY } from "../../src/lib/interactions";
 import { backOr, leaveAppTo, leaveSheetThenPush } from "../../src/lib/navigation";
+import { resetNotificationReadQueue } from "../../src/lib/notification-read-queue";
 import { isUnsupportedRoute } from "../../src/lib/teams";
 import { colors, fonts, tightTracking } from "../../src/lib/theme";
 
@@ -92,6 +93,7 @@ export default function SettingsScreen() {
     // and clears the OS badge to 0 through the generation-checked directory path.
     setDirectoryUser(null);
     resetInboxCache();
+    resetNotificationReadQueue();
     await Promise.all([
       SecureStore.deleteItemAsync(EXPO_TOKEN_KEY),
       SecureStore.deleteItemAsync(APNS_TOKEN_KEY),

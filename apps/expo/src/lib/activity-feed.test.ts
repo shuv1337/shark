@@ -9,6 +9,7 @@ import {
   canLoadMoreCursor,
   createCursorPageGuard,
   mergeActivityPage,
+  recoverAfterFirstPageFailure,
 } from "./activity-feed";
 import { createRefreshSequence, runGenerationAwareRefresh } from "./inbox-refresh";
 
@@ -195,5 +196,54 @@ describe("activity feed pure helpers", () => {
     expect(await task).toBe("inactive");
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     expect(applySpy).not.toHaveBeenCalled();
+  });
+
+  it("restores saved cursor and working Try Again state on failed same-filter refresh, showing ErrorState only when empty", () => {
+    const guard = createCursorPageGuard(() => 1);
+
+    // 1. Existing rows with `moreFailed` footer and cursor "cur_1".
+    let status: "loading" | "idle" | "more" | "moreFailed" | "error" = "moreFailed";
+    let nextCursor: string | null = "cur_1";
+    const items = [sampleItem({ id: "item_1" }), sampleItem({ id: "item_2" })];
+
+    // Refresh starts: saves cursor, clears active cursor, blocks load-more.
+    const savedCursor = nextCursor;
+    const token = guard.beginFirstPage();
+    nextCursor = null;
+    expect(canLoadMoreCursor(nextCursor, status, true, guard.isFirstPageInFlight())).toBe(false);
+
+    // Refresh fails: keeps rows, restores savedCursor + moreFailed, ends first-page lock.
+    const recovered = recoverAfterFirstPageFailure({
+      hasItems: items.length > 0,
+      savedCursor,
+      currentStatus: status,
+    });
+    status = recovered.status;
+    nextCursor = recovered.nextCursor;
+    guard.endFirstPage(token);
+
+    expect(status).toBe("moreFailed");
+    expect(nextCursor).toBe("cur_1");
+    // Try Again footer now actually retries!
+    expect(canLoadMoreCursor(nextCursor, status, true, guard.isFirstPageInFlight())).toBe(true);
+    expect(guard.capture()).not.toBeNull();
+
+    // 2. Same-filter refresh fails from "idle" -> returns to "idle" with saved cursor.
+    expect(
+      recoverAfterFirstPageFailure({
+        hasItems: true,
+        savedCursor: "cur_2",
+        currentStatus: "idle",
+      }),
+    ).toEqual({ status: "idle", nextCursor: "cur_2" });
+
+    // 3. Empty list (initial load or right after filter/project switch) -> full ErrorState.
+    expect(
+      recoverAfterFirstPageFailure({
+        hasItems: false,
+        savedCursor: null,
+        currentStatus: "loading",
+      }),
+    ).toEqual({ status: "error", nextCursor: null });
   });
 });
