@@ -8,8 +8,11 @@ vi.mock("react-native", () => ({
 import {
   compositeIdForPushEvent,
   isHttpUrl,
+  isSelfUrl,
+  linkDestinationLabel,
   linkifyBody,
   openBodyLink,
+  openExternalLink,
   openTopLevelDestination,
 } from "./inbox-body";
 
@@ -59,31 +62,92 @@ describe("linkifyBody", () => {
   });
 });
 
-describe("openBodyLink", () => {
-  it("opens http(s) links directly after revalidation", async () => {
+describe("openExternalLink", () => {
+  const sshuvPrefix = "https://app.example.test/conversation/v1/";
+  const sshuvUrl = `${sshuvPrefix}synthetic_reference_1234567890`;
+
+  it("opens http(s) links directly when confirmHttp is unset", async () => {
     const openUrl = vi.fn(async () => undefined);
     const confirm = vi.fn(async () => true);
-    expect(await openBodyLink("https://example.com/x", { openUrl, confirm })).toBe(true);
+    expect(await openExternalLink("https://example.com/x", { openUrl, confirm })).toBe(true);
     expect(openUrl).toHaveBeenCalledWith("https://example.com/x");
     expect(confirm).not.toHaveBeenCalled();
   });
 
-  it("rejects non-http(s) schemes even if a user would confirm", async () => {
+  it("confirms http(s) links when confirmHttp is enabled", async () => {
     const openUrl = vi.fn(async () => undefined);
-    const denied = vi.fn(async () => false);
-    expect(await openBodyLink("example-app://x", { openUrl, confirm: denied })).toBe(false);
+    const deny = vi.fn(async () => false);
+    expect(
+      await openExternalLink(
+        "https://example.com/x",
+        { openUrl, confirm: deny },
+        { confirmHttp: true },
+      ),
+    ).toBe(false);
+    expect(deny).toHaveBeenCalledWith("https://example.com/x", "example.com");
     expect(openUrl).not.toHaveBeenCalled();
 
-    const approved = vi.fn(async () => true);
-    expect(await openBodyLink("example-app://x", { openUrl, confirm: approved })).toBe(false);
-    expect(openUrl).not.toHaveBeenCalled();
-    expect(approved).not.toHaveBeenCalled();
+    const approve = vi.fn(async () => true);
+    expect(
+      await openExternalLink(
+        "https://example.com/x",
+        { openUrl, confirm: approve },
+        { confirmHttp: true },
+      ),
+    ).toBe(true);
+    expect(openUrl).toHaveBeenCalledWith("https://example.com/x");
   });
 
-  it("blocks dangerous schemes at tap time even if stored content mutated", async () => {
+  it("exempts configured SSHuv destinations from Open Link confirmation", async () => {
+    const openUrl = vi.fn(async () => undefined);
+    const confirm = vi.fn(async () => false);
+    expect(
+      await openExternalLink(
+        sshuvUrl,
+        { openUrl, confirm },
+        { confirmHttp: true, sshuvLinkPrefix: sshuvPrefix },
+      ),
+    ).toBe(true);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(openUrl).toHaveBeenCalledWith(sshuvUrl);
+
+    // Non-SSHuv URLs on another host or invalid paths still confirm.
+    expect(
+      await openExternalLink(
+        `${sshuvUrl}?extra=1`,
+        { openUrl, confirm },
+        { confirmHttp: true, sshuvLinkPrefix: sshuvPrefix },
+      ),
+    ).toBe(false);
+    expect(confirm).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops links back into SHark or the Expo dev launcher without asking", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const openUrl = vi.fn(async () => undefined);
     const confirm = vi.fn(async () => true);
     for (const url of [
+      "shark://web/app_12345678",
+      "hark://join/abc",
+      "dev.shuv.shark://x",
+      "exp+shark://expo-development-client/?url=http://10.0.0.1:8081",
+      "exp://10.0.0.1:8081",
+      "exps://example.com",
+      "https://expo-development-client/?url=x",
+    ]) {
+      expect(isSelfUrl(url), url).toBe(true);
+      expect(await openExternalLink(url, { openUrl, confirm }), url).toBe(false);
+    }
+    expect(openUrl).not.toHaveBeenCalled();
+    expect(confirm).not.toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it("rejects non-http(s) and dangerous schemes at tap time", async () => {
+    const openUrl = vi.fn(async () => undefined);
+    const confirm = vi.fn(async () => true);
+    for (const url of [
+      "example-app://x",
       "javascript:alert(1)",
       "file:///etc/passwd",
       "data:text/html,x",
@@ -92,21 +156,21 @@ describe("openBodyLink", () => {
       "not a url",
     ]) {
       expect(await openBodyLink(url, { openUrl, confirm }), url).toBe(false);
+      expect(await openTopLevelDestination(url, { openUrl, confirm }), url).toBe(false);
     }
     expect(openUrl).not.toHaveBeenCalled();
     expect(confirm).not.toHaveBeenCalled();
   });
 });
 
-describe("openTopLevelDestination", () => {
-  it("opens only validated web destinations", async () => {
-    const openUrl = vi.fn(async () => undefined);
-    expect(await openTopLevelDestination("https://example.com/open", { openUrl })).toBe(true);
-    expect(openUrl).toHaveBeenCalledWith("https://example.com/open");
-    expect(await openTopLevelDestination("shortcuts://run-shortcut?name=X", { openUrl })).toBe(
-      false,
+describe("linkDestinationLabel", () => {
+  it("uses the host for web links and scheme plus host otherwise", () => {
+    expect(linkDestinationLabel("https://ci.example.com:8443/builds/1")).toBe(
+      "ci.example.com:8443",
     );
-    expect(await openTopLevelDestination("javascript:alert(1)", { openUrl })).toBe(false);
+    expect(linkDestinationLabel("example-app://incidents/42")).toBe("example-app://incidents");
+    expect(linkDestinationLabel("mailto:me@example.com")).toBe("mailto:");
+    expect(linkDestinationLabel("nope")).toBeNull();
   });
 });
 

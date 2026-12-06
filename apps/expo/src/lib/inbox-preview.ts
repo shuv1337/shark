@@ -12,6 +12,16 @@ import type {
 } from "@hark/contracts";
 import * as Device from "expo-device";
 
+export {
+  PREVIEW_AVATAR_URL,
+  previewActive,
+  previewActivity,
+  previewNotificationDetail,
+  previewNotifications,
+  previewPending,
+  previewProjects,
+} from "./project-preview";
+
 export const isSimulatorPreview = typeof __DEV__ !== "undefined" && __DEV__ && !Device.isDevice;
 
 const now = Date.now();

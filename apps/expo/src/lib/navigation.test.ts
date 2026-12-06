@@ -40,6 +40,7 @@ import {
   goTo,
   linkWhileRunning,
   normalizeSystemPath,
+  SHEET_ROUTES,
   setCurrentPath,
   setNavigationRef,
   type TabLink,
@@ -64,6 +65,24 @@ const URL_TABLE: Array<{
     initialPath: "/inbox",
     runningPath: "/inbox",
     tabLink: { tab: "(inbox)" },
+  },
+  {
+    path: "/history",
+    initialPath: "/history",
+    runningPath: "/history",
+    tabLink: { tab: "(inbox)", screen: { name: "history", params: {} } },
+  },
+  {
+    path: "/activity",
+    initialPath: "/activity",
+    runningPath: "/activity",
+    tabLink: { tab: "(inbox)", screen: { name: "activity", params: {} } },
+  },
+  {
+    path: "/reply/req_1",
+    initialPath: "/reply/req_1",
+    runningPath: "/reply/req_1",
+    tabLink: null,
   },
   {
     path: "/inbox-detail?id=ibox%3Aevent%3A1",
@@ -168,6 +187,10 @@ function withScheme(scheme: "shark" | "hark", path: string): string {
 }
 
 describe("navigation URL table", () => {
+  it("treats reply/[id] as a root sheet route", () => {
+    expect(SHEET_ROUTES.has("reply/[id]")).toBe(true);
+  });
+
   it.each(URL_TABLE)(
     "routes $path consistently across bare, shark://, and hark:// forms",
     ({ path, initialPath, runningPath, tabLink }) => {

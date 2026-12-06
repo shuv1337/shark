@@ -1,5 +1,6 @@
 import { tapDestinationUrlSchema } from "@hark/contracts";
 import { Alert, Linking } from "react-native";
+import { parseSshuvDestination } from "./sshuv-destination";
 
 /**
  * Plaintext body rendering for notification detail. The body is split into
@@ -46,14 +47,59 @@ export function isHttpUrl(value: string): boolean {
   }
 }
 
-export interface OpenBodyLinkRuntime {
-  openUrl: (url: string) => Promise<unknown>;
-  confirm: (url: string) => Promise<boolean>;
+/**
+ * Schemes that re-enter SHark itself (or the Expo dev launcher). A tap URL or
+ * web page must never drive the app's own routes or point a dev build at a
+ * remote bundle, so these are dropped outright.
+ */
+const SELF_SCHEMES = new Set([
+  "shark:",
+  "hark:",
+  "dev.shuv.shark:",
+  "exp+shark:",
+  "exp+hark:",
+  "exp:",
+  "exps:",
+]);
+const DEV_LAUNCHER_HOST = "expo-development-client";
+
+/** True for URLs that point back into SHark or at the Expo dev launcher. */
+export function isSelfUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return (
+      SELF_SCHEMES.has(url.protocol.toLowerCase()) ||
+      url.hostname.toLowerCase() === DEV_LAUNCHER_HOST
+    );
+  } catch {
+    return false;
+  }
 }
 
-async function confirmWithAlert(url: string): Promise<boolean> {
+/**
+ * Short, human-readable destination: the host for http(s), otherwise the
+ * scheme plus host (e.g. `shortcuts://run-shortcut`). Null when unparseable.
+ */
+export function linkDestinationLabel(value: string): string | null {
+  try {
+    const url = new URL(value);
+    if (url.protocol === "http:" || url.protocol === "https:") return url.host;
+    return url.host ? `${url.protocol}//${url.host}` : url.protocol;
+  } catch {
+    return null;
+  }
+}
+
+export interface OpenBodyLinkRuntime {
+  openUrl: (url: string) => Promise<unknown>;
+  /** Asks before leaving SHark; `label` is the destination host or scheme. */
+  confirm?: (url: string, label: string) => Promise<boolean>;
+}
+
+async function confirmWithAlert(url: string, label: string): Promise<boolean> {
+  const web = isHttpUrl(url);
   return new Promise((resolve) => {
-    Alert.alert("Open in another app?", url, [
+    Alert.alert(web ? "Open Link?" : "Open in Another App?", web ? label : url, [
       { text: "Cancel", style: "cancel", onPress: () => resolve(false) },
       { text: "Open", onPress: () => resolve(true) },
     ]);
@@ -65,38 +111,66 @@ const defaultRuntime: OpenBodyLinkRuntime = {
   confirm: confirmWithAlert,
 };
 
+export interface OpenExternalLinkOptions {
+  /** Prompt before opening http(s) links too (SSHuv destinations stay exempt). */
+  confirmHttp?: boolean;
+  /** Override operator-configured SSHuv prefix (defaults to EXPO_PUBLIC_SSHUV_LINK_PREFIX). */
+  sshuvLinkPrefix?: string;
+}
+
 /**
- * Opens a link found inside body text. The URL is revalidated at tap time;
- * dangerous schemes stay blocked, http(s) opens directly, and any other
- * scheme (custom app links) requires an explicit user confirmation.
+ * The one policy for every link that leaves SHark (body links, the "Open Link"
+ * button, and web-app navigations). The URL is revalidated at tap time;
+ * dangerous schemes stay blocked, links back into SHark are dropped, configured
+ * SSHuv handoff destinations are exempt from confirmation, http(s) confirms
+ * when `confirmHttp` is set, and any other scheme requires confirmation.
  */
-export async function openBodyLink(
+export async function openExternalLink(
   url: string,
   runtime: OpenBodyLinkRuntime = defaultRuntime,
+  options: OpenExternalLinkOptions = {},
 ): Promise<boolean> {
   const validated = tapDestinationUrlSchema.safeParse(url);
   if (!validated.success) return false;
-  if (!isHttpUrl(validated.data)) {
-    const approved = await runtime.confirm(validated.data);
+  const label = linkDestinationLabel(validated.data);
+  if (!label) return false;
+  if (isSelfUrl(validated.data)) {
+    console.warn(`SHark ignored a link back into the app (${label})`);
+    return false;
+  }
+  const sshuvPrefix =
+    options.sshuvLinkPrefix !== undefined
+      ? options.sshuvLinkPrefix
+      : process.env.EXPO_PUBLIC_SSHUV_LINK_PREFIX;
+  const isSshuv = Boolean(parseSshuvDestination(validated.data, sshuvPrefix));
+  if (!isSshuv && (options.confirmHttp || !isHttpUrl(validated.data))) {
+    const confirm = runtime.confirm ?? confirmWithAlert;
+    const approved = await confirm(validated.data, label);
     if (!approved) return false;
   }
   await runtime.openUrl(validated.data).catch(() => {});
   return true;
 }
 
-/**
- * Opens the notification's own top-level destination. It went through
- * ingestion validation, is revalidated here, and opens on explicit tap with
- * the same rules as a push tap (custom schemes included, no confirmation).
- */
-export async function openTopLevelDestination(
+/** Opens a link found inside body text. */
+export function openBodyLink(
   url: string,
-  runtime: Pick<OpenBodyLinkRuntime, "openUrl"> = defaultRuntime,
+  runtime: OpenBodyLinkRuntime = defaultRuntime,
+  options?: OpenExternalLinkOptions,
 ): Promise<boolean> {
-  const validated = tapDestinationUrlSchema.safeParse(url);
-  if (!validated.success) return false;
-  await runtime.openUrl(validated.data).catch(() => {});
-  return true;
+  return openExternalLink(url, runtime, options);
+}
+
+/**
+ * Opens the notification's own top-level destination ("Open Link" button) with
+ * the same rules as body links.
+ */
+export function openTopLevelDestination(
+  url: string,
+  runtime: OpenBodyLinkRuntime = defaultRuntime,
+  options?: OpenExternalLinkOptions,
+): Promise<boolean> {
+  return openExternalLink(url, runtime, options);
 }
 
 /**

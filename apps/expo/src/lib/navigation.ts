@@ -67,6 +67,7 @@ export const SHEET_ROUTES: ReadonlySet<string> = new Set([
   "apps/[id]",
   "pages/[id]",
   "join/[code]",
+  "reply/[id]",
   "settings",
 ]);
 
@@ -209,6 +210,10 @@ export function tabLinkOf(path: string): TabLink | null {
     case "inbox":
     case "projects":
       return second ? null : root("(inbox)");
+    case "history":
+      return second ? null : { tab: "(inbox)", screen: screen("history") };
+    case "activity":
+      return second ? null : { tab: "(inbox)", screen: screen("activity") };
     case "inbox-detail":
       return second ? null : { tab: "(inbox)", screen: screen("inbox-detail") };
     case "notification-detail":

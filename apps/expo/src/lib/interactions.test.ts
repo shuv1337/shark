@@ -11,6 +11,7 @@ const state = vi.hoisted(() => ({
   isDevice: true,
   store: new Map<string, string>(),
   storeReadError: undefined as Error | undefined,
+  storeReadErrorForKey: undefined as ((key: string) => Error | undefined) | undefined,
   submissions: [] as Array<{ id: string; input: Record<string, unknown> }>,
   pageAcks: [] as Array<{ id: string; responseToken?: string }>,
   pageAckError: undefined as unknown,
@@ -27,7 +28,8 @@ vi.mock("expo-device", () => ({
 
 vi.mock("expo-secure-store", () => ({
   getItemAsync: async (key: string) => {
-    if (state.storeReadError) throw state.storeReadError;
+    const keyError = state.storeReadErrorForKey?.(key) ?? state.storeReadError;
+    if (keyError) throw keyError;
     return state.store.get(key) ?? null;
   },
   setItemAsync: async (key: string, value: string) => {
@@ -96,8 +98,15 @@ import {
   flushInteractionResponses,
   flushPageAcknowledgements,
   handleNotificationResponse,
+  leaveAnswerToQueue,
+  onQueuedResponseDone,
   registerInteractionCategories,
+  removeQueuedAnswer,
+  saveAnswerBeforeSending,
   setNotificationNavigation,
+  submitInteractionResponse,
+  submitPageAcknowledgement,
+  visitQueuedAnswers,
 } from "./interactions";
 import {
   createNotificationTapGate,
@@ -144,6 +153,7 @@ afterEach(async () => {
   state.cookie = "session";
   state.isDevice = true;
   state.storeReadError = undefined;
+  state.storeReadErrorForKey = undefined;
   state.categories.length = 0;
   state.badgeCounts.length = 0;
   state.submit = undefined;
@@ -392,6 +402,178 @@ describe("interaction response queue", () => {
     state.storeReadError = new Error("Keychain locked");
     await expect(flushInteractionResponses()).rejects.toThrow("Keychain locked");
     expect(state.submissions).toHaveLength(0);
+  });
+
+  it("rejects flush and preserves existing entries when ONLY the queue key fails to read (#180)", async () => {
+    const existing = JSON.stringify([
+      { interactionId: "int_existing", input: { action: "approve", actionDigest: DIGEST } },
+    ]);
+    state.store.set(DEVICE_ID_KEY, "dev_1");
+    state.store.set(QUEUE_KEY, existing);
+    state.isDevice = true;
+    state.storeReadErrorForKey = (key) =>
+      key === QUEUE_KEY ? new Error("Queue key unreadable") : undefined;
+
+    await expect(flushInteractionResponses()).rejects.toThrow("Queue key unreadable");
+    expect(state.submissions).toHaveLength(0);
+
+    await expect(
+      submitInteractionResponse("int_new", { action: "deny", actionDigest: DIGEST }),
+    ).rejects.toThrow("Queue key unreadable");
+    expect(state.store.get(QUEUE_KEY)).toBe(existing);
+
+    await expect(
+      saveAnswerBeforeSending("int_new", { action: "yes", actionDigest: DIGEST }),
+    ).rejects.toThrow("Queue key unreadable");
+    expect(state.store.get(QUEUE_KEY)).toBe(existing);
+
+    const visited = vi.fn();
+    await expect(visitQueuedAnswers(visited)).rejects.toThrow("Queue key unreadable");
+    expect(visited).not.toHaveBeenCalled();
+
+    // Once storage recovers, the preserved entry flushes cleanly.
+    state.storeReadErrorForKey = undefined;
+    await flushInteractionResponses();
+    expect(state.submissions.map(({ id }) => id)).toEqual(["int_existing"]);
+    expect(state.store.has(QUEUE_KEY)).toBe(false);
+  });
+
+  it("treats missing or malformed queue JSON as empty without failing", async () => {
+    state.store.set(DEVICE_ID_KEY, "dev_1");
+    state.store.set(QUEUE_KEY, "{not-valid-json");
+    await expect(flushInteractionResponses()).resolves.toBeUndefined();
+    expect(state.submissions).toHaveLength(0);
+
+    state.store.set(QUEUE_KEY, JSON.stringify({ not: "an-array" }));
+    const seen: unknown[] = [];
+    await visitQueuedAnswers((answers) => seen.push(...answers));
+    expect(seen).toEqual([]);
+  });
+
+  it("saves answers before sending, shields them from concurrent flushes, and hands off via leaveAnswerToQueue", async () => {
+    state.store.set(DEVICE_ID_KEY, "dev_1");
+    const verdicts: Array<{ id: string; delivered: boolean }> = [];
+    const unsubscribe = onQueuedResponseDone((id, delivered) => verdicts.push({ id, delivered }));
+
+    try {
+      await saveAnswerBeforeSending("int_direct", { action: "approve", actionDigest: DIGEST });
+      expect(JSON.parse(state.store.get(QUEUE_KEY) ?? "[]")).toEqual([
+        { interactionId: "int_direct", input: { action: "approve", actionDigest: DIGEST } },
+      ]);
+
+      // Replacing an earlier answer for the same request keeps only the latest one.
+      await saveAnswerBeforeSending("int_direct", { action: "deny", actionDigest: DIGEST });
+      expect(JSON.parse(state.store.get(QUEUE_KEY) ?? "[]")).toEqual([
+        { interactionId: "int_direct", input: { action: "deny", actionDigest: DIGEST } },
+      ]);
+
+      // While in-flight (`answering`), flush and visitQueuedAnswers both leave it alone.
+      await flushInteractionResponses();
+      expect(state.submissions).toHaveLength(0);
+      const visited: string[] = [];
+      await visitQueuedAnswers((answers) => {
+        for (const item of answers) visited.push(item.interactionId);
+      });
+      expect(visited).toEqual([]);
+
+      // Handing off to the retry queue flushes immediately and notifies listeners.
+      leaveAnswerToQueue("int_direct");
+      await vi.waitFor(() => expect(verdicts).toEqual([{ id: "int_direct", delivered: true }]));
+      expect(state.submissions).toEqual([
+        {
+          id: "int_direct",
+          input: { action: "deny", actionDigest: DIGEST, deviceId: "dev_1" },
+        },
+      ]);
+      expect(state.store.has(QUEUE_KEY)).toBe(false);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("skips a response removed while a flush pass is already in progress", async () => {
+    state.store.set(DEVICE_ID_KEY, "dev_1");
+    state.store.set(
+      QUEUE_KEY,
+      JSON.stringify([
+        { interactionId: "int_first", input: { action: "approve", actionDigest: DIGEST } },
+        { interactionId: "int_second", input: { action: "yes", actionDigest: DIGEST } },
+      ]),
+    );
+    let releaseFirst: (() => void) | undefined;
+    state.submit = (id) =>
+      id === "int_first"
+        ? new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          })
+        : Promise.resolve();
+
+    const flush = flushInteractionResponses();
+    await vi.waitFor(() => expect(state.submissions.map(({ id }) => id)).toEqual(["int_first"]));
+
+    // Direct attempt settles int_second before the flush loop gets to it.
+    await removeQueuedAnswer("int_second");
+    releaseFirst?.();
+    await flush;
+
+    expect(state.submissions.map(({ id }) => id)).toEqual(["int_first"]);
+    expect(state.store.has(QUEUE_KEY)).toBe(false);
+  });
+
+  it("notifies queued response listeners with delivered=false on terminal API refusals", async () => {
+    state.store.set(DEVICE_ID_KEY, "dev_1");
+    state.submit = async () => {
+      throw new (ApiError as unknown as new (status: number) => Error)(409);
+    };
+    const verdicts: Array<{ id: string; delivered: boolean }> = [];
+    const unsubscribe = onQueuedResponseDone((id, delivered) => verdicts.push({ id, delivered }));
+    try {
+      await submitInteractionResponse("int_taken", { action: "approve", actionDigest: DIGEST });
+      expect(verdicts).toEqual([{ id: "int_taken", delivered: false }]);
+      expect(state.store.has(QUEUE_KEY)).toBe(false);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("survives an app kill after saveAnswerBeforeSending and flushes in persisted order on relaunch", async () => {
+    state.store.set(DEVICE_ID_KEY, "dev_1");
+    await saveAnswerBeforeSending("int_kill_1", { action: "approve", actionDigest: DIGEST });
+    await saveAnswerBeforeSending("int_kill_2", {
+      action: "reply",
+      response: "Ship it",
+      actionDigest: DIGEST,
+    });
+    expect(state.submissions).toHaveLength(0);
+
+    // Simulate process death by reloading the module with fresh in-memory state
+    // while SecureStore keeps the persisted queue.
+    vi.resetModules();
+    const relaunched = await import("./interactions");
+    await relaunched.flushInteractionResponses();
+
+    expect(state.submissions.map(({ id, input }) => ({ id, action: input.action }))).toEqual([
+      { id: "int_kill_1", action: "approve" },
+      { id: "int_kill_2", action: "reply" },
+    ]);
+    expect(state.store.has(QUEUE_KEY)).toBe(false);
+  });
+
+  it("rejects page ack flush and submit when ONLY the page ack queue key fails to read (#180)", async () => {
+    const pageQueueKey = "hark.page.ackQueue.v1";
+    const existing = JSON.stringify([{ pageId: "page_existing", responseToken: "p".repeat(43) }]);
+    state.store.set(pageQueueKey, existing);
+    state.isDevice = true;
+    state.storeReadErrorForKey = (key) =>
+      key === pageQueueKey ? new Error("Page queue locked") : undefined;
+
+    await expect(flushPageAcknowledgements()).rejects.toThrow("Page queue locked");
+    expect(state.pageAcks).toHaveLength(0);
+
+    await expect(
+      submitPageAcknowledgement({ pageId: "page_new", responseToken: "q".repeat(43) }),
+    ).rejects.toThrow("Page queue locked");
+    expect(state.store.get(pageQueueKey)).toBe(existing);
   });
 });
 

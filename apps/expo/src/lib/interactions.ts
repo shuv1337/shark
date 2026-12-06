@@ -27,19 +27,32 @@ export const DEVICE_ID_KEY = "hark.device.serverId";
 const RETRY_QUEUE_KEY = "hark.interaction.responseQueue.v1";
 const MAX_QUEUED_RESPONSES = 20;
 
-type QueuedInput =
+export type InteractionActionInput =
   | { action: "approve" | "deny" | "yes" | "no"; actionDigest: string }
   | { action: "reply"; response: string; actionDigest: string };
 
 interface QueuedResponse {
   interactionId: string;
-  input: QueuedInput;
+  input: InteractionActionInput;
   responseToken?: string;
 }
 
 let queueMutation = Promise.resolve();
 let flushing: Promise<void> | null = null;
 let flushRequested = false;
+
+/**
+ * Answers given in the app whose own first attempt is still out: already in
+ * the queue (so they survive the app being closed or killed), but no flush
+ * sends them until that attempt settles or is given up on.
+ */
+const answering = new Set<string>();
+
+/**
+ * Responses taken out of the queue since the current flush pass read it: the
+ * pass skips them, so it never sends one that already settled.
+ */
+let removedSinceRead = new Set<string>();
 
 function withQueueLock<T>(operation: () => Promise<T>): Promise<T> {
   const result = queueMutation.then(operation, operation);
@@ -50,24 +63,31 @@ function withQueueLock<T>(operation: () => Promise<T>): Promise<T> {
   return result;
 }
 
+/**
+ * Reads the persisted interaction queue. Distinguishes storage read failures
+ * (which propagate from `readSecure` so callers never overwrite entries or
+ * falsely report a successful flush) from missing or malformed stored data
+ * (which return `[]`).
+ */
 async function readQueue(): Promise<QueuedResponse[]> {
+  const value = await readSecure(RETRY_QUEUE_KEY);
+  if (!value) return [];
+  let parsed: unknown;
   try {
-    const value = await SecureStore.getItemAsync(RETRY_QUEUE_KEY);
-    if (!value) return [];
-    const parsed = JSON.parse(value) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (item): item is QueuedResponse =>
-        typeof item === "object" &&
-        item !== null &&
-        typeof (item as QueuedResponse).interactionId === "string" &&
-        typeof (item as QueuedResponse).input === "object" &&
-        (item as QueuedResponse).input !== null &&
-        typeof (item as QueuedResponse).input.actionDigest === "string",
-    );
+    parsed = JSON.parse(value);
   } catch {
     return [];
   }
+  if (!Array.isArray(parsed)) return [];
+  return parsed.filter(
+    (item): item is QueuedResponse =>
+      typeof item === "object" &&
+      item !== null &&
+      typeof (item as QueuedResponse).interactionId === "string" &&
+      typeof (item as QueuedResponse).input === "object" &&
+      (item as QueuedResponse).input !== null &&
+      typeof (item as QueuedResponse).input.actionDigest === "string",
+  );
 }
 
 async function writeQueue(queue: QueuedResponse[]): Promise<void> {
@@ -100,11 +120,100 @@ async function submitOrQueue(response: QueuedResponse): Promise<void> {
   await flushInteractionResponses();
 }
 
-export async function submitInboxInteraction(
+export async function submitInteractionResponse(
   interactionId: string,
-  input: QueuedInput,
+  input: InteractionActionInput,
 ): Promise<void> {
   await submitOrQueue({ interactionId, input });
+}
+
+/** Compatibility alias used by the durable inbox detail screen. */
+export async function submitInboxInteraction(
+  interactionId: string,
+  input: InteractionActionInput,
+): Promise<void> {
+  await submitInteractionResponse(interactionId, input);
+}
+
+/**
+ * An answer given in the app, saved in the queue before it is sent so it
+ * survives the app being closed or killed while the request is out. It
+ * replaces any answer queued earlier for the same request. Flushes leave it
+ * alone until `leaveAnswerToQueue` or `removeQueuedAnswer`.
+ */
+export async function saveAnswerBeforeSending(
+  interactionId: string,
+  input: InteractionActionInput,
+): Promise<void> {
+  answering.add(interactionId);
+  try {
+    await withQueueLock(async () => {
+      const queue = await readQueue();
+      const rest = queue.filter((item) => item.interactionId !== interactionId);
+      await writeQueue([...rest, { interactionId, input }]);
+    });
+  } catch (error) {
+    answering.delete(interactionId);
+    throw error;
+  }
+}
+
+/**
+ * The app's own attempt got no response (no connection, or none in time): the
+ * saved answer is the queue's to send now (on launch, on return to the app,
+ * every 30 s), starting at once.
+ */
+export function leaveAnswerToQueue(interactionId: string): void {
+  answering.delete(interactionId);
+  flushRequested = true;
+  void flushInteractionResponses().catch(() => {});
+}
+
+/**
+ * The server settled the answer (took it, or refused it and the person was
+ * told): it leaves the queue, and a flush pass that read it before is told to
+ * skip it.
+ */
+export async function removeQueuedAnswer(interactionId: string): Promise<void> {
+  try {
+    await withQueueLock(async () => {
+      const queue = await readQueue();
+      const rest = queue.filter((item) => item.interactionId !== interactionId);
+      if (rest.length !== queue.length) await writeQueue(rest);
+      removedSinceRead.add(interactionId);
+    });
+  } finally {
+    answering.delete(interactionId);
+  }
+}
+
+/**
+ * Calls `visit` with the answers waiting in the queue (not the ones the app is
+ * still sending itself), inside the queue's lock: anything `visit` marks
+ * happens before the queue can deliver one and report it.
+ */
+export async function visitQueuedAnswers(
+  visit: (answers: readonly { interactionId: string; input: InteractionActionInput }[]) => void,
+): Promise<void> {
+  await withQueueLock(async () => {
+    const queue = await readQueue();
+    visit(queue.filter((item) => !answering.has(item.interactionId)));
+  });
+}
+
+/**
+ * In memory only: the queue's verdict on each response it finishes, the server
+ * took it (`delivered`) or refused it for good (400/404/409), so the Inbox can
+ * show what happened to an answer it queued.
+ */
+type QueuedResponseListener = (interactionId: string, delivered: boolean) => void;
+const queuedResponseListeners = new Set<QueuedResponseListener>();
+
+export function onQueuedResponseDone(listener: QueuedResponseListener): () => void {
+  queuedResponseListeners.add(listener);
+  return () => {
+    queuedResponseListeners.delete(listener);
+  };
 }
 
 export async function flushInteractionResponses(): Promise<void> {
@@ -117,13 +226,21 @@ export async function flushInteractionResponses(): Promise<void> {
       flushRequested = false;
       const deviceId = await readSecure(DEVICE_ID_KEY);
       if (!deviceId) return;
-      const queue = await withQueueLock(readQueue);
+      const queue = await withQueueLock(() => {
+        removedSinceRead = new Set();
+        return readQueue();
+      });
       if (queue.length === 0) {
         if (flushRequested) continue;
         return;
       }
       const completed = new Set<string>();
+      const delivered = new Set<string>();
+      let failedTransiently = false;
       for (const response of queue) {
+        // The app's own attempt is still out, or the answer already settled.
+        if (answering.has(response.interactionId)) continue;
+        if (removedSinceRead.has(response.interactionId)) continue;
         try {
           if (response.responseToken) {
             await api.respondToInteractionWithToken(response.interactionId, {
@@ -137,20 +254,24 @@ export async function flushInteractionResponses(): Promise<void> {
             await api.respondToInteraction(response.interactionId, input);
           }
           completed.add(response.interactionId);
+          delivered.add(response.interactionId);
         } catch (error) {
           if (isTerminalApiError(error)) completed.add(response.interactionId);
+          else failedTransiently = true;
         }
       }
-      if (completed.size === 0) return;
+      if (completed.size === 0) {
+        if (flushRequested && !failedTransiently) continue;
+        return;
+      }
       await withQueueLock(async () => {
         const current = await readQueue();
         await writeQueue(current.filter((response) => !completed.has(response.interactionId)));
       });
-      if (getCookie()) {
-        void api
-          .listInbox("needs_action", null, 1)
-          .then((summary) => Notifications.setBadgeCountAsync(summary.unresolvedCount))
-          .catch(() => {});
+      for (const interactionId of completed) {
+        for (const listener of queuedResponseListeners) {
+          listener(interactionId, delivered.has(interactionId));
+        }
       }
       // Continue immediately so work enqueued during this pass cannot be stranded.
     }
@@ -165,6 +286,8 @@ export async function flushInteractionResponses(): Promise<void> {
 
 export async function clearInteractionResponses(): Promise<void> {
   await withQueueLock(async () => {
+    answering.clear();
+    removedSinceRead.clear();
     await SecureStore.deleteItemAsync(RETRY_QUEUE_KEY);
     await SecureStore.deleteItemAsync(PAGE_ACK_QUEUE_KEY);
   });
@@ -179,21 +302,26 @@ interface QueuedPageAck {
   responseToken?: string;
 }
 
+/**
+ * Reads the persisted page acknowledgement queue. Propagates storage read
+ * failures while treating missing or malformed stored data as empty.
+ */
 async function readPageAckQueue(): Promise<QueuedPageAck[]> {
+  const value = await readSecure(PAGE_ACK_QUEUE_KEY);
+  if (!value) return [];
+  let parsed: unknown;
   try {
-    const value = await SecureStore.getItemAsync(PAGE_ACK_QUEUE_KEY);
-    if (!value) return [];
-    const parsed = JSON.parse(value) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (item): item is QueuedPageAck =>
-        typeof item === "object" &&
-        item !== null &&
-        typeof (item as QueuedPageAck).pageId === "string",
-    );
+    parsed = JSON.parse(value);
   } catch {
     return [];
   }
+  if (!Array.isArray(parsed)) return [];
+  return parsed.filter(
+    (item): item is QueuedPageAck =>
+      typeof item === "object" &&
+      item !== null &&
+      typeof (item as QueuedPageAck).pageId === "string",
+  );
 }
 
 async function writePageAckQueue(queue: QueuedPageAck[]): Promise<void> {
@@ -419,7 +547,7 @@ export async function handleNotificationResponse(
   }
   if (!data?.interactionId || !data.actionDigest) return;
 
-  let input: QueuedInput | undefined;
+  let input: InteractionActionInput | undefined;
   if (response.actionIdentifier === HARK_APPROVE_ACTION_ID) {
     input = { action: "approve", actionDigest: data.actionDigest };
   } else if (response.actionIdentifier === HARK_DENY_ACTION_ID) {

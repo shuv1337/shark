@@ -9,9 +9,10 @@ import { Stack, ThemeProvider, usePathname, useRootNavigationState } from "expo-
 import * as SecureStore from "expo-secure-store";
 import * as SplashScreen from "expo-splash-screen";
 import { useEffect, useRef } from "react";
-import { AppState, useColorScheme } from "react-native";
+import { AppState, Platform, Settings, useColorScheme } from "react-native";
 import { setDirectoryUser } from "../src/lib/app-directory";
 import { useSession } from "../src/lib/auth";
+import { setHourCycle } from "../src/lib/dates";
 import { readSecure } from "../src/lib/device-storage";
 import { inboxIdFromNotificationData } from "../src/lib/inbox";
 import { isSimulatorPreview } from "../src/lib/inbox-preview";
@@ -43,6 +44,7 @@ import {
 } from "../src/lib/notification-withdrawals";
 import { PENDING_JOIN_CODE_KEY } from "../src/lib/teams";
 import { webAppFromNotificationData } from "../src/lib/web-apps";
+import { useLargeText } from "../src/ui/list";
 import {
   colors,
   navigationThemeForScheme,
@@ -51,6 +53,16 @@ import {
 } from "../src/ui/tokens";
 
 void SplashScreen.preventAutoHideAsync();
+
+if (Platform.OS === "ios") {
+  setHourCycle(
+    Settings.get("AppleICUForce24HourTime")
+      ? "h23"
+      : Settings.get("AppleICUForce12HourTime")
+        ? "h12"
+        : undefined,
+  );
+}
 
 setNotificationNavigation({ open: goTo });
 
@@ -85,6 +97,7 @@ export default function RootLayout() {
   sessionRef.current = session;
   const pathname = usePathname();
   const colorScheme = useColorScheme();
+  const largeText = useLargeText();
 
   const openNotificationDestination = useRef<(destination: Destination) => void>((destination) => {
     const path = destinationPath(destination);
@@ -204,6 +217,15 @@ export default function RootLayout() {
         <Stack.Screen name="apps/[id]" options={sheetOptions} />
         <Stack.Screen name="pages/[id]" options={{ ...sheetOptions, presentation: "pageSheet" }} />
         <Stack.Screen name="join/[code]" options={sheetOptions} />
+        <Stack.Screen
+          name="reply/[id]"
+          options={{
+            ...sheetOptions,
+            sheetAllowedDetents: [0.5, 1],
+            sheetInitialDetentIndex: largeText ? 1 : 0,
+            sheetGrabberVisible: true,
+          }}
+        />
         <Stack.Screen
           name="settings"
           options={{ presentation: "formSheet", sheetAllowedDetents: [1], headerShown: false }}
