@@ -23,13 +23,16 @@ import { formatTimeUntil } from "./dates";
 
 /**
  * A structured resource 404 from a server that supports the route (either a
- * machine-readable `code` or a JSON `{ error: "..." }` body such as
- * `{ error: "Team not found" }`).
+ * machine-readable `code` or a specific JSON `{ error: "..." }` message such
+ * as `{ error: "Team not found" }`). A generic `{ error: "Not found" }`
+ * without a code is SHark's unknown-`/api` route response, so it is treated
+ * as an unsupported route instead.
  */
 export function isResourceNotFound(error: unknown): boolean {
   if (!(error instanceof ApiError) || error.status !== 404) return false;
   if (error.code !== undefined) return true;
-  return typeof error.body?.error === "string" && error.body.error.length > 0;
+  const message = typeof error.body?.error === "string" ? error.body.error.trim() : "";
+  return message.length > 0 && !/^not found$/i.test(message);
 }
 
 /** A bare 404 without a server code or JSON error body: the server predates teams / on-call. */
@@ -243,6 +246,21 @@ export function mergeMonotonicPage(
   if (incomingTs > currentTs) return incoming;
 
   if (incoming.repeatCount < current.repeatCount) return current;
+  return incoming;
+}
+
+/**
+ * Merges a full `GET /api/pages/:id` snapshot into the Page sheet's current
+ * state: never regresses `status` (`triggered < acknowledged < resolved`),
+ * while accepting the server's authoritative fields (including a lower
+ * `escalationStep`) when `status` is the same or newer.
+ */
+export function mergeLoadedPage(
+  current: OncallPageDto | null,
+  incoming: OncallPageDto,
+): OncallPageDto {
+  if (!current || current.id !== incoming.id) return incoming;
+  if (PAGE_STATUS_RANK[incoming.status] < PAGE_STATUS_RANK[current.status]) return current;
   return incoming;
 }
 

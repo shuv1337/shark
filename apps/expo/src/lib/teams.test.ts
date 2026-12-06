@@ -12,6 +12,7 @@ import {
   isResourceNotFound,
   isUnsupportedRoute,
   joinCodeFromUrl,
+  mergeLoadedPage,
   mergeMonotonicPage,
   type OncallLoadSnapshot,
   oncallGroupAccessibilityLabel,
@@ -76,7 +77,7 @@ describe("seats", () => {
 });
 
 describe("api error classification", () => {
-  it("distinguishes bare route 404 (unsupported) from resource 404s like { error: 'Team not found' } (item 5)", () => {
+  it("distinguishes bare and generic 404 {error:'Not found'} (unsupported) from specific resource 404s like {error:'Team not found'}", () => {
     expect(isUnsupportedRoute(new ApiError("x", 404))).toBe(true);
     expect(isResourceNotFound(new ApiError("x", 404))).toBe(false);
 
@@ -84,9 +85,22 @@ describe("api error classification", () => {
     expect(isUnsupportedRoute(bareRoute404)).toBe(true);
     expect(isResourceNotFound(bareRoute404)).toBe(false);
 
+    // SHark's unknown /api route response: 404 { error: "Not found" } without a code.
+    const genericApi404 = apiErrorFromBody(404, { error: "Not found" });
+    expect(isUnsupportedRoute(genericApi404)).toBe(true);
+    expect(isResourceNotFound(genericApi404)).toBe(false);
+
     const teamNotFound = apiErrorFromBody(404, { error: "Team not found" });
     expect(isUnsupportedRoute(teamNotFound)).toBe(false);
     expect(isResourceNotFound(teamNotFound)).toBe(true);
+
+    const pageNotFound = apiErrorFromBody(404, { error: "Page not found" });
+    expect(isUnsupportedRoute(pageNotFound)).toBe(false);
+    expect(isResourceNotFound(pageNotFound)).toBe(true);
+
+    const groupNotFound = apiErrorFromBody(404, { error: "On-call group not found" });
+    expect(isUnsupportedRoute(groupNotFound)).toBe(false);
+    expect(isResourceNotFound(groupNotFound)).toBe(true);
 
     const codedNotFound = new ApiError("x", 404, "not_found");
     expect(isUnsupportedRoute(codedNotFound)).toBe(false);
@@ -477,18 +491,59 @@ describe("page pushes", () => {
     expect(missingTeam.teamPages).toBeNull();
     expect(missingTeam.personalState).toBe("ok");
 
-    // 4. Bare route 404 -> unsupported (NOT teamMissing).
-    const unsupportedServer = reduceOncallLoad(emptySnapshot, {
-      teamId: "team_1",
-      meOutcome: classifyOncallEndpointError(apiErrorFromBody(404, null), () => false),
-      teamOutcome: classifyOncallEndpointError(apiErrorFromBody(404, null), () => false),
-      groupsOutcome: classifyOncallEndpointError(apiErrorFromBody(404, null), () => false),
-      teamPagesOutcome: classifyOncallEndpointError(apiErrorFromBody(404, null), () => false),
-    });
-    expect(unsupportedServer.teamMissing).toBe(false);
-    expect(unsupportedServer.personalState).toBe("unsupported");
-    expect(unsupportedServer.groupsState).toBe("unsupported");
-    expect(unsupportedServer.teamPagesState).toBe("unsupported");
+    // 4. Bare route 404 and SHark's generic 404 { error: "Not found" } -> unsupported (NOT teamMissing).
+    for (const err of [
+      apiErrorFromBody(404, null),
+      apiErrorFromBody(404, { error: "Not found" }),
+    ]) {
+      const unsupportedServer = reduceOncallLoad(emptySnapshot, {
+        teamId: "team_1",
+        meOutcome: classifyOncallEndpointError(err, () => false),
+        teamOutcome: classifyOncallEndpointError(err, () => false),
+        groupsOutcome: classifyOncallEndpointError(err, () => false),
+        teamPagesOutcome: classifyOncallEndpointError(err, () => false),
+      });
+      expect(unsupportedServer.teamMissing).toBe(false);
+      expect(unsupportedServer.personalState).toBe("unsupported");
+      expect(unsupportedServer.groupsState).toBe("unsupported");
+      expect(unsupportedServer.teamPagesState).toBe("unsupported");
+    }
+  });
+
+  it("merges full GET loads via mergeLoadedPage: same-status lower escalationStep replaces, older status never regresses", () => {
+    const triggeredStep2 = {
+      id: "page_1",
+      status: "triggered",
+      escalationStep: 2,
+      repeatCount: 0,
+      acknowledgedAt: null,
+      resolvedAt: null,
+      createdAt: "2026-12-01T00:00:00.000Z",
+    } as OncallPageDto;
+    const triggeredStep1 = { ...triggeredStep2, escalationStep: 1 } as OncallPageDto;
+    const ackedStep2 = {
+      ...triggeredStep2,
+      status: "acknowledged",
+      acknowledgedAt: "2026-12-01T00:02:00.000Z",
+    } as OncallPageDto;
+    const ackedStep0 = { ...ackedStep2, escalationStep: 0 } as OncallPageDto;
+    const resolvedStep0 = {
+      ...ackedStep0,
+      status: "resolved",
+      resolvedAt: "2026-12-01T00:04:00.000Z",
+    } as OncallPageDto;
+
+    // Same-status GET with lower escalationStep replaces the sheet's page.
+    expect(mergeLoadedPage(triggeredStep2, triggeredStep1)).toBe(triggeredStep1);
+    expect(mergeLoadedPage(ackedStep2, ackedStep0)).toBe(ackedStep0);
+
+    // GET with older status never regresses.
+    expect(mergeLoadedPage(ackedStep2, triggeredStep2)).toBe(ackedStep2);
+    expect(mergeLoadedPage(resolvedStep0, ackedStep2)).toBe(resolvedStep0);
+
+    // GET with newer status advances.
+    expect(mergeLoadedPage(triggeredStep2, ackedStep0)).toBe(ackedStep0);
+    expect(mergeLoadedPage(ackedStep2, resolvedStep0)).toBe(resolvedStep0);
   });
 
   it("merges pages monotonically by status rank, escalation step, and timestamp (item 2)", () => {

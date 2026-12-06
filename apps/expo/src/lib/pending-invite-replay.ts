@@ -46,47 +46,50 @@ export function createPendingInviteReplayer(
   const isScopeActive = (generation: number) =>
     deps.isSignedInReady() && deps.getGeneration() === generation;
 
-  return {
-    async replayIfReady(): Promise<boolean> {
-      if (!deps.isSignedInReady()) return false;
-      const generation = deps.getGeneration();
-      if (inFlight || completedGeneration === generation) {
-        return false;
-      }
-      if (failureState.generation !== generation) {
-        failureState = { generation, count: 0 };
-      }
-      if (failureState.count >= maxAttempts) {
-        return false;
-      }
+  const replayIfReady = async (): Promise<boolean> => {
+    if (!deps.isSignedInReady()) return false;
+    const generation = deps.getGeneration();
+    if (inFlight || completedGeneration === generation) {
+      return false;
+    }
+    if (failureState.generation !== generation) {
+      failureState = { generation, count: 0 };
+    }
+    if (failureState.count >= maxAttempts) {
+      return false;
+    }
 
-      inFlight = true;
-      try {
-        const code = await deps.readPendingCode();
-        if (!isScopeActive(generation)) return false;
-        if (!code) {
-          completedGeneration = generation;
-          return false;
-        }
-
-        // Open Join ONLY after SecureStore consumption succeeds; a delete error
-        // propagates to `catch` so the code stays intact and can be retried.
-        await deps.deletePendingCode();
+    inFlight = true;
+    try {
+      const code = await deps.readPendingCode();
+      if (!isScopeActive(generation)) return false;
+      if (!code) {
         completedGeneration = generation;
-        if (!isScopeActive(generation)) return false;
-
-        deps.openJoin(code, {
-          shouldProceed: () => isScopeActive(generation),
-        });
-        return true;
-      } catch {
-        if (failureState.generation === generation) {
-          failureState.count += 1;
-        }
         return false;
-      } finally {
-        inFlight = false;
       }
-    },
+
+      // Open Join ONLY after SecureStore consumption succeeds; a delete error
+      // propagates to `catch` so the code stays intact and can be retried.
+      await deps.deletePendingCode();
+      completedGeneration = generation;
+      if (!isScopeActive(generation)) return false;
+
+      deps.openJoin(code, {
+        shouldProceed: () => isScopeActive(generation),
+      });
+      return true;
+    } catch {
+      if (failureState.generation === generation) {
+        failureState.count += 1;
+      }
+      return false;
+    } finally {
+      inFlight = false;
+      if (deps.getGeneration() !== generation && deps.isSignedInReady()) {
+        void replayIfReady();
+      }
+    }
   };
+
+  return { replayIfReady };
 }

@@ -1,7 +1,7 @@
 import type { AppDto, OncallPageDto, TeamDto } from "@hark/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { OncallMeDto } from "./api";
-import { ApiError } from "./api-error";
+import { ApiError, apiErrorFromBody } from "./api-error";
 
 const state = vi.hoisted(() => ({
   listApps: vi.fn<() => Promise<{ apps: AppDto[] }>>(),
@@ -326,7 +326,7 @@ describe("app-directory user scoping", () => {
   it("distinguishes bare-404 unsupported, transient failure, and empty teams/oncall sections (item 5)", async () => {
     state.listApps.mockResolvedValue({ apps: [] });
 
-    // 1. Bare 404 -> unsupported
+    // 1. Bare 404 and SHark's generic 404 { error: "Not found" } -> unsupported
     state.listTeams.mockRejectedValueOnce(new ApiError("Not found", 404));
     state.getMyOncall.mockRejectedValueOnce(new ApiError("Not found", 404));
     setDirectoryUser("user_unsupported");
@@ -335,6 +335,14 @@ describe("app-directory user scoping", () => {
     expect(unsupported?.teamsState).toBe("unsupported");
     expect(unsupported?.oncall).toBeNull();
     expect(unsupported?.oncallState).toBe("unsupported");
+
+    state.listTeams.mockRejectedValueOnce(apiErrorFromBody(404, { error: "Not found" }));
+    state.getMyOncall.mockRejectedValueOnce(apiErrorFromBody(404, { error: "Not found" }));
+    const unsupportedJson = await refreshDirectory();
+    expect(unsupportedJson?.teams).toBeNull();
+    expect(unsupportedJson?.teamsState).toBe("unsupported");
+    expect(unsupportedJson?.oncall).toBeNull();
+    expect(unsupportedJson?.oncallState).toBe("unsupported");
 
     // 2. Server 500 / network -> failed (NOT unsupported)
     state.listTeams.mockRejectedValueOnce(new ApiError("Server error", 500, "internal_error"));

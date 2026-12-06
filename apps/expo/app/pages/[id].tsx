@@ -39,6 +39,7 @@ import {
 } from "../../src/lib/request-guard";
 import {
   escalationLabel,
+  mergeLoadedPage,
   mergeMonotonicPage,
   onPageClaimed,
   pageStatusLabel,
@@ -244,14 +245,14 @@ export default function PageSheet() {
     if (simulatorPreview) {
       const preview = previewPages.find((item) => item.id === targetId) ?? previewPages[0] ?? null;
       if (!read.isCurrentRead()) return null;
-      setPage((current) => (preview ? mergeMonotonicPage(current, preview) : null));
+      setPage((current) => (preview ? mergeLoadedPage(current, preview) : null));
       setFailure(preview ? null : "missing");
       return preview;
     }
     try {
       const result = await api.getPage(targetId);
       if (!read.isCurrentRead()) return null;
-      setPage((current) => mergeMonotonicPage(current, result.page));
+      setPage((current) => mergeLoadedPage(current, result.page));
       setFailure(null);
       // Keep the Teams badge, pages accessory, and Open Pages aligned.
       const known = directoryRef.current?.oncall?.pages.find((item) => item.id === targetId);
