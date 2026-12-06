@@ -296,13 +296,13 @@ describe("web-view exit link policy and Stop Signing In", () => {
     const openUrl = vi.fn(async () => {});
 
     // Custom sshuv:// scheme asks and does not open if cancelled.
-    await expect(openWebExitLink("sshuv://box.tail.ts.net/s1", { confirm, openUrl })).resolves.toBe(
-      false,
-    );
+    await expect(
+      openWebExitLink("sshuv://box.example.test/s1", { confirm, openUrl }),
+    ).resolves.toBe(false);
     expect(confirm).toHaveBeenCalledWith({
-      url: "sshuv://box.tail.ts.net/s1",
+      url: "sshuv://box.example.test/s1",
       isHttp: false,
-      label: "sshuv://box.tail.ts.net",
+      label: "sshuv://box.example.test",
     });
     expect(openUrl).not.toHaveBeenCalled();
 
