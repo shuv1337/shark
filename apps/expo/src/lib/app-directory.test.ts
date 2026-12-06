@@ -1,0 +1,115 @@
+import type { AppDto } from "@hark/contracts";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+const state = vi.hoisted(() => ({
+  listApps: vi.fn<() => Promise<{ apps: AppDto[] }>>(),
+  listPendingInteractions: vi.fn(async () => ({ interactions: [] })),
+  listInboxProjects: vi.fn(async () => ({ projects: [], totalUnread: 0 })),
+  listTeams: vi.fn(async () => ({ teams: [] })),
+  getMyOncall: vi.fn(async () => null),
+  badgeCounts: [] as number[],
+}));
+
+vi.mock("expo-device", () => ({ isDevice: true }));
+vi.mock("expo-notifications", () => ({
+  addNotificationReceivedListener: () => ({ remove: () => {} }),
+  setBadgeCountAsync: async (count: number) => {
+    state.badgeCounts.push(count);
+    return true;
+  },
+}));
+vi.mock("expo-router", () => ({ usePathname: () => "/inbox" }));
+vi.mock("react-native", () => ({
+  AppState: { addEventListener: () => ({ remove: () => {} }) },
+}));
+vi.mock("./api", () => ({
+  api: {
+    listApps: () => state.listApps(),
+    listPendingInteractions: () => state.listPendingInteractions(),
+    listInboxProjects: () => state.listInboxProjects(),
+    listTeams: () => state.listTeams(),
+    getMyOncall: () => state.getMyOncall(),
+  },
+}));
+
+import { refreshDirectory, setDirectoryUser } from "./app-directory";
+import { cachedApp } from "./web-apps";
+
+function makeApp(id: string, name: string): AppDto {
+  return {
+    id,
+    name,
+    url: `https://${id}.example.test`,
+    iconUrl: null,
+    consentRequired: false,
+    consentedAt: null,
+    teamId: null,
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+  } as unknown as AppDto;
+}
+
+afterEach(() => {
+  setDirectoryUser(null);
+  vi.clearAllMocks();
+  state.badgeCounts.length = 0;
+});
+
+describe("app-directory user scoping", () => {
+  it("ignores stale load results when switching accounts while a load is pending", async () => {
+    let resolveUserA!: (value: { apps: AppDto[] }) => void;
+    const userAPromise = new Promise<{ apps: AppDto[] }>((resolve) => {
+      resolveUserA = resolve;
+    });
+    const appA = makeApp("app_user_a", "User A Secret App");
+    const appB = makeApp("app_user_b", "User B App");
+
+    state.listApps.mockReturnValueOnce(userAPromise).mockResolvedValueOnce({ apps: [appB] });
+
+    // Start loading for User A.
+    setDirectoryUser("user_a");
+    const pendingA = refreshDirectory();
+
+    // Switch to User B before User A's request settles.
+    setDirectoryUser("user_b");
+    const resultB = await refreshDirectory();
+    expect(resultB?.apps).toEqual([appB]);
+    expect(cachedApp("app_user_b")?.name).toBe("User B App");
+
+    // User A's stale response arrives late and must be ignored.
+    resolveUserA({ apps: [appA] });
+    const resultA = await pendingA;
+    expect(resultA).toBeNull();
+    expect(cachedApp("app_user_a")).toBeUndefined();
+    expect(cachedApp("app_user_b")?.name).toBe("User B App");
+  });
+
+  it("clears snapshot and cached apps on sign-out and ignores in-flight loads", async () => {
+    let resolveLate!: (value: { apps: AppDto[] }) => void;
+    const latePromise = new Promise<{ apps: AppDto[] }>((resolve) => {
+      resolveLate = resolve;
+    });
+    const app1 = makeApp("app_signed_in", "Signed In App");
+    const app2 = makeApp("app_stale", "Stale App");
+
+    state.listApps.mockResolvedValueOnce({ apps: [app1] }).mockReturnValueOnce(latePromise);
+
+    setDirectoryUser("user_a");
+    const loaded = await refreshDirectory();
+    expect(loaded?.apps).toEqual([app1]);
+    expect(cachedApp("app_signed_in")).toBeDefined();
+
+    // Kick off a second load, then sign out before it finishes.
+    const inFlight = refreshDirectory();
+    setDirectoryUser(null);
+    expect(cachedApp("app_signed_in")).toBeUndefined();
+
+    resolveLate({ apps: [app2] });
+    await expect(inFlight).resolves.toBeNull();
+    expect(cachedApp("app_stale")).toBeUndefined();
+
+    // Refresh while signed out is a no-op.
+    await expect(refreshDirectory()).resolves.toBeNull();
+    expect(state.listApps).toHaveBeenCalledTimes(2);
+  });
+});

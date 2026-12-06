@@ -5,31 +5,55 @@ import {
   useFonts,
 } from "@expo-google-fonts/inter";
 import * as Notifications from "expo-notifications";
-import { Stack, useRouter } from "expo-router";
+import { Stack, ThemeProvider, usePathname, useRootNavigationState } from "expo-router";
 import * as SecureStore from "expo-secure-store";
 import * as SplashScreen from "expo-splash-screen";
 import { useEffect, useRef } from "react";
-import { AppState } from "react-native";
+import { AppState, useColorScheme } from "react-native";
+import { setDirectoryUser } from "../src/lib/app-directory";
 import { useSession } from "../src/lib/auth";
+import { readSecure } from "../src/lib/device-storage";
 import { inboxIdFromNotificationData } from "../src/lib/inbox";
+import { isSimulatorPreview } from "../src/lib/inbox-preview";
 import {
   flushInteractionResponses,
   flushPageAcknowledgements,
   handleNotificationResponse,
   registerInteractionCategories,
+  setNotificationNavigation,
 } from "../src/lib/interactions";
 import { startLiveActivityTokenSync } from "../src/lib/live-activities";
+import {
+  type Destination,
+  destinationPath,
+  goTo,
+  rootTransitionEnded,
+  setCurrentPath,
+  useNavigationForLinks,
+} from "../src/lib/navigation";
 import { setNotificationDetail } from "../src/lib/notification-detail";
-import { createNotificationResponseHandler } from "../src/lib/notification-response-handler";
+import {
+  createNotificationTapGate,
+  type NotificationTapGate,
+  shouldOpenNotificationDestination,
+} from "../src/lib/notification-response-handler";
 import {
   dismissNotificationsForEvent,
   withdrawalEventId,
 } from "../src/lib/notification-withdrawals";
 import { PENDING_JOIN_CODE_KEY } from "../src/lib/teams";
-import { colors } from "../src/lib/theme";
 import { webAppFromNotificationData } from "../src/lib/web-apps";
+import {
+  colors,
+  navigationThemeForScheme,
+  sheetOptionsForScheme,
+  stackScreenOptionsForScheme,
+} from "../src/ui/tokens";
 
 void SplashScreen.preventAutoHideAsync();
+
+setNotificationNavigation({ open: goTo });
+
 void registerInteractionCategories().catch((error) => {
   console.warn("Could not register notification actions", error);
 });
@@ -57,69 +81,87 @@ Notifications.setNotificationHandler({
 
 export default function RootLayout() {
   const { data: session } = useSession();
-  const router = useRouter();
-  const routerRef = useRef(router);
-  routerRef.current = router;
-  const responseHandler = useRef<ReturnType<typeof createNotificationResponseHandler> | null>(null);
-  if (!responseHandler.current) {
-    responseHandler.current = createNotificationResponseHandler(async (response) => {
-      const data = response.notification.request.content.data;
-      const inboxId = inboxIdFromNotificationData(data);
-      const webApp = webAppFromNotificationData(data);
-      await handleNotificationResponse(response, (detail) => {
-        // App notifications open inside SHark, signed in; the web view only
-        // honors `url` when it belongs to the app origin.
-        if (webApp) {
-          routerRef.current.push({
-            pathname: "/web/[id]",
-            params: { id: webApp.appId, ...(webApp.url ? { url: webApp.url } : {}) },
-          });
-          return;
-        }
-        if (inboxId) {
-          routerRef.current.push({ pathname: "/inbox-detail", params: { id: inboxId } });
-          return;
-        }
-        setNotificationDetail(detail);
-        routerRef.current.push("/notification-detail");
-      });
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
+  const pathname = usePathname();
+  const colorScheme = useColorScheme();
+
+  const openNotificationDestination = useRef<(destination: Destination) => void>((destination) => {
+    const path = destinationPath(destination);
+    if (
+      !shouldOpenNotificationDestination(path, Boolean(sessionRef.current) || isSimulatorPreview)
+    ) {
+      return;
+    }
+    goTo(destination);
+  });
+
+  useEffect(() => {
+    setNotificationNavigation({ open: (dest) => openNotificationDestination.current(dest) });
+    return () => setNotificationNavigation({ open: goTo });
+  }, []);
+
+  const tapGate = useRef<NotificationTapGate | null>(null);
+  if (!tapGate.current) {
+    tapGate.current = createNotificationTapGate({
+      clearLastNotificationResponse: () => Notifications.clearLastNotificationResponseAsync(),
+      handle: async (response) => {
+        const data = response.notification.request.content.data;
+        const inboxId = inboxIdFromNotificationData(data);
+        const webApp = webAppFromNotificationData(data);
+        await handleNotificationResponse(response, (detail) => {
+          // App notifications open inside SHark, signed in; the web view only
+          // honors `url` when it belongs to the app origin.
+          if (webApp) {
+            openNotificationDestination.current({
+              pathname: "/web/[id]",
+              params: { id: webApp.appId, ...(webApp.url ? { url: webApp.url } : {}) },
+            });
+            return;
+          }
+          if (inboxId) {
+            openNotificationDestination.current({
+              pathname: "/inbox-detail",
+              params: { id: inboxId },
+            });
+            return;
+          }
+          setNotificationDetail(detail);
+          openNotificationDestination.current("/notification-detail");
+        });
+      },
     });
   }
+
   const [fontsLoaded, fontError] = useFonts({
     Inter_400Regular,
     Inter_500Medium,
     Inter_600SemiBold,
   });
 
-  useEffect(() => {
-    if (fontsLoaded || fontError) void SplashScreen.hideAsync();
-  }, [fontsLoaded, fontError]);
+  const navigatorReady = fontsLoaded || Boolean(fontError);
+  useNavigationForLinks();
 
   useEffect(() => {
-    const handleResponse = (response: Notifications.NotificationResponse) => {
-      void responseHandler.current?.(response).catch(() => {});
-    };
-    // Handle both a cold launch from a notification and taps while the app is running.
-    const initialResponse = Notifications.getLastNotificationResponse();
-    if (initialResponse) {
-      handleResponse(initialResponse);
-      void Notifications.clearLastNotificationResponseAsync();
-    }
-    void flushInteractionResponses();
-    void flushPageAcknowledgements();
+    if (navigatorReady) void SplashScreen.hideAsync();
+  }, [navigatorReady]);
+
+  useEffect(() => {
+    void flushInteractionResponses().catch(() => {});
+    void flushPageAcknowledgements().catch(() => {});
 
     const subscription = Notifications.addNotificationResponseReceivedListener((response) => {
-      handleResponse(response);
+      tapGate.current?.receiveLive(response);
     });
     const appState = AppState.addEventListener("change", (state) => {
       if (state === "active") {
-        void flushInteractionResponses();
-        void flushPageAcknowledgements();
+        void flushInteractionResponses().catch(() => {});
+        void flushPageAcknowledgements().catch(() => {});
       }
     });
     const retryTimer = setInterval(() => {
-      void flushInteractionResponses();
-      void flushPageAcknowledgements();
+      void flushInteractionResponses().catch(() => {});
+      void flushPageAcknowledgements().catch(() => {});
     }, 30_000);
     return () => {
       subscription.remove();
@@ -129,35 +171,104 @@ export default function RootLayout() {
   }, []);
 
   useEffect(() => {
+    setCurrentPath(pathname);
+  }, [pathname]);
+
+  useEffect(() => {
     if (!session) return;
     return startLiveActivityTokenSync();
   }, [session]);
 
-  // An invite opened while signed out resumes once sign-in completes.
-  const signedIn = Boolean(session);
-  useEffect(() => {
-    if (!signedIn) return;
-    void SecureStore.getItemAsync(PENDING_JOIN_CODE_KEY).then(async (code) => {
-      if (!code) return;
-      await SecureStore.deleteItemAsync(PENDING_JOIN_CODE_KEY);
-      setTimeout(() => {
-        try {
-          routerRef.current.push({ pathname: "/join/[code]", params: { code } });
-        } catch {
-          // The invite link can be opened again.
-        }
-      }, 600);
-    });
-  }, [signedIn]);
+  if (!navigatorReady) return null;
 
-  if (!fontsLoaded && !fontError) return null;
+  const navigationTheme = navigationThemeForScheme(colorScheme);
+  const stackOptions = stackScreenOptionsForScheme(colorScheme);
+  const sheetOptions = sheetOptionsForScheme(colorScheme);
 
   return (
-    <Stack
-      screenOptions={{
-        headerShown: false,
-        contentStyle: { backgroundColor: colors.paper },
-      }}
-    />
+    <ThemeProvider value={navigationTheme}>
+      <LaunchNotificationResponse gate={tapGate.current} navigatorReady={navigatorReady} />
+      <Stack
+        screenListeners={{
+          transitionEnd: (event) => rootTransitionEnded(event.target, event.data.closing),
+        }}
+        screenOptions={{
+          headerShown: false,
+          contentStyle: { backgroundColor: colors.background },
+        }}
+      >
+        <Stack.Screen name="index" />
+        <Stack.Screen name="home" options={{ ...stackOptions, headerShown: true, title: "" }} />
+        <Stack.Screen name="(tabs)" options={{ gestureEnabled: false, animation: "none" }} />
+        <Stack.Screen name="web/[id]" />
+        <Stack.Screen name="apps/[id]" options={sheetOptions} />
+        <Stack.Screen name="pages/[id]" options={{ ...sheetOptions, presentation: "pageSheet" }} />
+        <Stack.Screen name="join/[code]" options={sheetOptions} />
+        <Stack.Screen
+          name="settings"
+          options={{ presentation: "formSheet", sheetAllowedDetents: [1], headerShown: false }}
+        />
+        <Stack.Screen name="la-lab" />
+      </Stack>
+    </ThemeProvider>
   );
+}
+
+type StackState = { index?: number; routes?: { name: string; state?: unknown }[] } | undefined;
+
+function rootReady(stack: StackState): boolean {
+  const top = stack?.routes?.[stack.index ?? 0];
+  if (!top) return false;
+  return top.name !== "(tabs)" || Boolean(top.state);
+}
+
+/**
+ * Feeds cold-launch notification responses into the shared readiness gate and
+ * replays pending invites once signed in with tabs mounted.
+ */
+function LaunchNotificationResponse({
+  gate,
+  navigatorReady,
+}: {
+  gate: NotificationTapGate;
+  navigatorReady: boolean;
+}) {
+  const { data: session, isPending } = useSession();
+  const pathname = usePathname();
+  const stack = useRootNavigationState()?.routes?.[0]?.state as StackState;
+  const launchRead = useRef(false);
+  if (!launchRead.current) {
+    launchRead.current = true;
+    const initial = Notifications.getLastNotificationResponse();
+    if (initial) gate.receiveLaunch(initial);
+  }
+
+  const signedOut = !isSimulatorPreview && !isPending && !session;
+  useEffect(() => {
+    if (signedOut) setDirectoryUser(null);
+  }, [signedOut]);
+
+  const inAppReady = navigatorReady && pathname !== "/" && pathname !== "/home" && rootReady(stack);
+  const ready = navigatorReady && (signedOut || inAppReady);
+
+  useEffect(() => {
+    gate.setReady(ready, () => setCurrentPath(pathname));
+    return () => gate.setReady(false);
+  }, [gate, pathname, ready]);
+
+  // Resume pending invites once sign-in completes and tabs are mounted.
+  const signedInReady = Boolean(session) && inAppReady;
+  useEffect(() => {
+    if (!signedInReady) return;
+    void readSecure(PENDING_JOIN_CODE_KEY)
+      .then(async (code) => {
+        if (!code) return;
+        await SecureStore.deleteItemAsync(PENDING_JOIN_CODE_KEY).catch(() => {});
+        setCurrentPath(pathname);
+        goTo({ pathname: "/join/[code]", params: { code } });
+      })
+      .catch(() => {});
+  }, [pathname, signedInReady]);
+
+  return null;
 }

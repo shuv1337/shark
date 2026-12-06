@@ -1,23 +1,18 @@
 import type { OncallPageDto } from "@hark/contracts";
 import * as Device from "expo-device";
-import { Redirect, useLocalSearchParams, useRouter } from "expo-router";
+import { Redirect, Stack, useLocalSearchParams } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { SymbolView } from "expo-symbols";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ActivityIndicator, Alert, ScrollView, StyleSheet, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { AppIcon } from "../../src/components/app-icon";
-import {
-  MetaRow,
-  PrimaryButton,
-  ScreenHeader,
-  SecondaryButton,
-  ui,
-} from "../../src/components/screen-parts";
+import { MetaRow, PrimaryButton, SecondaryButton, ui } from "../../src/components/screen-parts";
 import { ApiError, api } from "../../src/lib/api";
 import { useSession } from "../../src/lib/auth";
 import { openTopLevelDestination } from "../../src/lib/inbox-body";
 import { previewPages, previewViewer } from "../../src/lib/inbox-preview";
+import { backOr, leaveSheetThenPush } from "../../src/lib/navigation";
 import { dismissNotificationsForPage } from "../../src/lib/notification-withdrawals";
 import { escalationLabel, onPageClaimed, pageStatusLabel, timeAgo } from "../../src/lib/teams";
 import { colors, fonts, tightTracking } from "../../src/lib/theme";
@@ -30,7 +25,6 @@ function errorText(cause: unknown): string {
 
 export default function PageDetailScreen() {
   const { data: session, isPending } = useSession();
-  const router = useRouter();
   const params = useLocalSearchParams<{ id: string; intent?: string }>();
   const id = String(params.id);
   const simulatorPreview = __DEV__ && !Device.isDevice;
@@ -192,18 +186,26 @@ export default function PageDetailScreen() {
   const resolved = page?.status === "resolved";
 
   return (
-    <SafeAreaView edges={["top", "bottom"]} style={ui.container}>
-      <StatusBar style="dark" />
-      <ScreenHeader />
+    <SafeAreaView edges={["bottom"]} style={ui.container}>
+      <StatusBar style="auto" />
+      <Stack.Toolbar placement="right">
+        <Stack.Toolbar.Button
+          accessibilityLabel="Close"
+          icon="xmark"
+          onPress={() => backOr("/oncall")}
+        />
+      </Stack.Toolbar>
       {!page ? (
         error ? (
-          <Text style={[ui.message, { paddingHorizontal: 24 }]}>{error}</Text>
+          <ScrollView contentInsetAdjustmentBehavior="automatic">
+            <Text style={[ui.message, { paddingHorizontal: 24 }]}>{error}</Text>
+          </ScrollView>
         ) : (
           <ActivityIndicator color={colors.accent} style={ui.loading} />
         )
       ) : (
         <>
-          <ScrollView contentContainerStyle={ui.scroll}>
+          <ScrollView contentContainerStyle={ui.scroll} contentInsetAdjustmentBehavior="automatic">
             <View style={styles.statusRow}>
               <View
                 style={[
@@ -291,7 +293,7 @@ export default function PageDetailScreen() {
                   label="Open app"
                   onPress={() => {
                     if (!page.app) return;
-                    router.push({
+                    leaveSheetThenPush({
                       pathname: "/web/[id]",
                       params: { id: page.app.id, ...(page.url ? { url: page.url } : {}) },
                     });

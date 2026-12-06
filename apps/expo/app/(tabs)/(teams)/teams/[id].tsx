@@ -6,7 +6,7 @@ import type {
   TeamRole,
 } from "@hark/contracts";
 import * as Device from "expo-device";
-import { Redirect, useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
+import { Redirect, Stack, useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { SymbolView } from "expo-symbols";
 import { useCallback, useState } from "react";
@@ -20,31 +20,29 @@ import {
   Text,
   View,
 } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
 import {
   PersonAvatar,
-  ScreenHeader,
   SecondaryButton,
   SectionLabel,
   ui,
-} from "../../src/components/screen-parts";
-import { api } from "../../src/lib/api";
-import { useSession } from "../../src/lib/auth";
+} from "../../../../src/components/screen-parts";
+import { api } from "../../../../src/lib/api";
+import { useSession } from "../../../../src/lib/auth";
 import {
   previewOncallGroups,
   previewTeamInvites,
   previewTeamMembers,
   previewTeams,
   previewViewer,
-} from "../../src/lib/inbox-preview";
+} from "../../../../src/lib/inbox-preview";
 import {
   canManageTeam,
   formatHandoff,
   memberCountLabel,
   roleLabel,
   seatsLabel,
-} from "../../src/lib/teams";
-import { colors } from "../../src/lib/theme";
+} from "../../../../src/lib/teams";
+import { colors } from "../../../../src/lib/theme";
 
 function errorText(cause: unknown): string {
   return cause instanceof Error ? cause.message : "Please try again.";
@@ -312,31 +310,24 @@ export default function TeamDetailScreen() {
   };
 
   return (
-    <SafeAreaView edges={["top"]} style={ui.container}>
-      <StatusBar style="dark" />
-      <ScreenHeader
-        fallback="/teams"
-        right={
-          admin ? (
-            <Pressable
-              accessibilityLabel="Rename team"
-              accessibilityRole="button"
-              onPress={rename}
-              style={({ pressed }) => [ui.iconButton, pressed && ui.iconButtonPressed]}
-            >
-              <SymbolView name="pencil" size={16} tintColor={colors.muted} />
-            </Pressable>
-          ) : undefined
-        }
-      />
+    <View style={ui.container}>
+      <StatusBar style="auto" />
+      <Stack.Screen options={{ title: team?.name ?? "" }} />
+      {admin ? (
+        <Stack.Toolbar placement="right">
+          <Stack.Toolbar.Button accessibilityLabel="Rename team" icon="pencil" onPress={rename} />
+        </Stack.Toolbar>
+      ) : null}
       {!team ? (
         error ? (
-          <Text style={[ui.message, { paddingHorizontal: 24 }]}>{error}</Text>
+          <ScrollView contentInsetAdjustmentBehavior="automatic">
+            <Text style={[ui.message, { paddingHorizontal: 24 }]}>{error}</Text>
+          </ScrollView>
         ) : (
           <ActivityIndicator color={colors.accent} style={ui.loading} />
         )
       ) : (
-        <ScrollView contentContainerStyle={ui.scroll}>
+        <ScrollView contentContainerStyle={ui.scroll} contentInsetAdjustmentBehavior="automatic">
           <View style={{ flexDirection: "row", alignItems: "center", gap: 14 }}>
             <PersonAvatar name={team.name} size={52} />
             <View style={ui.rowCopy}>
@@ -496,6 +487,6 @@ export default function TeamDetailScreen() {
           </View>
         </ScrollView>
       )}
-    </SafeAreaView>
+    </View>
   );
 }

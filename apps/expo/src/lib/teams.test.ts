@@ -153,15 +153,15 @@ describe("join links", () => {
     ["shark://join/abc123", "abc123"],
     ["hark://join/abc123", "abc123"],
     ["hark:///join/abc123", "abc123"],
-    ["https://hark.ryan.ceo/join/Zx_9-k", "Zx_9-k"],
+    ["https://shark.shuv.dev/join/Zx_9-k", "Zx_9-k"],
   ])("extracts the code from %s", (url, code) => {
     expect(joinCodeFromUrl(url)).toBe(code);
   });
 
   it.each([
-    "https://hark.ryan.ceo/join",
-    "https://hark.ryan.ceo/join/abc/extra",
-    "http://hark.ryan.ceo/join/abc123",
+    "https://shark.shuv.dev/join",
+    "https://shark.shuv.dev/join/abc/extra",
+    "http://shark.shuv.dev/join/abc123",
     "hark://apps/abc123",
     "hark://join/a b",
     "not a url",

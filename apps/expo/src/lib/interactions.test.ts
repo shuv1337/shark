@@ -8,7 +8,9 @@ const state = vi.hoisted(() => ({
   }>,
   badgeCounts: [] as number[],
   cookie: "session" as string | undefined,
+  isDevice: true,
   store: new Map<string, string>(),
+  storeReadError: undefined as Error | undefined,
   submissions: [] as Array<{ id: string; input: Record<string, unknown> }>,
   pageAcks: [] as Array<{ id: string; responseToken?: string }>,
   pageAckError: undefined as unknown,
@@ -17,8 +19,17 @@ const state = vi.hoisted(() => ({
     | undefined,
 }));
 
+vi.mock("expo-device", () => ({
+  get isDevice() {
+    return state.isDevice;
+  },
+}));
+
 vi.mock("expo-secure-store", () => ({
-  getItemAsync: async (key: string) => state.store.get(key) ?? null,
+  getItemAsync: async (key: string) => {
+    if (state.storeReadError) throw state.storeReadError;
+    return state.store.get(key) ?? null;
+  },
   setItemAsync: async (key: string, value: string) => {
     state.store.set(key, value);
   },
@@ -86,7 +97,12 @@ import {
   flushPageAcknowledgements,
   handleNotificationResponse,
   registerInteractionCategories,
+  setNotificationNavigation,
 } from "./interactions";
+import {
+  createNotificationTapGate,
+  shouldOpenNotificationDestination,
+} from "./notification-response-handler";
 
 function defaultResponse(url: string) {
   return {
@@ -124,7 +140,10 @@ function credentialResponse(interactionId: string) {
 
 afterEach(async () => {
   vi.clearAllMocks();
+  setNotificationNavigation();
   state.cookie = "session";
+  state.isDevice = true;
+  state.storeReadError = undefined;
   state.categories.length = 0;
   state.badgeCounts.length = 0;
   state.submit = undefined;
@@ -254,12 +273,15 @@ describe("notification tap routing", () => {
     expect(Linking.openURL).not.toHaveBeenCalled();
   });
 
-  it("preserves legacy URL-only taps when SSHuv forwarding is disabled", async () => {
-    vi.mocked(Linking.openURL).mockResolvedValue(undefined);
-    const url = "https://example.test/legacy";
-    await handleNotificationResponse(urlOnlyResponse(url), undefined, "");
-    expect(Linking.openURL).toHaveBeenCalledWith(url);
-  });
+  it.each(["", undefined])(
+    "never opens raw push URLs externally when SSHuv forwarding is unset (%j)",
+    async (prefix) => {
+      vi.mocked(Linking.openURL).mockResolvedValue(undefined);
+      const url = "https://example.test/legacy";
+      await handleNotificationResponse(urlOnlyResponse(url), undefined, prefix);
+      expect(Linking.openURL).not.toHaveBeenCalled();
+    },
+  );
 
   it("forwards a valid URL-only SSHuv tap without requiring notification detail", async () => {
     vi.mocked(Linking.openURL).mockResolvedValue(undefined);
@@ -358,6 +380,19 @@ describe("interaction response queue", () => {
     await Promise.all([flushInteractionResponses(), flushInteractionResponses()]);
     expect(state.submissions.map(({ id }) => id)).toEqual(["int_once"]);
   });
+
+  it("rejects flush when SecureStore fails on a physical device instead of reporting success", async () => {
+    state.store.set(
+      QUEUE_KEY,
+      JSON.stringify([
+        { interactionId: "int_locked", input: { action: "approve", actionDigest: DIGEST } },
+      ]),
+    );
+    state.isDevice = true;
+    state.storeReadError = new Error("Keychain locked");
+    await expect(flushInteractionResponses()).rejects.toThrow("Keychain locked");
+    expect(state.submissions).toHaveLength(0);
+  });
 });
 
 describe("on-call pages", () => {
@@ -421,5 +456,157 @@ describe("on-call pages", () => {
       params: { code: "abc123" },
     });
     expect(Linking.openURL).not.toHaveBeenCalled();
+  });
+
+  it("routes join, on-call, and page taps through installed navigation (goTo) while keeping SSHuv direct and fail-closed", async () => {
+    const open = vi.fn();
+    setNotificationNavigation({ open });
+    const sshuvPrefix = "https://app.example.test/conversation/v1/";
+    const sshuvUrl = `${sshuvPrefix}synthetic_reference_1234567890`;
+
+    // Join beats SSHuv and routes through goTo.
+    await handleNotificationResponse(defaultResponse("hark://join/abc123"), vi.fn(), sshuvPrefix);
+    expect(open).toHaveBeenLastCalledWith({ pathname: "/join/[code]", params: { code: "abc123" } });
+    expect(Linking.openURL).not.toHaveBeenCalled();
+
+    // On-call beats SSHuv and routes through goTo.
+    await handleNotificationResponse(
+      defaultResponse("shark://oncall?team=team_1"),
+      vi.fn(),
+      sshuvPrefix,
+    );
+    expect(open).toHaveBeenLastCalledWith({ pathname: "/oncall", params: { team: "team_1" } });
+    expect(Linking.openURL).not.toHaveBeenCalled();
+
+    // Page tap routes through goTo.
+    await handleNotificationResponse(
+      pageResponse("expo.modules.notifications.actions.DEFAULT"),
+      vi.fn(),
+      sshuvPrefix,
+    );
+    expect(open).toHaveBeenLastCalledWith({ pathname: "/pages/[id]", params: { id: "page_1" } });
+    expect(Linking.openURL).not.toHaveBeenCalled();
+
+    // Valid SSHuv tap calls Linking.openURL directly, never via goTo or detail.
+    open.mockClear();
+    vi.mocked(Linking.openURL).mockResolvedValue(undefined);
+    const detail = vi.fn();
+    await handleNotificationResponse(defaultResponse(sshuvUrl), detail, sshuvPrefix);
+    expect(Linking.openURL).toHaveBeenCalledWith(sshuvUrl);
+    expect(open).not.toHaveBeenCalled();
+    expect(detail).not.toHaveBeenCalled();
+
+    // Untrusted URL when SSHuv prefix is configured fails closed (no Linking.openURL, no goTo).
+    vi.mocked(Linking.openURL).mockClear();
+    await handleNotificationResponse(
+      defaultResponse("https://other.example.test/untrusted"),
+      undefined,
+      sshuvPrefix,
+    );
+    expect(Linking.openURL).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it("catches navigation failures without rejecting notification handling", async () => {
+    const open = vi.fn(() => Promise.reject(new Error("navigation failed")));
+    setNotificationNavigation({ open });
+    await expect(
+      handleNotificationResponse(pageResponse("expo.modules.notifications.actions.DEFAULT")),
+    ).resolves.toBeUndefined();
+    expect(open).toHaveBeenCalledTimes(1);
+  });
+
+  it("dedupes HARK_ESCALATE across launch and live delivery into one /pages/[id]?intent=escalate push in both orders", async () => {
+    const escalateResponse = {
+      actionIdentifier: "HARK_ESCALATE",
+      notification: {
+        date: 1_000,
+        request: { identifier: "page-escalate-1", content: { data: page } },
+      },
+    } as never;
+
+    // Order 1: live-first while unready, then launch replay.
+    const openLiveFirst = vi.fn();
+    const clearLiveFirst = vi.fn(async () => {});
+    setNotificationNavigation({ open: openLiveFirst });
+    const liveFirstGate = createNotificationTapGate({
+      handle: (resp) => handleNotificationResponse(resp),
+      clearLastNotificationResponse: clearLiveFirst,
+    });
+    liveFirstGate.receiveLive(escalateResponse);
+    liveFirstGate.receiveLaunch(escalateResponse);
+    await Promise.resolve();
+    expect(openLiveFirst).not.toHaveBeenCalled();
+
+    liveFirstGate.setReady(true);
+    await vi.waitFor(() => expect(clearLiveFirst).toHaveBeenCalledTimes(1));
+    expect(openLiveFirst).toHaveBeenCalledTimes(1);
+    expect(openLiveFirst).toHaveBeenCalledWith({
+      pathname: "/pages/[id]",
+      params: { id: "page_1", intent: "escalate" },
+    });
+
+    // Order 2: launch-first while unready, then duplicate live delivery after ready.
+    const openLaunchFirst = vi.fn();
+    const clearLaunchFirst = vi.fn(async () => {});
+    setNotificationNavigation({ open: openLaunchFirst });
+    const launchFirstGate = createNotificationTapGate({
+      handle: (resp) => handleNotificationResponse(resp),
+      clearLastNotificationResponse: clearLaunchFirst,
+    });
+    launchFirstGate.receiveLaunch(escalateResponse);
+    await Promise.resolve();
+    expect(openLaunchFirst).not.toHaveBeenCalled();
+
+    launchFirstGate.setReady(true);
+    await vi.waitFor(() => expect(clearLaunchFirst).toHaveBeenCalledTimes(1));
+    launchFirstGate.receiveLive(escalateResponse);
+    await Promise.resolve();
+    expect(openLaunchFirst).toHaveBeenCalledTimes(1);
+    expect(openLaunchFirst).toHaveBeenCalledWith({
+      pathname: "/pages/[id]",
+      params: { id: "page_1", intent: "escalate" },
+    });
+  });
+
+  it("drops a signed-out cold tap without navigating or storing anything", async () => {
+    const navigated = vi.fn();
+    const clearLast = vi.fn(async () => {});
+    setNotificationNavigation({
+      open: (dest) => {
+        const path = typeof dest === "string" ? dest : dest.pathname;
+        if (shouldOpenNotificationDestination(path, false)) navigated(dest);
+      },
+    });
+    const gate = createNotificationTapGate({
+      handle: (resp) =>
+        handleNotificationResponse(resp, () => {
+          if (shouldOpenNotificationDestination("/inbox-detail?id=evt_1", false)) {
+            navigated("/inbox-detail?id=evt_1");
+          }
+        }),
+      clearLastNotificationResponse: clearLast,
+    });
+
+    gate.receiveLaunch({
+      actionIdentifier: "expo.modules.notifications.actions.DEFAULT",
+      notification: {
+        date: 1_000,
+        request: {
+          identifier: "signed-out-tap",
+          content: {
+            title: "Build finished",
+            body: "Done",
+            data: { eventId: "evt_1", pageId: "page_1", v: 1, teamId: "team_1" },
+          },
+        },
+      },
+    } as never);
+    gate.setReady(true);
+    await vi.waitFor(() => expect(clearLast).toHaveBeenCalledTimes(1));
+
+    expect(navigated).not.toHaveBeenCalled();
+    expect(router.push).not.toHaveBeenCalled();
+    expect(state.store.size).toBe(0);
   });
 });

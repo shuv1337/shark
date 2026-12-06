@@ -282,3 +282,7 @@ export function cacheApps(apps: AppDto[]): void {
 export function cachedApp(id: string): AppDto | undefined {
   return cache.get(id);
 }
+
+export function clearCachedApps(): void {
+  cache.clear();
+}

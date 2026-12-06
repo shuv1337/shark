@@ -5,12 +5,18 @@ import { Redirect, useRouter } from "expo-router";
 import * as SecureStore from "expo-secure-store";
 import { StatusBar } from "expo-status-bar";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ActivityIndicator, Image, Pressable, StyleSheet, Text, View } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
-import { BottomNav } from "../src/components/bottom-nav";
+import {
+  ActivityIndicator,
+  Image,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from "react-native";
 import { api } from "../src/lib/api";
 import { useSession } from "../src/lib/auth";
-import { APNS_TOKEN_KEY, EXPO_TOKEN_KEY } from "../src/lib/device-storage";
+import { APNS_TOKEN_KEY, EXPO_TOKEN_KEY, readSecure } from "../src/lib/device-storage";
 import { isSimulatorPreview } from "../src/lib/inbox-preview";
 import {
   DEVICE_ID_KEY,
@@ -38,15 +44,21 @@ export default function DeviceScreen() {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
     void refreshPermission();
-    void Promise.all([
-      SecureStore.getItemAsync(EXPO_TOKEN_KEY),
-      SecureStore.getItemAsync(DEVICE_ID_KEY),
-    ])
+    void Promise.all([readSecure(EXPO_TOKEN_KEY), readSecure(DEVICE_ID_KEY)])
       .then(([token, deviceId]) => {
+        if (cancelled) return;
         if (token && deviceId) setRegistration("registered");
+        setStorageHydrated(true);
       })
-      .finally(() => setStorageHydrated(true));
+      .catch(() => {
+        if (cancelled) return;
+        setLastError("Could not read saved device registration. Please try again.");
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [refreshPermission]);
 
   const requestPermission = async () => {
@@ -92,9 +104,9 @@ export default function DeviceScreen() {
             : SecureStore.deleteItemAsync(APNS_TOKEN_KEY),
         ]);
         setRegistration("registered");
-        void flushInteractionResponses();
+        void flushInteractionResponses().catch(() => {});
         refreshLiveActivityTokenSync(registered.device.id);
-        if (!preserveReadyState) router.replace("/apps");
+        if (!preserveReadyState) router.replace("/inbox");
       } catch (error) {
         if (!preserveReadyState) {
           setRegistration("error");
@@ -122,53 +134,63 @@ export default function DeviceScreen() {
   const ready = permission === "granted" && registration === "registered";
 
   return (
-    <SafeAreaView edges={["top"]} style={styles.screen}>
+    <ScrollView
+      contentContainerStyle={styles.content}
+      contentInsetAdjustmentBehavior="automatic"
+      style={styles.screen}
+    >
       <StatusBar style="auto" />
-      <View style={styles.content}>
-        <View style={styles.brand}>
-          <Image source={require("../assets/splash-icon.png")} style={styles.logo} />
-          <Text style={styles.brandText}>SHark</Text>
-        </View>
-        <Text style={styles.eyebrow}>This iPhone</Text>
-        <Text style={styles.title}>
-          {ready ? "Ready for notifications." : "Finish device setup."}
-        </Text>
-        <Text style={styles.subtitle}>Registration and delivery capabilities for this device.</Text>
-        <StatusCard
-          label="Notifications"
-          value={
-            permission === "granted"
-              ? "Allowed"
-              : permission === "denied"
-                ? "Disabled in Settings"
-                : "Permission required"
-          }
-          ready={permission === "granted"}
-          action={permission === "undetermined" ? () => void requestPermission() : undefined}
-          actionLabel="Allow"
-        />
-        <StatusCard
-          label="Device registration"
-          value={
-            registration === "registered"
-              ? "Registered"
-              : registration === "working"
-                ? "Registering…"
-                : "Not registered"
-          }
-          ready={registration === "registered"}
-          action={
-            registration !== "working" && permission === "granted"
-              ? () => void registerDevice(false)
-              : undefined
-          }
-          actionLabel="Register"
-        />
-        {registration === "working" ? <ActivityIndicator color={colors.accent} /> : null}
-        {lastError ? <Text style={styles.error}>{lastError}</Text> : null}
+      <View style={styles.brand}>
+        <Image source={require("../assets/splash-icon.png")} style={styles.logo} />
+        <Text style={styles.brandText}>SHark</Text>
       </View>
-      <BottomNav />
-    </SafeAreaView>
+      <Text style={styles.eyebrow}>This iPhone</Text>
+      <Text style={styles.title}>
+        {ready ? "Ready for notifications." : "Finish device setup."}
+      </Text>
+      <Text style={styles.subtitle}>Registration and delivery capabilities for this device.</Text>
+      <StatusCard
+        label="Notifications"
+        value={
+          permission === "granted"
+            ? "Allowed"
+            : permission === "denied"
+              ? "Disabled in Settings"
+              : "Permission required"
+        }
+        ready={permission === "granted"}
+        action={permission === "undetermined" ? () => void requestPermission() : undefined}
+        actionLabel="Allow"
+      />
+      <StatusCard
+        label="Device registration"
+        value={
+          registration === "registered"
+            ? "Registered"
+            : registration === "working"
+              ? "Registering…"
+              : "Not registered"
+        }
+        ready={registration === "registered"}
+        action={
+          registration !== "working" && permission === "granted"
+            ? () => void registerDevice(false)
+            : undefined
+        }
+        actionLabel="Register"
+      />
+      {registration === "working" ? <ActivityIndicator color={colors.accent} /> : null}
+      {ready || isSimulatorPreview ? (
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => router.replace("/inbox")}
+          style={({ pressed }) => [styles.continueButton, pressed && styles.continueButtonPressed]}
+        >
+          <Text style={styles.continueButtonText}>Continue to Inbox</Text>
+        </Pressable>
+      ) : null}
+      {lastError ? <Text style={styles.error}>{lastError}</Text> : null}
+    </ScrollView>
   );
 }
 
@@ -203,7 +225,7 @@ function StatusCard({
 
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: colors.paper },
-  content: { flex: 1, paddingHorizontal: 24 },
+  content: { flexGrow: 1, paddingHorizontal: 24, paddingBottom: 40 },
   brand: { minHeight: 64, flexDirection: "row", alignItems: "center", gap: 9 },
   logo: { width: 32, height: 32 },
   brandText: { color: colors.ink, fontFamily: fonts.semibold, fontSize: 18 },
@@ -255,5 +277,20 @@ const styles = StyleSheet.create({
     backgroundColor: colors.accentSoft,
   },
   actionText: { color: colors.accent, fontFamily: fonts.semibold, fontSize: 12 },
+  continueButton: {
+    minHeight: 50,
+    alignItems: "center",
+    justifyContent: "center",
+    marginTop: 12,
+    borderRadius: 25,
+    backgroundColor: colors.accent,
+  },
+  continueButtonPressed: { opacity: 0.8 },
+  continueButtonText: {
+    color: colors.accentForeground,
+    fontFamily: fonts.semibold,
+    fontSize: 15,
+    letterSpacing: tightTracking(15),
+  },
   error: { marginTop: 12, color: colors.danger, fontFamily: fonts.regular, fontSize: 13 },
 });

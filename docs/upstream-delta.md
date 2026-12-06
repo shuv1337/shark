@@ -61,6 +61,7 @@ changes.
   setting. Other notification taps keep inbox-first routing, and action responses keep the durable
   reply queue. Cold/warm duplicate default-tap callbacks are coalesced. See
   [the handoff candidate and physical gates](agent-reply-routing/ios-handoff.md).
+- SHark iOS intentionally drops notification taps while signed out (matching upstream); only team invites persist `PENDING_JOIN_CODE_KEY` across sign-in.
 
 - The private `@hark/shark-broker` package adds `sharkd`, a versioned trusted local API, protected
   SQLite outbox/recovery, and user-service definitions. Its staged adapter supports the verified

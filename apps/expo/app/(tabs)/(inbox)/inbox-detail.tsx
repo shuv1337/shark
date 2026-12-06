@@ -1,6 +1,6 @@
 import type { InboxDetailDto } from "@hark/contracts";
 import * as Notifications from "expo-notifications";
-import { useLocalSearchParams, useRouter } from "expo-router";
+import { useLocalSearchParams } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { SymbolView } from "expo-symbols";
 import { useCallback, useEffect, useState } from "react";
@@ -16,14 +16,12 @@ import {
   TextInput,
   View,
 } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
-import { ApiError, api } from "../src/lib/api";
-import { isSimulatorPreview, previewInboxDetailForId } from "../src/lib/inbox-preview";
-import { submitInboxInteraction } from "../src/lib/interactions";
-import { colors, fonts, tightTracking } from "../src/lib/theme";
+import { ApiError, api } from "../../../src/lib/api";
+import { isSimulatorPreview, previewInboxDetailForId } from "../../../src/lib/inbox-preview";
+import { submitInboxInteraction } from "../../../src/lib/interactions";
+import { colors, fonts, tightTracking } from "../../../src/lib/theme";
 
 export default function InboxDetailScreen() {
-  const router = useRouter();
   const params = useLocalSearchParams<{ id?: string }>();
   const id = typeof params.id === "string" ? params.id : "";
   const [detail, setDetail] = useState<InboxDetailDto | null>(null);
@@ -145,24 +143,16 @@ export default function InboxDetailScreen() {
   };
 
   return (
-    <SafeAreaView edges={["top", "bottom"]} style={styles.screen}>
+    <View style={styles.screen}>
       <StatusBar style="auto" />
-      <View style={styles.header}>
-        <Pressable
-          accessibilityLabel="Back"
-          accessibilityRole="button"
-          onPress={() => router.back()}
-          style={({ pressed }) => [styles.back, pressed && styles.pressed]}
-        >
-          <SymbolView name="chevron.left" size={18} tintColor={colors.ink} weight="semibold" />
-        </Pressable>
-        <Text style={styles.headerTitle}>Notification</Text>
-        <View style={styles.headerSpacer} />
-      </View>
       {!detail && !error ? <ActivityIndicator color={colors.accent} style={styles.loader} /> : null}
       {error ? <Text style={styles.error}>{error}</Text> : null}
       {detail ? (
-        <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+        <ScrollView
+          contentContainerStyle={styles.content}
+          contentInsetAdjustmentBehavior="automatic"
+          keyboardShouldPersistTaps="handled"
+        >
           <View style={styles.sourceRow}>
             {detail.item.sourceImageUrl ? (
               <Image source={{ uri: detail.item.sourceImageUrl }} style={styles.avatar} />
@@ -248,7 +238,7 @@ export default function InboxDetailScreen() {
           ))}
         </ScrollView>
       ) : null}
-    </SafeAreaView>
+    </View>
   );
 }
 

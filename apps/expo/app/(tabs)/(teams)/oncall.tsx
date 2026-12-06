@@ -1,6 +1,6 @@
 import type { OncallGroupDto, OncallPageDto } from "@hark/contracts";
 import * as Device from "expo-device";
-import { Redirect, useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
+import { Redirect, Stack, useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { SymbolView } from "expo-symbols";
 import { useCallback, useEffect, useState } from "react";
@@ -13,17 +13,16 @@ import {
   Text,
   View,
 } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
-import { PersonAvatar, ScreenHeader, SectionLabel, ui } from "../src/components/screen-parts";
-import { api, type OncallMeDto } from "../src/lib/api";
-import { useSession } from "../src/lib/auth";
+import { PersonAvatar, SectionLabel, ui } from "../../../src/components/screen-parts";
+import { api, type OncallMeDto } from "../../../src/lib/api";
+import { useSession } from "../../../src/lib/auth";
 import {
   previewOncallGroups,
   previewOncallMe,
   previewPages,
   previewTeams,
   previewViewer,
-} from "../src/lib/inbox-preview";
+} from "../../../src/lib/inbox-preview";
 import {
   currentShift,
   formatHandoff,
@@ -31,8 +30,8 @@ import {
   onPageClaimed,
   pageStatusLabel,
   timeAgo,
-} from "../src/lib/teams";
-import { colors, fonts, tightTracking } from "../src/lib/theme";
+} from "../../../src/lib/teams";
+import { colors, fonts, tightTracking } from "../../../src/lib/theme";
 
 export default function OncallScreen() {
   const { data: session, isPending } = useSession();
@@ -99,22 +98,27 @@ export default function OncallScreen() {
   const pages = (teamPages ?? me?.pages ?? []).filter((page) => page.status !== "resolved");
 
   return (
-    <SafeAreaView edges={["top"]} style={ui.container}>
-      <StatusBar style="dark" />
-      <ScreenHeader title={teamName ? `${teamName} on call` : "On call"} />
+    <View style={ui.container}>
+      <StatusBar style="auto" />
+      <Stack.Screen options={{ title: teamName ? `${teamName} on call` : "On Call" }} />
       {unsupported ? (
-        <Text style={[ui.message, { paddingHorizontal: 24 }]}>
-          This SHark server doesn’t support on-call yet.
-        </Text>
+        <ScrollView contentInsetAdjustmentBehavior="automatic">
+          <Text style={[ui.message, { paddingHorizontal: 24 }]}>
+            This SHark server doesn’t support on-call yet.
+          </Text>
+        </ScrollView>
       ) : !me ? (
         error ? (
-          <Text style={[ui.message, { paddingHorizontal: 24 }]}>{error}</Text>
+          <ScrollView contentInsetAdjustmentBehavior="automatic">
+            <Text style={[ui.message, { paddingHorizontal: 24 }]}>{error}</Text>
+          </ScrollView>
         ) : (
           <ActivityIndicator color={colors.accent} style={ui.loading} />
         )
       ) : (
         <ScrollView
           contentContainerStyle={ui.scroll}
+          contentInsetAdjustmentBehavior="automatic"
           refreshControl={
             <RefreshControl
               onRefresh={() => void onRefresh()}
@@ -240,7 +244,7 @@ export default function OncallScreen() {
           ) : null}
         </ScrollView>
       )}
-    </SafeAreaView>
+    </View>
   );
 }
 

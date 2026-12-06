@@ -1,10 +1,29 @@
 import type * as Notifications from "expo-notifications";
 
 const DEFAULT_ACTION = "expo.modules.notifications.actions.DEFAULT";
+const ESCALATE_ACTION = "HARK_ESCALATE";
 const DUPLICATE_WINDOW_MS = 5_000;
 
-// Cold-launch retrieval and the live listener can report the same tap. Coalesce
-// those deliveries, while allowing a later intentional tap to open it again.
+/** Notification actions that navigate UI and must wait for readiness and be deduplicated. */
+const NAVIGATING_ACTIONS: ReadonlySet<string> = new Set([DEFAULT_ACTION, ESCALATE_ACTION]);
+
+export function requiresNavigationReadiness(response: Notifications.NotificationResponse): boolean {
+  return NAVIGATING_ACTIONS.has(response.actionIdentifier);
+}
+
+/**
+ * Returns whether a notification-triggered in-app destination should open.
+ * Signed-out taps are intentionally dropped (no navigation, no persistence) to
+ * match upstream, except team invites (`/join/…`) which own their own
+ * `PENDING_JOIN_CODE_KEY` resume flow.
+ */
+export function shouldOpenNotificationDestination(path: string, signedIn: boolean): boolean {
+  return signedIn || path.startsWith("/join/");
+}
+
+// Cold-launch retrieval and the live listener can report the same navigating
+// tap/action. Coalesce those deliveries by notification id + date + action,
+// while allowing a later intentional tap to open it again.
 export function createNotificationResponseHandler(
   handle: (response: Notifications.NotificationResponse) => Promise<void>,
   now = Date.now,
@@ -12,8 +31,8 @@ export function createNotificationResponseHandler(
   const recent = new Map<string, { task: Promise<void>; finishedAt: number | null }>();
   return (response) => {
     const id = response.notification.request.identifier;
-    if (response.actionIdentifier !== DEFAULT_ACTION || !id) return handle(response);
-    const key = `${id}:${response.notification.date}`;
+    if (!requiresNavigationReadiness(response) || !id) return handle(response);
+    const key = `${id}:${response.notification.date}:${response.actionIdentifier}`;
     const previous = recent.get(key);
     if (
       previous &&
@@ -46,5 +65,67 @@ export function createNotificationResponseHandler(
       if (candidate.finishedAt !== null) recent.delete(entryKey);
     }
     return entry.task;
+  };
+}
+
+export interface NotificationTapGate {
+  /** Routes a live listener delivery through the readiness gate. */
+  receiveLive(response: Notifications.NotificationResponse): void;
+  /** Routes the cold-launch response through the readiness gate; clears native last-response only after acceptance. */
+  receiveLaunch(response: Notifications.NotificationResponse): void;
+  /** Updates readiness; when ready, sets the current path right before draining queued taps. */
+  setReady(ready: boolean, onBeforeDrain?: () => void): void;
+}
+
+/**
+ * Shares one readiness gate and one coalescing `createNotificationResponseHandler`
+ * across both the live notification listener and the cold-launch response.
+ * Navigating actions arriving before fonts, session, and tabs are ready stay
+ * queued in the launch slot instead of being dropped while `currentPath` is `"/"`.
+ */
+export function createNotificationTapGate(options: {
+  handle: (response: Notifications.NotificationResponse) => Promise<void>;
+  clearLastNotificationResponse?: () => void | Promise<void>;
+  now?: () => number;
+}): NotificationTapGate {
+  const dispatch = createNotificationResponseHandler(options.handle, options.now);
+  let ready = false;
+  let pending: Array<{ response: Notifications.NotificationResponse; fromLaunch: boolean }> = [];
+
+  const accept = (response: Notifications.NotificationResponse, fromLaunch: boolean) => {
+    void dispatch(response)
+      .then(() => {
+        if (fromLaunch) {
+          return options.clearLastNotificationResponse?.();
+        }
+      })
+      .catch(() => {});
+  };
+
+  return {
+    receiveLive(response) {
+      if (!ready && requiresNavigationReadiness(response)) {
+        pending.push({ response, fromLaunch: false });
+        return;
+      }
+      accept(response, false);
+    },
+    receiveLaunch(response) {
+      if (!ready && requiresNavigationReadiness(response)) {
+        pending.push({ response, fromLaunch: true });
+        return;
+      }
+      accept(response, true);
+    },
+    setReady(nextReady, onBeforeDrain) {
+      ready = nextReady;
+      if (!ready || pending.length === 0) return;
+      onBeforeDrain?.();
+      const queued = pending;
+      pending = [];
+      for (const item of queued) {
+        accept(item.response, item.fromLaunch);
+      }
+    },
   };
 }

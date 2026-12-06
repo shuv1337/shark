@@ -2,7 +2,6 @@ import type { AppDto, TeamDto } from "@hark/contracts";
 import * as Device from "expo-device";
 import * as Notifications from "expo-notifications";
 import { Redirect, useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
-import * as SecureStore from "expo-secure-store";
 import { StatusBar } from "expo-status-bar";
 import { SymbolView } from "expo-symbols";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -17,15 +16,14 @@ import {
   Text,
   View,
 } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
-import { AppIcon } from "../../src/components/app-icon";
-import { BottomNav } from "../../src/components/bottom-nav";
-import { api, type OncallMeDto } from "../../src/lib/api";
-import { useSession } from "../../src/lib/auth";
-import { previewApps, previewOncallMe, previewTeams } from "../../src/lib/inbox-preview";
-import { createRefreshSequence } from "../../src/lib/inbox-refresh";
-import { DEVICE_ID_KEY } from "../../src/lib/interactions";
-import { previewPending, previewProjects } from "../../src/lib/project-preview";
+import { AppIcon } from "../../../../src/components/app-icon";
+import { api, type OncallMeDto } from "../../../../src/lib/api";
+import { useSession } from "../../../../src/lib/auth";
+import { readSecure } from "../../../../src/lib/device-storage";
+import { previewApps, previewOncallMe, previewTeams } from "../../../../src/lib/inbox-preview";
+import { createRefreshSequence } from "../../../../src/lib/inbox-refresh";
+import { DEVICE_ID_KEY } from "../../../../src/lib/interactions";
+import { previewPending, previewProjects } from "../../../../src/lib/project-preview";
 import {
   currentShift,
   groupAppsByTeam,
@@ -34,9 +32,10 @@ import {
   onPageClaimed,
   pagesNeedingResponse,
   pagesNeedYouLabel,
-} from "../../src/lib/teams";
-import { colors, fonts, tightTracking } from "../../src/lib/theme";
-import { cacheApps, cachedApp } from "../../src/lib/web-apps";
+} from "../../../../src/lib/teams";
+import { colors, fonts, tightTracking } from "../../../../src/lib/theme";
+import { cacheApps, cachedApp } from "../../../../src/lib/web-apps";
+import { TabRootToolbar } from "../../../../src/ui/account-button";
 
 const ADD_APP_COMMAND = 'sharkctl apps create --name "My app" --url https://…';
 
@@ -46,7 +45,7 @@ export default function AppsScreen() {
   const simulatorPreview = __DEV__ && !Device.isDevice;
   const [deviceId, setDeviceId] = useState<string | undefined>();
   const [apps, setApps] = useState<AppDto[]>([]);
-  const [unread, setUnread] = useState(0);
+  const [, setUnread] = useState(0);
   const [waiting, setWaiting] = useState(0);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -61,11 +60,26 @@ export default function AppsScreen() {
   const highlight = useRef(new Animated.Value(0)).current;
   const refreshSequence = useRef(createRefreshSequence()).current;
 
-  useEffect(() => {
-    void SecureStore.getItemAsync(DEVICE_ID_KEY).then((value) =>
-      setDeviceId(value ?? (simulatorPreview ? "preview-device" : "")),
-    );
+  const loadDeviceId = useCallback(async () => {
+    const value = await readSecure(DEVICE_ID_KEY, simulatorPreview);
+    return value ?? (simulatorPreview ? "preview-device" : "");
   }, [simulatorPreview]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void loadDeviceId()
+      .then((value) => {
+        if (!cancelled) setDeviceId(value);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setLoadError(true);
+        setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [loadDeviceId]);
 
   const refresh = useCallback(async () => {
     const token = refreshSequence.begin();
@@ -142,6 +156,11 @@ export default function AppsScreen() {
   const onRefresh = async () => {
     setRefreshing(true);
     try {
+      if (!deviceId) {
+        const resolved = await loadDeviceId();
+        setDeviceId(resolved);
+        if (!resolved) return;
+      }
       await refresh();
     } catch {
       setLoadError(true);
@@ -200,10 +219,12 @@ export default function AppsScreen() {
   );
 
   return (
-    <SafeAreaView style={styles.container} edges={["top"]}>
+    <View style={styles.container}>
       <StatusBar style="auto" />
+      <TabRootToolbar />
       <ScrollView
         contentContainerStyle={styles.scroll}
+        contentInsetAdjustmentBehavior="automatic"
         ref={scrollView}
         refreshControl={
           <RefreshControl
@@ -214,36 +235,6 @@ export default function AppsScreen() {
         }
         showsVerticalScrollIndicator={false}
       >
-        <View style={styles.brandRow}>
-          <View style={styles.brandGroup}>
-            <View style={styles.brandMark} />
-            <Text style={styles.brand}>SHark</Text>
-          </View>
-          <View style={styles.headerActions}>
-            <Pressable
-              accessibilityLabel={unread > 0 ? `Inbox, ${unread} unread` : "Inbox"}
-              accessibilityRole="button"
-              onPress={() => router.push("/projects")}
-              style={({ pressed }) => [styles.headerButton, pressed && styles.iconButtonPressed]}
-            >
-              <SymbolView name="tray.fill" size={18} tintColor={colors.muted} />
-              {unread > 0 ? (
-                <View style={styles.headerBadge}>
-                  <Text style={styles.headerBadgeText}>{unread > 99 ? "99+" : unread}</Text>
-                </View>
-              ) : null}
-            </Pressable>
-            <Pressable
-              accessibilityLabel="Settings"
-              accessibilityRole="button"
-              onPress={() => router.push("/settings")}
-              style={({ pressed }) => [styles.headerButton, pressed && styles.iconButtonPressed]}
-            >
-              <SymbolView name="gearshape.fill" size={17} tintColor={colors.muted} />
-            </Pressable>
-          </View>
-        </View>
-
         {firstPage ? (
           <Pressable
             accessibilityHint={needYou.length === 1 ? "Opens the page" : "Shows your open pages"}
@@ -381,8 +372,7 @@ export default function AppsScreen() {
           </>
         )}
       </ScrollView>
-      <BottomNav />
-    </SafeAreaView>
+    </View>
   );
 }
 

@@ -5,7 +5,7 @@ import {
 } from "expo-alternate-app-icons";
 import * as Device from "expo-device";
 import * as Notifications from "expo-notifications";
-import { Redirect, useRouter } from "expo-router";
+import { Redirect, Stack } from "expo-router";
 import * as SecureStore from "expo-secure-store";
 import { StatusBar } from "expo-status-bar";
 import { SymbolView } from "expo-symbols";
@@ -21,20 +21,19 @@ import {
   Text,
   View,
 } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
-import { BottomNav } from "../src/components/bottom-nav";
-import { api } from "../src/lib/api";
-import { type AppIconOption, appIconLabel, appIconOptions } from "../src/lib/app-icons";
-import { authClient, useSession } from "../src/lib/auth";
-import { APNS_TOKEN_KEY, EXPO_TOKEN_KEY } from "../src/lib/device-storage";
-import { previewTeams } from "../src/lib/inbox-preview";
-import { clearInteractionResponses, DEVICE_ID_KEY } from "../src/lib/interactions";
-import { isUnsupportedRoute } from "../src/lib/teams";
-import { colors, fonts, tightTracking } from "../src/lib/theme";
+import { api } from "../../src/lib/api";
+import { setDirectoryUser } from "../../src/lib/app-directory";
+import { type AppIconOption, appIconLabel, appIconOptions } from "../../src/lib/app-icons";
+import { authClient, useSession } from "../../src/lib/auth";
+import { APNS_TOKEN_KEY, EXPO_TOKEN_KEY, readSecure } from "../../src/lib/device-storage";
+import { previewTeams } from "../../src/lib/inbox-preview";
+import { clearInteractionResponses, DEVICE_ID_KEY } from "../../src/lib/interactions";
+import { backOr, leaveAppTo, leaveSheetThenPush } from "../../src/lib/navigation";
+import { isUnsupportedRoute } from "../../src/lib/teams";
+import { colors, fonts, tightTracking } from "../../src/lib/theme";
 
 export default function SettingsScreen() {
   const { data: session, isPending } = useSession();
-  const router = useRouter();
   const simulatorPreview = __DEV__ && !Device.isDevice;
   const [notificationsAllowed, setNotificationsAllowed] = useState<boolean | null>(null);
   const [registered, setRegistered] = useState<boolean | null>(null);
@@ -60,19 +59,30 @@ export default function SettingsScreen() {
   }, [simulatorPreview]);
 
   useEffect(() => {
-    void Promise.all([
-      Notifications.getPermissionsAsync(),
-      SecureStore.getItemAsync(DEVICE_ID_KEY),
-      api.listDevices().catch(() => ({ devices: [] })),
-    ]).then(([permission, deviceId, result]) => {
-      setNotificationsAllowed(permission.granted);
-      setRegistered(Boolean(deviceId));
-      setLiveActivitiesCapable(
-        result.devices.find((registeredDevice) => registeredDevice.id === deviceId)
-          ?.liveActivitiesCapable ?? false,
-      );
+    let cancelled = false;
+    void Notifications.getPermissionsAsync().then((permission) => {
+      if (!cancelled) setNotificationsAllowed(permission.granted);
     });
-  }, []);
+    void Promise.all([
+      readSecure(DEVICE_ID_KEY, simulatorPreview),
+      api.listDevices().catch(() => ({ devices: [] })),
+    ])
+      .then(([deviceId, result]) => {
+        if (cancelled) return;
+        setRegistered(Boolean(deviceId));
+        setLiveActivitiesCapable(
+          result.devices.find((registeredDevice) => registeredDevice.id === deviceId)
+            ?.liveActivitiesCapable ?? false,
+        );
+      })
+      .catch(() => {
+        // Leave device registration status unknown (`null`) on storage error
+        // so Settings never misreports a registered device as unregistered.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [simulatorPreview]);
 
   if (!isPending && !session && !simulatorPreview) return <Redirect href="/" />;
 
@@ -94,15 +104,18 @@ export default function SettingsScreen() {
         style: "destructive",
         onPress: () => {
           void (async () => {
-            const expoPushToken = await SecureStore.getItemAsync(EXPO_TOKEN_KEY);
+            const expoPushToken = await readSecure(EXPO_TOKEN_KEY, simulatorPreview).catch(
+              () => null,
+            );
             try {
               if (expoPushToken) await api.unregisterDevice({ expoPushToken });
             } catch {
               // Best effort; stale tokens are also deactivated server-side.
             }
             await clearDevice();
+            setDirectoryUser(null);
             await authClient.signOut();
-            router.replace("/");
+            leaveAppTo("/");
           })();
         },
       },
@@ -121,14 +134,15 @@ export default function SettingsScreen() {
           onPress: () => {
             void (async () => {
               try {
-                const expoPushToken = await SecureStore.getItemAsync(EXPO_TOKEN_KEY);
+                const expoPushToken = await readSecure(EXPO_TOKEN_KEY, simulatorPreview);
                 if (expoPushToken) await api.unregisterDevice({ expoPushToken });
                 const result = await authClient.deleteUser();
                 if (result.error) {
                   throw new Error(result.error.message ?? "Account deletion was not completed");
                 }
                 await clearDevice();
-                router.replace("/");
+                setDirectoryUser(null);
+                leaveAppTo("/");
               } catch (error) {
                 Alert.alert(
                   "Could not delete account",
@@ -159,22 +173,20 @@ export default function SettingsScreen() {
   };
 
   return (
-    <SafeAreaView style={styles.container} edges={["top"]}>
+    <>
       <StatusBar style="auto" />
-      <ScrollView contentContainerStyle={styles.scroll}>
-        <View style={styles.header}>
-          <Pressable
-            accessibilityLabel="Back"
-            accessibilityRole="button"
-            onPress={() => router.back()}
-            style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
-          >
-            <SymbolView name="chevron.left" size={18} tintColor={colors.ink} weight="semibold" />
-          </Pressable>
-          <Text style={styles.headerTitle}>Settings</Text>
-          <View style={styles.iconButton} />
-        </View>
-
+      <Stack.Toolbar placement="right">
+        <Stack.Toolbar.Button
+          accessibilityLabel="Close"
+          icon="xmark"
+          onPress={() => backOr("/inbox")}
+        />
+      </Stack.Toolbar>
+      <ScrollView
+        contentContainerStyle={styles.scroll}
+        contentInsetAdjustmentBehavior="automatic"
+        style={styles.container}
+      >
         <SettingsRow
           icon="bell.fill"
           label="Notifications"
@@ -187,7 +199,7 @@ export default function SettingsScreen() {
           icon="iphone"
           label="This iPhone"
           value={registered === null ? "Checking…" : registered ? "Registered" : "Not registered"}
-          onPress={registered === false ? () => router.replace("/home") : undefined}
+          onPress={registered === false ? () => leaveAppTo("/home") : undefined}
         />
         <SettingsRow
           icon="waveform.path.ecg"
@@ -259,7 +271,7 @@ export default function SettingsScreen() {
                     ? (teamNames[0] ?? "")
                     : `${teamNames.length} teams`
             }
-            onPress={() => router.push("/teams")}
+            onPress={() => leaveSheetThenPush("/teams")}
           />
         ) : null}
         <SettingsRow icon="person.fill" label="Signed in as" value={session?.user.email ?? ""} />
@@ -270,8 +282,7 @@ export default function SettingsScreen() {
           <Text style={styles.deleteText}>Delete account</Text>
         </Pressable>
       </ScrollView>
-      <BottomNav />
-    </SafeAreaView>
+    </>
   );
 }
 
