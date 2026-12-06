@@ -10,6 +10,18 @@ export interface NotificationDetail {
 }
 
 let currentDetail: NotificationDetail | null = null;
+const listeners = new Set<() => void>();
+
+function notifyListeners(): void {
+  for (const listener of listeners) listener();
+}
+
+export function subscribeNotificationDetail(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
 
 export function detailFromNotification(
   notification: Notifications.Notification,
@@ -33,6 +45,7 @@ export function detailFromNotification(
 
 export function setNotificationDetail(detail: NotificationDetail): void {
   currentDetail = detail;
+  notifyListeners();
 }
 
 export function getNotificationDetail(): NotificationDetail | null {
@@ -40,5 +53,7 @@ export function getNotificationDetail(): NotificationDetail | null {
 }
 
 export function clearNotificationDetail(): void {
+  if (currentDetail === null) return;
   currentDetail = null;
+  notifyListeners();
 }

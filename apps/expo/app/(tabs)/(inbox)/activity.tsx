@@ -1,378 +1,337 @@
-import {
-  INBOX_FILTERS,
-  type InboxFilter,
-  type InboxItemDto,
-  isInboxItemActive,
-  isInboxItemDeliveryFailure,
-} from "@hark/contracts";
+import type { InboxFilter, InboxItemDto } from "@hark/contracts";
 import * as Notifications from "expo-notifications";
-import { Redirect, useFocusEffect, useRouter } from "expo-router";
-import { StatusBar } from "expo-status-bar";
-import { SymbolView } from "expo-symbols";
-import { useCallback, useEffect, useState } from "react";
+import { Redirect, Stack, useFocusEffect, useRouter } from "expo-router";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ActivityIndicator, FlatList, RefreshControl, StyleSheet, View } from "react-native";
+import { ACTIVITY_AVATAR, ActivityRow } from "../../../src/components/inbox/activity-row";
 import {
-  ActivityIndicator,
-  Image,
-  Pressable,
-  RefreshControl,
-  ScrollView,
-  StyleSheet,
-  Text,
-  View,
-} from "react-native";
+  ACTIVITY_FILTERS,
+  type ActivityFeedStatus,
+  activityFilterOption,
+  canLoadMoreCursor,
+  createCursorPageGuard,
+  mergeActivityPage,
+} from "../../../src/lib/activity-feed";
 import { api } from "../../../src/lib/api";
 import { getDirectoryGeneration, refreshDirectory } from "../../../src/lib/app-directory";
 import { useSession } from "../../../src/lib/auth";
-import { readSecure } from "../../../src/lib/device-storage";
+import { getInboxCacheGeneration } from "../../../src/lib/inbox-cache";
 import {
   isSimulatorPreview,
   previewInboxItems,
   previewItemsForFilter,
 } from "../../../src/lib/inbox-preview";
-import { DEVICE_ID_KEY } from "../../../src/lib/interactions";
-import { colors, fonts } from "../../../src/lib/theme";
+import { createRefreshSequence, runGenerationAwareRefresh } from "../../../src/lib/inbox-refresh";
+import { Button } from "../../../src/ui/button";
+import { EmptyState, ErrorState, isNetworkError, LoadingState } from "../../../src/ui/empty-state";
+import {
+  FilterLine,
+  PlainSeparator,
+  useHorizontalSafeArea,
+  useScreenMargin,
+  useTextMeasure,
+} from "../../../src/ui/list";
+import { StatusDot } from "../../../src/ui/status-dot";
+import { Text } from "../../../src/ui/text";
+import { colors, metrics, space } from "../../../src/ui/tokens";
 
-const filterLabels: Record<InboxFilter, string> = {
-  all: "All",
-  needs_action: "Needs action",
-  active: "Active",
-  failed: "Failed",
-  notifications: "Notifications",
-};
-
-/** Durable inbox screen kept reachable as "All Activity" (rebuilt in B2). */
+/**
+ * Durable inbox screen reachable as "All Activity" from the Inbox root.
+ * Plain list with cursor pagination, native toolbar filter menu, and
+ * generation-aware refreshes so stale responses never leak across filters
+ * or accounts.
+ */
 export default function ActivityScreen() {
-  const { data: session, isPending } = useSession();
+  const { data: session, isPending: sessionPending } = useSession();
+  const signedIn = Boolean(session || isSimulatorPreview);
   const router = useRouter();
-  const [deviceReady, setDeviceReady] = useState<boolean | null>(null);
+  const margin = useScreenMargin();
+  const safeArea = useHorizontalSafeArea();
+  const measure = useTextMeasure();
+
   const [filter, setFilter] = useState<InboxFilter>("all");
   const [items, setItems] = useState<InboxItemDto[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [unresolvedCount, setUnresolvedCount] = useState(0);
-  const [loading, setLoading] = useState(true);
+  const [status, setStatus] = useState<ActivityFeedStatus>("loading");
+  const [failure, setFailure] = useState<"network" | "other">("other");
   const [refreshing, setRefreshing] = useState(false);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const mounted = useRef(true);
+  const readyRef = useRef(signedIn);
+  readyRef.current = signedIn;
+  const loadedOnce = useRef(false);
+  const refreshSequence = useRef(createRefreshSequence()).current;
+  const cursorGuard = useRef(
+    createCursorPageGuard(getInboxCacheGeneration, () => mounted.current && readyRef.current),
+  ).current;
 
   useEffect(() => {
-    if (isSimulatorPreview) {
-      setDeviceReady(true);
-      return;
-    }
-    let cancelled = false;
-    void readSecure(DEVICE_ID_KEY)
-      .then((id) => {
-        if (!cancelled) setDeviceReady(Boolean(id));
-      })
-      .catch(() => {
-        if (cancelled) return;
-        setError("Could not read saved device state. Pull down to try again.");
-        setLoading(false);
-      });
+    mounted.current = true;
     return () => {
-      cancelled = true;
+      mounted.current = false;
     };
   }, []);
 
-  const load = useCallback(
-    async (cursor?: string | null) => {
-      if (isSimulatorPreview) {
-        setItems(previewItemsForFilter(filter));
-        setNextCursor(null);
-        setUnresolvedCount(previewInboxItems.filter((item) => item.needsAction).length);
-        setError(null);
-        return;
+  const loadFirstPage = useCallback(
+    async (
+      target: InboxFilter,
+      options?: { keepExistingOnError?: boolean },
+    ): Promise<"applied" | "superseded" | "inactive"> => {
+      cursorGuard.invalidate();
+      try {
+        return await runGenerationAwareRefresh({
+          sequence: refreshSequence,
+          getGeneration: getInboxCacheGeneration,
+          isActive: () => mounted.current && readyRef.current,
+          fetch: async () => {
+            const directoryGeneration = getDirectoryGeneration();
+            if (isSimulatorPreview) {
+              return {
+                items: previewItemsForFilter(target),
+                nextCursor: null as string | null,
+                unresolvedCount: previewInboxItems.filter((item) => item.needsAction).length,
+                directoryGeneration,
+              };
+            }
+            const result = await api.listInbox(target);
+            return {
+              items: result.items,
+              nextCursor: result.nextCursor,
+              unresolvedCount: result.unresolvedCount,
+              directoryGeneration,
+            };
+          },
+          apply: (result, _generation, checkStatus) => {
+            if (checkStatus() !== "apply" || !mounted.current) return false;
+            setItems(mergeActivityPage([], result.items, false));
+            setNextCursor(result.nextCursor);
+            setUnresolvedCount(result.unresolvedCount);
+            setStatus("idle");
+            loadedOnce.current = true;
+            if (!isSimulatorPreview && result.directoryGeneration === getDirectoryGeneration()) {
+              void refreshDirectory().catch(() => {});
+            }
+            return true;
+          },
+        });
+      } catch (error) {
+        if (mounted.current && readyRef.current) {
+          if (options?.keepExistingOnError && itemsRef.current.length > 0) {
+            setStatus((current) =>
+              current === "more" || current === "loading" ? "idle" : current,
+            );
+          } else {
+            setFailure(isNetworkError(error) ? "network" : "other");
+            setStatus("error");
+          }
+        }
+        return "applied";
       }
-      const directoryGeneration = getDirectoryGeneration();
-      const result = await api.listInbox(filter, cursor);
-      setItems((current) => (cursor ? [...current, ...result.items] : result.items));
-      setNextCursor(result.nextCursor);
-      setUnresolvedCount(result.unresolvedCount);
-      if (directoryGeneration === getDirectoryGeneration()) {
-        void refreshDirectory().catch(() => {});
-      }
-      setError(null);
     },
-    [filter],
+    [cursorGuard, refreshSequence],
   );
 
   useFocusEffect(
     useCallback(() => {
-      if ((!session && !isSimulatorPreview) || !deviceReady) return;
-      setLoading(true);
-      void load()
-        .catch((reason) =>
-          setError(reason instanceof Error ? reason.message : "Could not load inbox"),
-        )
-        .finally(() => setLoading(false));
-    }, [deviceReady, load, session]),
+      if (!signedIn) return;
+      if (!loadedOnce.current) setStatus("loading");
+      void loadFirstPage(filter, { keepExistingOnError: loadedOnce.current });
+    }, [filter, loadFirstPage, signedIn]),
   );
 
   useEffect(() => {
+    if (!signedIn) return;
     const subscription = Notifications.addNotificationReceivedListener(() => {
-      if ((session || isSimulatorPreview) && deviceReady) void load().catch(() => {});
+      if (mounted.current && readyRef.current) {
+        void loadFirstPage(filter, { keepExistingOnError: true });
+      }
     });
     return () => subscription.remove();
-  }, [deviceReady, load, session]);
+  }, [filter, loadFirstPage, signedIn]);
 
-  const refresh = async () => {
+  const onRefresh = async () => {
     setRefreshing(true);
     try {
-      if (!deviceReady && !isSimulatorPreview) {
-        const id = await readSecure(DEVICE_ID_KEY);
-        const ready = Boolean(id);
-        setDeviceReady(ready);
-        if (!ready) return;
-      }
-      await load();
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not load inbox");
+      await loadFirstPage(filter, { keepExistingOnError: true });
     } finally {
-      setRefreshing(false);
+      if (mounted.current) setRefreshing(false);
     }
   };
 
-  const loadMore = async () => {
-    if (!nextCursor || loadingMore) return;
-    setLoadingMore(true);
+  const loadMore = async (retry = false) => {
+    if (!canLoadMoreCursor(nextCursor, status, retry) || isSimulatorPreview || !signedIn) return;
+    const cursor = nextCursor;
+    if (!cursor) return;
+    const snap = cursorGuard.capture();
+    setStatus("more");
     try {
-      await load(nextCursor);
-    } finally {
-      setLoadingMore(false);
+      const result = await api.listInbox(filter, cursor);
+      if (!cursorGuard.isCurrent(snap)) return;
+      setItems((current) => mergeActivityPage(current, result.items, true));
+      setNextCursor(result.nextCursor);
+      setUnresolvedCount(result.unresolvedCount);
+      setStatus("idle");
+    } catch {
+      if (!cursorGuard.isCurrent(snap)) return;
+      setStatus("moreFailed");
     }
   };
 
-  if (!isPending && !session && !isSimulatorPreview) return <Redirect href="/" />;
-  if (deviceReady === false) return <Redirect href="/home" />;
+  const choose = useCallback(
+    (value: InboxFilter) => {
+      if (value === filter) return;
+      loadedOnce.current = false;
+      setItems([]);
+      setNextCursor(null);
+      setStatus("loading");
+      setFilter(value);
+    },
+    [filter],
+  );
+
+  const openDetail = useCallback(
+    (item: InboxItemDto) => {
+      router.push({ pathname: "/inbox-detail", params: { id: item.id } });
+    },
+    [router],
+  );
+
+  const renderItem = useCallback(
+    ({ item }: { item: InboxItemDto }) => (
+      <ActivityRow item={item} margin={margin} onPress={openDetail} />
+    ),
+    [margin, openDetail],
+  );
+
+  const currentFilter = activityFilterOption(filter);
+  const separatorInset = margin + ACTIVITY_AVATAR + metrics.rowAccessoryGap;
+  const Separator = useCallback(() => <PlainSeparator inset={separatorInset} />, [separatorInset]);
+
+  if (!sessionPending && !signedIn) return <Redirect href="/" />;
+
+  const header =
+    filter !== "all" ? (
+      <FilterLine label={currentFilter.label} margin={margin} onShowAll={() => choose("all")} />
+    ) : unresolvedCount > 0 && status !== "loading" && status !== "error" ? (
+      <View style={[styles.waitingLine, { paddingHorizontal: margin }]}>
+        <View style={[styles.waitingCopy, measure]}>
+          <StatusDot color="warning" size={8} />
+          <Text color="secondaryLabel" variant="footnote">
+            {`${unresolvedCount} waiting for response`}
+          </Text>
+        </View>
+        <Button
+          accessibilityHint="Filters to items needing action"
+          onPress={() => choose("needs_action")}
+          title="Show"
+          variant="plain"
+        />
+      </View>
+    ) : null;
 
   return (
-    <View style={styles.screen}>
-      <StatusBar style="auto" />
-      <ScrollView
-        contentContainerStyle={styles.list}
-        contentInsetAdjustmentBehavior="automatic"
-        refreshControl={
-          <RefreshControl
-            refreshing={refreshing}
-            onRefresh={() => void refresh()}
-            tintColor={colors.accent}
-          />
+    <>
+      <Stack.Screen options={{ title: "All Activity" }} />
+      <Stack.Toolbar placement="right">
+        <Stack.Toolbar.Menu
+          accessibilityLabel="Filter"
+          icon={
+            filter === "all"
+              ? "line.3.horizontal.decrease.circle"
+              : "line.3.horizontal.decrease.circle.fill"
+          }
+        >
+          {ACTIVITY_FILTERS.map((option) => (
+            <Stack.Toolbar.MenuAction
+              isOn={option.value === filter}
+              key={option.value}
+              onPress={() => choose(option.value)}
+            >
+              {option.label}
+            </Stack.Toolbar.MenuAction>
+          ))}
+        </Stack.Toolbar.Menu>
+      </Stack.Toolbar>
+      <FlatList
+        ItemSeparatorComponent={Separator}
+        ListEmptyComponent={
+          status === "loading" ? (
+            <LoadingState />
+          ) : status === "error" ? (
+            <ErrorState
+              network={failure === "network"}
+              onRetry={() => {
+                setStatus("loading");
+                void loadFirstPage(filter);
+              }}
+              title="Couldn’t Load Activity"
+            />
+          ) : (
+            <EmptyState message={currentFilter.message} symbol="tray" title={currentFilter.empty} />
+          )
         }
-      >
-        {unresolvedCount > 0 ? (
-          <View style={styles.header}>
-            <View style={styles.actionCount}>
-              <Text style={styles.actionCountText}>{unresolvedCount} waiting</Text>
+        ListFooterComponent={
+          status === "more" ? (
+            <View style={styles.footer}>
+              <ActivityIndicator accessibilityLabel="Loading more" />
             </View>
-          </View>
-        ) : null}
-        <View style={styles.filters}>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false}>
-            {INBOX_FILTERS.map((value) => {
-              const selected = value === filter;
-              return (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityState={{ selected }}
-                  key={value}
-                  onPress={() => setFilter(value)}
-                  style={[styles.filter, selected && styles.filterSelected]}
-                >
-                  <Text style={[styles.filterText, selected && styles.filterTextSelected]}>
-                    {filterLabels[value]}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </ScrollView>
-        </View>
-        {loading ? <ActivityIndicator color={colors.accent} style={styles.loader} /> : null}
-        {!loading && error ? <Text style={styles.empty}>{error}</Text> : null}
-        {!loading && !error && items.length === 0 ? (
-          <View style={styles.emptyWrap}>
-            <SymbolView name="tray" size={30} tintColor={colors.soft} />
-            <Text style={styles.emptyTitle}>Nothing here yet</Text>
-            <Text style={styles.empty}>New notifications and activity will stay here.</Text>
-          </View>
-        ) : null}
-        {items.map((item) => (
-          <InboxRow
-            item={item}
-            key={item.id}
-            onPress={() => router.push({ pathname: "/inbox-detail", params: { id: item.id } })}
-          />
-        ))}
-        {nextCursor ? (
-          <Pressable
-            accessibilityRole="button"
-            disabled={loadingMore}
-            onPress={() => void loadMore()}
-            style={({ pressed }) => [styles.more, pressed && styles.pressed]}
-          >
-            {loadingMore ? (
-              <ActivityIndicator color={colors.accent} />
-            ) : (
-              <Text style={styles.moreText}>Load older</Text>
-            )}
-          </Pressable>
-        ) : null}
-      </ScrollView>
-    </View>
+          ) : status === "moreFailed" ? (
+            <View style={styles.footer}>
+              <Text align="center" color="secondaryLabel" variant="footnote">
+                Couldn’t load older activity.
+              </Text>
+              <Button onPress={() => void loadMore(true)} title="Try Again" variant="plain" />
+            </View>
+          ) : null
+        }
+        ListHeaderComponent={header}
+        contentContainerStyle={safeArea}
+        contentInsetAdjustmentBehavior="automatic"
+        data={status === "loading" ? [] : items}
+        initialNumToRender={12}
+        keyExtractor={(item) => item.id}
+        onEndReached={() => void loadMore()}
+        onEndReachedThreshold={0.4}
+        refreshControl={
+          status === "loading" ? undefined : (
+            <RefreshControl onRefresh={() => void onRefresh()} refreshing={refreshing} />
+          )
+        }
+        renderItem={renderItem}
+        style={styles.list}
+        windowSize={7}
+      />
+    </>
   );
-}
-
-function InboxRow({ item, onPress }: { item: InboxItemDto; onPress: () => void }) {
-  return (
-    <Pressable
-      accessibilityRole="button"
-      onPress={onPress}
-      style={({ pressed }) => [styles.row, pressed && styles.pressed]}
-    >
-      <View style={styles.avatarWrap}>
-        {item.sourceImageUrl ? (
-          <Image source={{ uri: item.sourceImageUrl }} style={styles.avatar} />
-        ) : (
-          <View style={styles.avatarFallback}>
-            <Text style={styles.avatarText}>{item.sourceName.slice(0, 1).toUpperCase()}</Text>
-          </View>
-        )}
-        {!item.readAt ? <View style={styles.unreadDot} /> : null}
-      </View>
-      <View style={styles.rowCopy}>
-        <View style={styles.rowTop}>
-          <Text numberOfLines={1} style={styles.rowTitle}>
-            {item.title}
-          </Text>
-          <Text style={styles.time}>{formatTime(item.occurredAt)}</Text>
-        </View>
-        <Text numberOfLines={1} style={styles.meta}>
-          {item.sourceName} · {kindLabel(item.kind)}
-        </Text>
-        <Text numberOfLines={2} style={styles.body}>
-          {item.body}
-        </Text>
-        <View style={styles.stateLine}>
-          <View style={[styles.stateDot, stateDot(item)]} />
-          <Text style={styles.state}>
-            {item.needsAction ? "Needs action" : (item.result ?? item.status)}
-          </Text>
-        </View>
-      </View>
-      <SymbolView name="chevron.right" size={12} tintColor={colors.soft} weight="semibold" />
-    </Pressable>
-  );
-}
-
-function kindLabel(kind: InboxItemDto["kind"]) {
-  if (kind === "live_activity") return "Live Activity";
-  if (kind === "interaction") return "Interaction";
-  return "Notification";
-}
-
-function formatTime(value: string) {
-  const date = new Date(value);
-  return date.toDateString() === new Date().toDateString()
-    ? date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
-    : date.toLocaleDateString([], { month: "short", day: "numeric" });
-}
-
-function stateDot(item: InboxItemDto) {
-  if (item.needsAction) return { backgroundColor: colors.warning };
-  if (isInboxItemDeliveryFailure(item)) return { backgroundColor: colors.danger };
-  if (isInboxItemActive(item)) return { backgroundColor: colors.accent };
-  return { backgroundColor: colors.soft };
 }
 
 const styles = StyleSheet.create({
-  screen: { flex: 1, backgroundColor: colors.paper },
-  header: {
+  list: {
+    flex: 1,
+    backgroundColor: colors.background,
+  },
+  waitingLine: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 8,
-    paddingTop: 4,
-    paddingBottom: 12,
-  },
-  actionCount: {
-    paddingHorizontal: 11,
-    paddingVertical: 7,
-    borderRadius: 14,
-    backgroundColor: colors.accentSoft,
-  },
-  actionCountText: { color: colors.accent, fontFamily: fonts.semibold, fontSize: 11 },
-  filters: {
-    minHeight: 46,
-    marginHorizontal: -20,
-    paddingLeft: 18,
+    justifyContent: "space-between",
+    gap: space.xs,
+    paddingVertical: space.xxs,
     borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: colors.line,
+    borderBottomColor: colors.separator,
   },
-  filter: { marginRight: 7, paddingHorizontal: 13, paddingVertical: 8, borderRadius: 16 },
-  filterSelected: { backgroundColor: colors.accentSoft },
-  filterText: { color: colors.muted, fontFamily: fonts.medium, fontSize: 12 },
-  filterTextSelected: { color: colors.accent },
-  list: { paddingHorizontal: 20, paddingBottom: 28 },
-  loader: { paddingVertical: 40 },
-  row: {
-    minHeight: 105,
+  waitingCopy: {
+    minWidth: 0,
+    flex: 1,
     flexDirection: "row",
     alignItems: "center",
-    gap: 11,
-    paddingVertical: 14,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: colors.line,
+    gap: space.xs,
   },
-  pressed: { opacity: 0.62 },
-  avatarWrap: { alignSelf: "flex-start", marginTop: 2 },
-  avatar: { width: 38, height: 38, borderRadius: 19 },
-  avatarFallback: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
+  footer: {
     alignItems: "center",
-    justifyContent: "center",
-    backgroundColor: colors.accentSoft,
+    gap: space.xs,
+    paddingVertical: space.l,
   },
-  avatarText: { color: colors.accent, fontFamily: fonts.semibold, fontSize: 13 },
-  unreadDot: {
-    position: "absolute",
-    right: -1,
-    bottom: -1,
-    width: 9,
-    height: 9,
-    borderRadius: 5,
-    borderWidth: 2,
-    borderColor: colors.paper,
-    backgroundColor: colors.accent,
-  },
-  rowCopy: { minWidth: 0, flex: 1 },
-  rowTop: { flexDirection: "row", alignItems: "baseline", gap: 8 },
-  rowTitle: { minWidth: 0, flex: 1, color: colors.ink, fontFamily: fonts.semibold, fontSize: 14 },
-  time: { color: colors.soft, fontFamily: fonts.regular, fontSize: 10 },
-  meta: { marginTop: 2, color: colors.soft, fontFamily: fonts.regular, fontSize: 11 },
-  body: {
-    marginTop: 5,
-    color: colors.muted,
-    fontFamily: fonts.regular,
-    fontSize: 13,
-    lineHeight: 18,
-  },
-  stateLine: { marginTop: 6, flexDirection: "row", alignItems: "center", gap: 5 },
-  stateDot: { width: 6, height: 6, borderRadius: 3 },
-  state: {
-    color: colors.soft,
-    fontFamily: fonts.medium,
-    fontSize: 10,
-    textTransform: "capitalize",
-  },
-  emptyWrap: { alignItems: "center", paddingTop: 84 },
-  emptyTitle: { marginTop: 14, color: colors.ink, fontFamily: fonts.semibold, fontSize: 18 },
-  empty: {
-    marginTop: 6,
-    color: colors.muted,
-    fontFamily: fonts.regular,
-    fontSize: 13,
-    textAlign: "center",
-  },
-  more: { minHeight: 50, alignItems: "center", justifyContent: "center", marginTop: 14 },
-  moreText: { color: colors.accent, fontFamily: fonts.semibold, fontSize: 13 },
 });

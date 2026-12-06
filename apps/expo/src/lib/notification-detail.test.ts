@@ -1,9 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   clearNotificationDetail,
   detailFromNotification,
   getNotificationDetail,
   setNotificationDetail,
+  subscribeNotificationDetail,
 } from "./notification-detail";
 
 describe("notification detail routing", () => {
@@ -45,5 +46,41 @@ describe("notification detail routing", () => {
     expect(getNotificationDetail()).toEqual(detail);
     clearNotificationDetail();
     expect(getNotificationDetail()).toBeNull();
+  });
+
+  it("notifies subscribers on warm updates and clear, and stops after unsubscribe", () => {
+    const listener = vi.fn();
+    const unsubscribe = subscribeNotificationDetail(listener);
+
+    const first = {
+      eventId: "evt_1",
+      title: "First",
+      body: "Body 1",
+      sourceName: "CI",
+      avatarUrl: null,
+      receivedAt: new Date(1000).toISOString(),
+    };
+    const second = {
+      eventId: "evt_2",
+      title: "Second",
+      body: "Body 2",
+      sourceName: "Deploy",
+      avatarUrl: null,
+      receivedAt: new Date(2000).toISOString(),
+    };
+
+    setNotificationDetail(first);
+    setNotificationDetail(second);
+    expect(getNotificationDetail()).toEqual(second);
+    expect(listener).toHaveBeenCalledTimes(2);
+
+    clearNotificationDetail();
+    clearNotificationDetail(); // No-op once already null.
+    expect(listener).toHaveBeenCalledTimes(3);
+
+    unsubscribe();
+    setNotificationDetail(first);
+    expect(listener).toHaveBeenCalledTimes(3);
+    clearNotificationDetail();
   });
 });

@@ -35,7 +35,7 @@ import {
   setCurrentPath,
   useNavigationForLinks,
 } from "../src/lib/navigation";
-import { setNotificationDetail } from "../src/lib/notification-detail";
+import { clearNotificationDetail, setNotificationDetail } from "../src/lib/notification-detail";
 import {
   createNotificationTapGate,
   handleQueueFullActionError,
@@ -188,6 +188,7 @@ export default function RootLayout() {
     // the notification tap gate first so taps during the transition wait instead
     // of being wiped by `leaveAppTo("/")`, then clear user-A routes.
     if (previous && previous !== resolvedUserId) {
+      clearNotificationDetail();
       tapGate.current?.setReady(false);
       leaveAppTo("/");
     }
