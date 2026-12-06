@@ -55,12 +55,19 @@ export function resolveAuthStorage(probe?: () => string | null): {
 
 const { storage, anonymousPreview } = resolveAuthStorage();
 
+export const AUTH_STORAGE_PREFIX = "hark";
+/** Storage keys used by `@better-auth/expo` (`expoClient` in `@better-auth/expo/dist/client.js`). */
+export const AUTH_COOKIE_STORAGE_KEY = `${AUTH_STORAGE_PREFIX}_cookie`;
+export const AUTH_SESSION_DATA_STORAGE_KEY = `${AUTH_STORAGE_PREFIX}_session_data`;
+/** Chunk marker written by `@better-auth/expo`'s `storageAdapter` for oversized values (`\x01ba-chunks:<count>`). */
+const BETTER_AUTH_CHUNK_MARKER = `${String.fromCharCode(1)}ba-chunks:`;
+
 // The cast works around a known @better-auth/expo type mismatch against
 // better-auth's BetterAuthClientPlugin (see better-auth #2031); the plugin is
 // correct at runtime.
 const expoPlugin = expoClient({
   scheme: "shark",
-  storagePrefix: "hark",
+  storagePrefix: AUTH_STORAGE_PREFIX,
   storage,
 }) as unknown as BetterAuthClientPlugin;
 
@@ -68,6 +75,58 @@ export const authClient = createAuthClient({
   baseURL: API_URL,
   plugins: [expoPlugin],
 });
+
+async function deleteExpoAuthStorageEntry(key: string): Promise<void> {
+  const raw = await SecureStore.getItemAsync(key).catch(() => null);
+  if (raw?.startsWith(BETTER_AUTH_CHUNK_MARKER)) {
+    const count = Number(raw.slice(BETTER_AUTH_CHUNK_MARKER.length));
+    if (Number.isInteger(count) && count > 0) {
+      await Promise.allSettled(
+        Array.from({ length: count }, (_, index) => SecureStore.deleteItemAsync(`${key}.${index}`)),
+      );
+    }
+  }
+  await SecureStore.deleteItemAsync(key).catch(() => {});
+}
+
+/**
+ * Force-clears Better Auth's local Expo client state when a server sign-out
+ * request fails during provisional-session rollback: deletes the client's
+ * stored cookie and session-cache keys (including any chunked entries) in
+ * SecureStore and resets the Better Auth session atom to `null`.
+ */
+export async function clearLocalAuthSession(): Promise<void> {
+  if (!anonymousPreview) {
+    await Promise.allSettled([
+      deleteExpoAuthStorageEntry(AUTH_COOKIE_STORAGE_KEY),
+      deleteExpoAuthStorageEntry(AUTH_SESSION_DATA_STORAGE_KEY),
+    ]);
+  }
+  const sessionAtom = (
+    authClient as unknown as {
+      $store?: {
+        atoms?: {
+          session?: {
+            get: () => Record<string, unknown>;
+            set: (value: Record<string, unknown>) => void;
+          };
+        };
+      };
+    }
+  ).$store?.atoms?.session;
+  if (
+    sessionAtom &&
+    typeof sessionAtom.get === "function" &&
+    typeof sessionAtom.set === "function"
+  ) {
+    sessionAtom.set({
+      ...sessionAtom.get(),
+      data: null,
+      error: null,
+      isPending: false,
+    });
+  }
+}
 
 /** Session cookie header value managed by the Better Auth Expo plugin. */
 export function getCookie(): string {

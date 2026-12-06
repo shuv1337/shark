@@ -33,12 +33,14 @@ vi.mock("./api", () => ({
 }));
 
 import {
+  clearDirectoryForSignOut,
+  evictAppFromDirectory,
   getDirectoryGeneration,
   publishInboxCounts,
   refreshDirectory,
   setDirectoryUser,
 } from "./app-directory";
-import { cachedApp } from "./web-apps";
+import { cacheApps, cachedApp } from "./web-apps";
 
 function makeApp(id: string, name: string): AppDto {
   return {
@@ -166,5 +168,86 @@ describe("app-directory user scoping", () => {
 
     // Badge stayed at 0; nothing from user A wrote over it.
     expect(state.badgeCounts).toEqual([0]);
+  });
+
+  it("clearDirectoryForSignOut unconditionally bumps generation, clears web-apps cache, and resets badge to 0", () => {
+    setDirectoryUser("user_a");
+    const genA = getDirectoryGeneration();
+    expect(cacheApps([makeApp("app_a", "A")], genA)).toBe(true);
+    expect(cachedApp("app_a")?.name).toBe("A");
+    state.badgeCounts.length = 0;
+
+    clearDirectoryForSignOut();
+    expect(getDirectoryGeneration()).toBeGreaterThan(genA);
+    expect(cachedApp("app_a")).toBeUndefined();
+    expect(cacheApps([makeApp("app_late", "Late")], genA)).toBe(false);
+    expect(state.badgeCounts).toEqual([0]);
+
+    // Calling clearDirectoryForSignOut again while already signed out still resets badge to 0.
+    state.badgeCounts.length = 0;
+    clearDirectoryForSignOut();
+    expect(state.badgeCounts).toEqual([0]);
+  });
+
+  it("evicts a cached app from both directory and web-apps cache on authoritative 404 (and ignores stale generations)", async () => {
+    const app1 = makeApp("app_deleted", "Deleted App");
+    const app2 = makeApp("app_kept", "Kept App");
+    state.listApps.mockResolvedValueOnce({ apps: [app1, app2] });
+
+    setDirectoryUser("user_a");
+    const genA = getDirectoryGeneration();
+    const loaded = await refreshDirectory();
+    expect(loaded?.apps.map((a) => a.id)).toEqual(["app_deleted", "app_kept"]);
+    expect(cachedApp("app_deleted")?.name).toBe("Deleted App");
+
+    // Stale generation 404 must not evict active user's entry.
+    expect(evictAppFromDirectory("app_deleted", genA - 1)).toBe(false);
+    expect(cachedApp("app_deleted")?.name).toBe("Deleted App");
+
+    // Authoritative 404 for current generation evicts from web-apps cache and directory.
+    expect(evictAppFromDirectory("app_deleted", genA)).toBe(true);
+    expect(cachedApp("app_deleted")).toBeUndefined();
+    expect(cachedApp("app_kept")?.name).toBe("Kept App");
+
+    // Subsequent directory reload preserves the evicted list without reviving app_deleted.
+    state.listApps.mockResolvedValueOnce({ apps: [app2] });
+    const reloaded = await refreshDirectory();
+    const publishedApps = reloaded?.apps.map((a) => a.id);
+    expect(publishedApps).toEqual(["app_kept"]);
+  });
+
+  it("prevents directory loads started before a 404 eviction from re-adding the evicted id, while allowing loads started after eviction to restore it", async () => {
+    const appEvicted = makeApp("app_evicted", "Evicted App");
+    const appKept = makeApp("app_kept", "Kept App");
+
+    let resolvePreEvictionLoad!: (value: { apps: AppDto[] }) => void;
+    const preEvictionLoadPromise = new Promise<{ apps: AppDto[] }>((resolve) => {
+      resolvePreEvictionLoad = resolve;
+    });
+
+    state.listApps
+      .mockReturnValueOnce(preEvictionLoadPromise)
+      .mockResolvedValueOnce({ apps: [appEvicted, appKept] });
+
+    setDirectoryUser("user_a");
+    const genA = getDirectoryGeneration();
+
+    // Start directory load #1 BEFORE the authoritative 404 eviction occurs.
+    const loadBeforeEviction = refreshDirectory();
+
+    // Authoritative 404 evicts app_evicted while load #1 is still in flight.
+    evictAppFromDirectory("app_evicted", genA);
+
+    // Load #1 resolves with stale list containing app_evicted -> must NOT re-add it.
+    resolvePreEvictionLoad({ apps: [appEvicted, appKept] });
+    const firstResult = await loadBeforeEviction;
+    expect(firstResult?.apps.map((a) => a.id)).toEqual(["app_kept"]);
+    expect(cachedApp("app_evicted")).toBeUndefined();
+    expect(cachedApp("app_kept")?.name).toBe("Kept App");
+
+    // Load #2 starts AFTER the eviction and returns app_evicted -> may restore it.
+    const secondResult = await refreshDirectory();
+    expect(secondResult?.apps.map((a) => a.id)).toEqual(["app_evicted", "app_kept"]);
+    expect(cachedApp("app_evicted")?.name).toBe("Evicted App");
   });
 });

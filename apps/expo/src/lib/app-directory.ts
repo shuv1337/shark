@@ -8,7 +8,7 @@ import { api, type OncallMeDto } from "./api";
 import { previewApps, previewOncallMe, previewTeams } from "./inbox-preview";
 import { previewPending, previewProjects } from "./project-preview";
 import { onPageClaimed } from "./teams";
-import { cacheApps, cachedApp, clearCachedApps } from "./web-apps";
+import { cacheApps, cachedApp, evictCachedApp, setAppCacheScope } from "./web-apps";
 
 /**
  * Shared snapshot for tab bar badges, the pages accessory, the Apps and Teams
@@ -62,6 +62,13 @@ interface UnreadChange {
 }
 const unreadChanges = new Set<UnreadChange>();
 
+/**
+ * Per-app authoritative 404 eviction epoch (`loadsStarted` at the time of
+ * eviction). Directory loads started at or before that epoch must not re-add
+ * the evicted id; a load started strictly after the eviction may restore it.
+ */
+const evictedAppAtLoad = new Map<string, number>();
+
 function unreadNotYetLoaded(): number {
   let total = 0;
   for (const change of unreadChanges) total += change.delta;
@@ -111,7 +118,8 @@ export function setDirectoryUser(userId: string | null, options?: { notify?: boo
   queued = null;
   lastRefreshAt = 0;
   unreadChanges.clear();
-  clearCachedApps();
+  evictedAppAtLoad.clear();
+  setAppCacheScope(userId, scopeGeneration);
   if (userId === null && previousUserId !== null) {
     setAppBadgeCount(0);
   }
@@ -122,6 +130,30 @@ export function setDirectoryUser(userId: string | null, options?: { notify?: boo
     notify();
   }
   return true;
+}
+
+/**
+ * Unconditionally clears the directory, bumps the account generation, clears
+ * the per-user web-apps cache, notifies listeners (inbox-cache, retry queue),
+ * and resets the OS badge to `0` through the single directory badge path.
+ * Used by sign-out and account deletion so cleanup is complete even if
+ * `activeUserId` was already `null`.
+ */
+export function clearDirectoryForSignOut(): void {
+  activeUserId = null;
+  scopeGeneration += 1;
+  current = null;
+  currentJson = "";
+  failed = false;
+  inflight = null;
+  queued = null;
+  lastRefreshAt = 0;
+  unreadChanges.clear();
+  evictedAppAtLoad.clear();
+  setAppCacheScope(null, scopeGeneration);
+  setAppBadgeCount(0);
+  for (const listener of userChangeListeners) listener(null);
+  notify();
 }
 
 export function getDirectoryGeneration(): number {
@@ -137,6 +169,27 @@ export function publishDirectory(directory: Directory): void {
     currentJson = json;
   }
   if (changed) notify();
+}
+
+/**
+ * Evicts a single app from the per-user web-apps cache and the active
+ * directory snapshot (e.g. after an authoritative 404 from `GET /api/apps/:id`).
+ * Records the current load epoch for `id` so any in-flight directory load
+ * started before this eviction cannot re-add it. Ignores stale calls whose
+ * `expectedGeneration` does not match the active user.
+ */
+export function evictAppFromDirectory(id: string, expectedGeneration?: number): boolean {
+  if (expectedGeneration !== undefined && expectedGeneration !== scopeGeneration) return false;
+  evictedAppAtLoad.set(id, loadsStarted);
+  let removed = evictCachedApp(id, scopeGeneration);
+  if (current) {
+    const nextApps = current.apps.filter((app) => app.id !== id);
+    if (nextApps.length !== current.apps.length) {
+      removed = true;
+      publishDirectory({ ...current, apps: nextApps });
+    }
+  }
+  return removed;
 }
 
 export function publishInboxCounts(
@@ -261,12 +314,20 @@ function startLoad(generation: number, preview: boolean): Promise<Directory | nu
     .then(({ directory: loaded, countsLoaded }) => {
       // Ignore results from a load started for a previous user or before sign-out.
       if (generation !== scopeGeneration || loadUserId !== activeUserId) return null;
-      cacheApps(loaded.apps);
+      const apps = loaded.apps.filter((app) => {
+        const evictedAt = evictedAppAtLoad.get(app.id);
+        return evictedAt === undefined || loadNumber > evictedAt;
+      });
+      for (const [evictedId, evictedAt] of evictedAppAtLoad) {
+        if (loadNumber > evictedAt) evictedAppAtLoad.delete(evictedId);
+      }
+      cacheApps(apps, generation);
       for (const change of unreadChanges) {
         if (change.includedFrom <= loadNumber) unreadChanges.delete(change);
       }
       const directory = {
         ...loaded,
+        apps,
         unread: Math.max(0, loaded.unread + unreadNotYetLoaded()),
       };
       publishDirectory(directory);

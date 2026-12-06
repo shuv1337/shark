@@ -2,10 +2,13 @@ import type * as Notifications from "expo-notifications";
 import { describe, expect, it, vi } from "vitest";
 import { QueueFullError } from "./api-error";
 import {
+  clearPendingNotificationTaps,
   createNotificationResponseHandler,
   createNotificationTapGate,
   handleQueueFullActionError,
+  isNotificationTapGateReady,
   QUEUE_FULL_NOTIFICATION_BODY,
+  registerNotificationTapGateReset,
   shouldOpenNotificationDestination,
 } from "./notification-response-handler";
 
@@ -231,5 +234,170 @@ describe("cold-launch notification tap gate", () => {
     await vi.waitFor(() => expect(alert).toHaveBeenCalledTimes(1));
     expect(alert.mock.calls[0]?.[0]).toBe("Not Sent");
     expect(scheduleLocalNotification).toHaveBeenCalledTimes(2);
+  });
+
+  it("drops queued taps and pending HARK_ESCALATE actions on clearPending / sign-out (issue #180)", async () => {
+    const handle = vi.fn(async () => {});
+    const clearLast = vi.fn(async () => {});
+    const gate = createNotificationTapGate({
+      handle,
+      clearLastNotificationResponse: clearLast,
+    });
+    const unregister = registerNotificationTapGateReset(() => gate.clearPending());
+
+    // Queue both a regular tap and a HARK_ESCALATE action while unready.
+    gate.receiveLaunch(response("expo.modules.notifications.actions.DEFAULT", "tap-user-a"));
+    gate.receiveLive(response("HARK_ESCALATE", "escalate-user-a"));
+    expect(handle).not.toHaveBeenCalled();
+
+    // Sign-out / account deletion clears pending tap/escalation state.
+    clearPendingNotificationTaps();
+    expect(clearLast).toHaveBeenCalledTimes(1);
+
+    // Later when User B becomes ready, User A's queued taps must NOT fire.
+    gate.setReady(true);
+    await Promise.resolve();
+    expect(handle).not.toHaveBeenCalled();
+
+    unregister();
+  });
+
+  it("invalidates a tap accepted before sign-out whose deferred afterSheets navigation resolves after sign-out", async () => {
+    let generation = 1;
+    let releaseSheet!: () => void;
+    const sheetClosed = new Promise<void>((resolve) => {
+      releaseSheet = resolve;
+    });
+    const onClear = vi.fn();
+    const navigated: string[] = [];
+
+    const gate = createNotificationTapGate({
+      getGeneration: () => generation,
+      onClear,
+      handle: async (_resp, context) => {
+        // Mirrors goTo(..., { shouldProceed: context.isCurrent }) waiting for sheet close.
+        void sheetClosed.then(() => {
+          if (!context.isCurrent()) return;
+          navigated.push("/web/app_user_a");
+        });
+      },
+    });
+    gate.setReady(true);
+
+    // Tap accepted under User A (generation 1) while a sheet is closing.
+    gate.receiveLive(response("expo.modules.notifications.actions.DEFAULT", "tap-before-signout"));
+    await Promise.resolve();
+
+    // Sign-out happens before sheet finishes closing.
+    generation = 2;
+    gate.clearPending();
+    expect(onClear).toHaveBeenCalledTimes(1);
+
+    // Sheet finally closes -> deferred navigation sees !context.isCurrent() and drops it.
+    releaseSheet();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(navigated).toEqual([]);
+  });
+
+  it("holds taps during Apple exchange and delivers them on confirmed sign-in, or drops them by policy after rollback", async () => {
+    // Success path: tap arrives while Apple exchange is in progress (effectiveSession is still null).
+    let signedIn = false;
+    const openedOnSuccess: string[] = [];
+    const successGate = createNotificationTapGate({
+      handle: async () => {
+        if (shouldOpenNotificationDestination("/inbox-detail?id=ibox%3Aevent%3A42", signedIn)) {
+          openedOnSuccess.push("/inbox-detail?id=ibox%3Aevent%3A42");
+        }
+      },
+    });
+
+    const readyDuringExchange = isNotificationTapGateReady({
+      navigatorReady: true,
+      cleanupPending: false,
+      sessionPending: false,
+      exchangePending: true,
+      hasEffectiveSession: false,
+      isSimulatorPreview: false,
+      inAppReady: false,
+    });
+    expect(readyDuringExchange).toBe(false);
+    successGate.setReady(readyDuringExchange);
+
+    successGate.receiveLive(response("expo.modules.notifications.actions.DEFAULT", "tap-exchange"));
+    await Promise.resolve();
+    expect(openedOnSuccess).toEqual([]);
+
+    // Confirmed sign-in: exchange completes and tabs mount -> gate opens and drains held tap.
+    signedIn = true;
+    const readyAfterSignIn = isNotificationTapGateReady({
+      navigatorReady: true,
+      cleanupPending: false,
+      sessionPending: false,
+      exchangePending: false,
+      hasEffectiveSession: true,
+      isSimulatorPreview: false,
+      inAppReady: true,
+    });
+    expect(readyAfterSignIn).toBe(true);
+    successGate.setReady(readyAfterSignIn);
+    await vi.waitFor(() => expect(openedOnSuccess).toEqual(["/inbox-detail?id=ibox%3Aevent%3A42"]));
+
+    // Rollback path: tap arrives during exchange, then exchange fails and rolls back to signed-out.
+    let signedInRollback = false;
+    const openedAfterRollback: string[] = [];
+    const rollbackHandled = vi.fn(async () => {
+      if (shouldOpenNotificationDestination("/web/app_1", signedInRollback)) {
+        openedAfterRollback.push("/web/app_1");
+      }
+    });
+    const rollbackGate = createNotificationTapGate({ handle: rollbackHandled });
+
+    rollbackGate.setReady(
+      isNotificationTapGateReady({
+        navigatorReady: true,
+        cleanupPending: false,
+        sessionPending: false,
+        exchangePending: true,
+        hasEffectiveSession: false,
+        isSimulatorPreview: false,
+        inAppReady: false,
+      }),
+    );
+    rollbackGate.receiveLive(
+      response("expo.modules.notifications.actions.DEFAULT", "tap-rollback"),
+    );
+    await Promise.resolve();
+    expect(rollbackHandled).not.toHaveBeenCalled();
+
+    // Rollback finishes: exchangePending becomes false while signed out -> ready becomes true,
+    // tap drains through signed-out policy and is dropped without navigating.
+    signedInRollback = false;
+    const readyAfterRollback = isNotificationTapGateReady({
+      navigatorReady: true,
+      cleanupPending: false,
+      sessionPending: false,
+      exchangePending: false,
+      hasEffectiveSession: false,
+      isSimulatorPreview: false,
+      inAppReady: false,
+    });
+    expect(readyAfterRollback).toBe(true);
+    rollbackGate.setReady(readyAfterRollback);
+    await vi.waitFor(() => expect(rollbackHandled).toHaveBeenCalledTimes(1));
+    expect(openedAfterRollback).toEqual([]);
+
+    // Also verify cleanupPending keeps gate unready.
+    expect(
+      isNotificationTapGateReady({
+        navigatorReady: true,
+        cleanupPending: true,
+        sessionPending: false,
+        exchangePending: false,
+        hasEffectiveSession: false,
+        isSimulatorPreview: false,
+        inAppReady: false,
+      }),
+    ).toBe(false);
   });
 });

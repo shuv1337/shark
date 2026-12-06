@@ -66,6 +66,7 @@ export function nextStackEpoch(
  * mounted underneath.
  */
 export function leaveAppTo(href: "/" | "/home"): void {
+  cancelPendingNavigation();
   if (router.canDismiss()) router.dismissAll();
   router.replace(href);
 }
@@ -370,6 +371,11 @@ export function afterSheets(open: () => void): void {
 let latestRequest = 0;
 let sheetLeaving: Promise<void> | null = null;
 
+/** Invalidates any deferred `afterSheets` navigation waiting for a sheet to close. */
+export function cancelPendingNavigation(): void {
+  latestRequest += 1;
+}
+
 function whenSheetsGone(): true | Promise<boolean> {
   const request = ++latestRequest;
   const sheet = topSheet();
@@ -404,9 +410,10 @@ export function destinationPath(destination: Destination): string {
  * notification taps (detail, page, join, on-call, web app), keyboard
  * shortcuts, the pages accessory, sheet actions, and resumed invites.
  */
-export function goTo(destination: Destination): void {
+export function goTo(destination: Destination, options?: { shouldProceed?: () => boolean }): void {
   const path = normalizeSystemPath(destinationPath(destination));
   afterSheets(() => {
+    if (options?.shouldProceed && !options.shouldProceed()) return;
     if (outsideApp() && tabLinkOf(path)) return;
     if (openTabLink(path)) return;
     const href = path as Href;

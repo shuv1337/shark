@@ -5,8 +5,12 @@ const state = vi.hoisted(() => ({
   keychainThrows: true,
   pluginStorage: undefined as unknown,
   cookie: "real-cookie",
+  secureStore: new Map<string, string>(),
   session: {
-    data: { user: { id: "u1", name: "Test", email: "t@example.test" } },
+    data: { user: { id: "u1", name: "Test", email: "t@example.test" } } as {
+      user: { id: string; name: string; email: string };
+    } | null,
+    error: null as unknown,
     isPending: false,
   },
 }));
@@ -23,6 +27,10 @@ const secureStoreMock = vi.hoisted(() => ({
     return null;
   }),
   setItem: vi.fn(),
+  getItemAsync: vi.fn(async (key: string) => state.secureStore.get(key) ?? null),
+  deleteItemAsync: vi.fn(async (key: string) => {
+    state.secureStore.delete(key);
+  }),
 }));
 
 vi.mock("expo-secure-store", () => secureStoreMock);
@@ -38,6 +46,16 @@ vi.mock("better-auth/react", () => ({
   createAuthClient: vi.fn(() => ({
     getCookie: () => state.cookie,
     useSession: () => state.session,
+    $store: {
+      atoms: {
+        session: {
+          get: () => state.session,
+          set: (next: typeof state.session) => {
+            state.session = next;
+          },
+        },
+      },
+    },
   })),
 }));
 
@@ -47,6 +65,12 @@ afterEach(() => {
   state.isDevice = false;
   state.keychainThrows = true;
   state.pluginStorage = undefined;
+  state.secureStore.clear();
+  state.session = {
+    data: { user: { id: "u1", name: "Test", email: "t@example.test" } },
+    error: null,
+    isPending: false,
+  };
   (globalThis as { __DEV__?: boolean }).__DEV__ = originalDev;
   vi.resetModules();
 });
@@ -92,5 +116,26 @@ describe("auth storage and simulator preview isolation", () => {
     expect((state.pluginStorage as { getItem: unknown }).getItem).toBe(secureStoreMock.getItem);
     expect((state.pluginStorage as { setItem: unknown }).setItem).toBe(secureStoreMock.setItem);
     expect(auth.getCookie()).toBe("real-cookie");
+  });
+
+  it("clearLocalAuthSession deletes Better Auth Expo cookie/session entries (including chunks) and resets the session atom to null", async () => {
+    (globalThis as { __DEV__?: boolean }).__DEV__ = false;
+    state.isDevice = true;
+    state.keychainThrows = false;
+
+    const auth = await import("./auth");
+    const chunkMarker = `${String.fromCharCode(1)}ba-chunks:2`;
+    state.secureStore.set(auth.AUTH_COOKIE_STORAGE_KEY, chunkMarker);
+    state.secureStore.set(`${auth.AUTH_COOKIE_STORAGE_KEY}.0`, "chunk-0");
+    state.secureStore.set(`${auth.AUTH_COOKIE_STORAGE_KEY}.1`, "chunk-1");
+    state.secureStore.set(auth.AUTH_SESSION_DATA_STORAGE_KEY, '{"user":{"id":"u1"}}');
+
+    await auth.clearLocalAuthSession();
+
+    expect(state.secureStore.has(auth.AUTH_COOKIE_STORAGE_KEY)).toBe(false);
+    expect(state.secureStore.has(`${auth.AUTH_COOKIE_STORAGE_KEY}.0`)).toBe(false);
+    expect(state.secureStore.has(`${auth.AUTH_COOKIE_STORAGE_KEY}.1`)).toBe(false);
+    expect(state.secureStore.has(auth.AUTH_SESSION_DATA_STORAGE_KEY)).toBe(false);
+    expect(auth.useSession()).toEqual({ data: null, error: null, isPending: false });
   });
 });

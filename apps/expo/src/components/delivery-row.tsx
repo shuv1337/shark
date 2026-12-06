@@ -1,0 +1,147 @@
+import type { EventDto } from "@hark/contracts";
+import { memo, useState } from "react";
+import { StyleSheet, View } from "react-native";
+import { formatListDate } from "../lib/dates";
+import { deliveryStatus, deliveryStatusColor } from "../lib/delivery-status";
+import { spoken } from "../ui/a11y";
+import { SourceAvatar } from "../ui/avatar";
+import { Cell, useStackedRows } from "../ui/list";
+import { animateListChange } from "../ui/motion";
+import { StatusDot } from "../ui/status-dot";
+import { Text } from "../ui/text";
+import { type ColorName, colors, metrics, space } from "../ui/tokens";
+
+export { deliveryStatus, deliveryStatusColor };
+
+export const DELIVERY_AVATAR = 32;
+const DOT = 9;
+/** The ring that separates the status dot from the avatar. */
+const DOT_RING = 2;
+
+/**
+ * One webhook SHark received and what happened to it, used in Set Up's grouped
+ * section and in Settings › Recent Deliveries' plain list. Rows with a body
+ * expand on tap to show all of it.
+ */
+export const DeliveryRow = memo(function DeliveryRow({
+  event,
+  margin,
+  ringColor = "cell",
+}: {
+  event: EventDto;
+  /** A plain list's screen margin; grouped sections use the row padding. */
+  margin?: number;
+  /** The row's background, which the dot's ring matches. */
+  ringColor?: ColorName;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const stacked = useStackedRows();
+  const expandable = event.body.length > 0;
+  const status = deliveryStatus(event);
+  const time = formatListDate(event.createdAt);
+  const lines = expanded || stacked ? undefined : 1;
+  const timeText = (
+    <Text color="tertiaryLabel" tabular variant="footnote">
+      {time}
+    </Text>
+  );
+  return (
+    <Cell
+      accessibilityHint={expandable ? (expanded ? "Shows less" : "Shows the full text") : undefined}
+      accessibilityLabel={spoken(`${event.serviceTitle}. ${event.title}`, event.body, status, time)}
+      accessibilityState={expandable ? { expanded } : undefined}
+      accessible
+      minHeight={metrics.rowMinHeightSubtitle}
+      onPress={
+        expandable
+          ? () => {
+              animateListChange();
+              setExpanded((current) => !current);
+            }
+          : undefined
+      }
+      separatorInset={
+        (margin ?? metrics.rowPaddingHorizontal) + DELIVERY_AVATAR + metrics.rowAccessoryGap
+      }
+      style={[styles.row, margin !== undefined ? { paddingHorizontal: margin } : null]}
+    >
+      <View style={styles.avatar}>
+        <SourceAvatar name={event.serviceTitle} size={DELIVERY_AVATAR} url={event.imageUrl} />
+        <View style={[styles.dotRing, { backgroundColor: colors[ringColor] }]}>
+          <StatusDot color={deliveryStatusColor(event.status)} size={DOT} />
+        </View>
+      </View>
+      <View style={styles.copy}>
+        <View style={styles.titleLine}>
+          <Text numberOfLines={lines} style={styles.title} variant="subheadline" weight="600">
+            {event.title}
+          </Text>
+          {stacked ? null : timeText}
+        </View>
+        {expandable ? (
+          <Text color="secondaryLabel" numberOfLines={lines} variant="subheadline">
+            {event.body}
+          </Text>
+        ) : null}
+        {stacked ? (
+          <Text color="tertiaryLabel" variant="footnote">
+            {`${event.serviceTitle} · ${status}`}
+          </Text>
+        ) : (
+          <View style={styles.statusLine}>
+            <Text color="tertiaryLabel" numberOfLines={1} style={styles.source} variant="footnote">
+              {event.serviceTitle}
+            </Text>
+            <Text color="tertiaryLabel" numberOfLines={1} style={styles.status} variant="footnote">
+              {` · ${status}`}
+            </Text>
+          </View>
+        )}
+        {stacked ? timeText : null}
+      </View>
+    </Cell>
+  );
+});
+
+const styles = StyleSheet.create({
+  row: {
+    alignItems: "flex-start",
+  },
+  avatar: {
+    width: DELIVERY_AVATAR,
+    height: DELIVERY_AVATAR,
+  },
+  dotRing: {
+    position: "absolute",
+    right: -DOT_RING,
+    bottom: -DOT_RING,
+    padding: DOT_RING,
+    borderRadius: (DOT + DOT_RING * 2) / 2,
+  },
+  copy: {
+    minWidth: 0,
+    flex: 1,
+    gap: 2,
+  },
+  titleLine: {
+    flexDirection: "row",
+    alignItems: "baseline",
+    gap: space.xs,
+  },
+  title: {
+    minWidth: 0,
+    flex: 1,
+  },
+  statusLine: {
+    flexDirection: "row",
+    minWidth: 0,
+  },
+  source: {
+    minWidth: 0,
+    flexShrink: 1,
+  },
+  status: {
+    minWidth: 0,
+    flexShrink: 0.01,
+  },
+});
