@@ -35,12 +35,14 @@ vi.mock("react-native", () => ({
 
 import { redirectSystemPath } from "../../app/+native-intent";
 import {
+  cancelPendingNavigation,
   destinationPath,
   followLink,
   goTo,
   linkWhileRunning,
   nextStackEpoch,
   normalizeSystemPath,
+  rootTransitionEnded,
   SHEET_ROUTES,
   setCurrentPath,
   setNavigationRef,
@@ -415,5 +417,46 @@ describe("navigation URL table", () => {
     expect(nextStackEpoch("user_a", "user_b", 0)).toBe(1);
     // Pending session never bumps epoch.
     expect(nextStackEpoch("user_a", undefined, 2)).toBe(2);
+  });
+
+  it("drops deferred afterSheets navigation when invalidated by account exit before the sheet finishes closing", async () => {
+    const dispatch = vi.fn();
+    setNavigationRef({
+      dispatch,
+      getRootState: () => ({
+        key: "container",
+        routes: [
+          {
+            name: "__root",
+            state: {
+              key: "root-stack",
+              index: 1,
+              routes: [{ name: "(tabs)" }, { key: "settings-sheet-key", name: "settings" }],
+            },
+          },
+        ],
+      }),
+    });
+
+    let generation = 1;
+    const acceptedGen = generation;
+    // Tap accepted while Settings sheet is open: goTo starts closing sheet and defers navigation.
+    goTo("/web/app_user_a", { shouldProceed: () => generation === acceptedGen });
+    expect(dispatch).toHaveBeenCalledWith({
+      type: "POP",
+      payload: { count: undefined },
+      target: "root-stack",
+    });
+    expect(routerMock.push).not.toHaveBeenCalled();
+
+    // Sign-out happens before the sheet finishes closing.
+    generation = 2;
+    cancelPendingNavigation();
+
+    // Sheet transition finishes after sign-out -> deferred navigation must be dropped.
+    rootTransitionEnded("settings-sheet-key", true);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(routerMock.push).not.toHaveBeenCalled();
   });
 });

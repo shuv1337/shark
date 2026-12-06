@@ -260,4 +260,42 @@ describe("cold-launch notification tap gate", () => {
 
     unregister();
   });
+
+  it("invalidates a tap accepted before sign-out whose deferred afterSheets navigation resolves after sign-out", async () => {
+    let generation = 1;
+    let releaseSheet!: () => void;
+    const sheetClosed = new Promise<void>((resolve) => {
+      releaseSheet = resolve;
+    });
+    const onClear = vi.fn();
+    const navigated: string[] = [];
+
+    const gate = createNotificationTapGate({
+      getGeneration: () => generation,
+      onClear,
+      handle: async (_resp, context) => {
+        // Mirrors goTo(..., { shouldProceed: context.isCurrent }) waiting for sheet close.
+        void sheetClosed.then(() => {
+          if (!context.isCurrent()) return;
+          navigated.push("/web/app_user_a");
+        });
+      },
+    });
+    gate.setReady(true);
+
+    // Tap accepted under User A (generation 1) while a sheet is closing.
+    gate.receiveLive(response("expo.modules.notifications.actions.DEFAULT", "tap-before-signout"));
+    await Promise.resolve();
+
+    // Sign-out happens before sheet finishes closing.
+    generation = 2;
+    gate.clearPending();
+    expect(onClear).toHaveBeenCalledTimes(1);
+
+    // Sheet finally closes -> deferred navigation sees !context.isCurrent() and drops it.
+    releaseSheet();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(navigated).toEqual([]);
+  });
 });

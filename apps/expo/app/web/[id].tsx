@@ -20,9 +20,10 @@ import { HoldHint } from "../../src/components/web/hold-hint";
 import { LaunchErrorView, SigningInView } from "../../src/components/web/launch-state";
 import { WebBarItems, type WebChrome, webHeaderOptions } from "../../src/components/web/web-header";
 import { ApiError, api } from "../../src/lib/api";
-import { getDirectoryGeneration } from "../../src/lib/app-directory";
+import { getDirectoryGeneration, refreshDirectory } from "../../src/lib/app-directory";
 import { API_URL } from "../../src/lib/auth";
-import { isHttpUrl, openExternalLink } from "../../src/lib/inbox-body";
+import { alertFailure, haptic } from "../../src/lib/haptics";
+import { openExternalLink } from "../../src/lib/inbox-body";
 import { previewApps } from "../../src/lib/inbox-preview";
 import { onKeyCommand } from "../../src/lib/key-commands";
 import { useLayout } from "../../src/lib/layout";
@@ -37,10 +38,12 @@ import {
   isAppOrigin,
   isDarkColor,
   isEdgeToEdgeApp,
+  openWebExitLink,
   originOf,
   parseBridgeMessage,
   pickStripColor,
   resolveLaunchUrl,
+  revokeWebApp,
   setCachedStripColor,
   setEdgeToEdgeApp,
   webViewSource,
@@ -327,20 +330,28 @@ export default function WebAppScreen() {
           style: "destructive",
           onPress: () => {
             const generation = getDirectoryGeneration();
-            const done = () => {
-              if (mounted.current && generation === getDirectoryGeneration()) close();
-            };
             if (simulatorPreview) {
               cacheApps([{ ...targetApp, consentedAt: null }], generation);
-              return done();
+              if (mounted.current && generation === getDirectoryGeneration()) close();
+              return;
             }
-            void Promise.all([
-              api
-                .revokeApp(targetApp.id)
-                .then((result) => cacheApps([result.app], generation))
-                .catch(() => {}),
-              clearWebsiteDataForOrigin(targetApp.origin),
-            ]).finally(done);
+            void revokeWebApp({
+              appId: targetApp.id,
+              origin: targetApp.origin,
+              generation,
+              getGeneration: getDirectoryGeneration,
+              isMounted: () => mounted.current,
+              revokeApp: (appIdToRevoke) => api.revokeApp(appIdToRevoke),
+              clearWebsiteData: clearWebsiteDataForOrigin,
+              refreshDirectory,
+              onSuccess: () => {
+                haptic.success();
+                close();
+              },
+              onError: (cause) => {
+                alertFailure("Couldn’t Stop Signing In", cause);
+              },
+            });
           },
         },
       ],
@@ -429,33 +440,32 @@ export default function WebAppScreen() {
       });
   };
 
-  // Every top-frame exit is confirmed with its destination (with SSHuv exempt
-  // via openExternalLink); links back into SHark are dropped by the shared link policy.
+  // Dedicated web-view exit policy: blocks dangerous schemes and SHark/Hark
+  // self-links, and ALWAYS confirms everything else (including SSHuv and
+  // mailto:/tel:/sms:/other app schemes) with the shared "Open Link?" title.
   const openOutside = (url: string) => {
     if (!app) return;
     const appName = app.name;
     const signInHost = hostOf(app.origin);
-    void openExternalLink(
-      url,
-      {
-        openUrl: (target) => Linking.openURL(target),
-        confirm: (target, label) =>
-          new Promise((resolve) => {
-            const web = isHttpUrl(target);
-            Alert.alert(
-              web ? `This Link Leaves ${appName}` : "Open in Another App?",
-              web
-                ? `It opens ${label} in Safari. Your SHark sign-in stays with ${signInHost}.`
-                : `${appName} wants to open ${target}`,
-              [
-                { text: `Stay in ${appName}`, style: "cancel", onPress: () => resolve(false) },
-                { text: web ? "Open in Safari" : "Open", onPress: () => resolve(true) },
-              ],
-            );
-          }),
-      },
-      { confirmHttp: true },
-    );
+    void openWebExitLink(url, {
+      openUrl: (target) => Linking.openURL(target),
+      confirm: (destination) =>
+        new Promise((resolve) => {
+          Alert.alert(
+            "Open Link?",
+            destination.isHttp
+              ? `Open ${destination.label} in Safari? Your SHark sign-in stays with ${signInHost}.`
+              : `Open ${destination.label}? Your SHark sign-in stays with ${signInHost}.`,
+            [
+              { text: `Stay in ${appName}`, style: "cancel", onPress: () => resolve(false) },
+              {
+                text: destination.isHttp ? "Open in Safari" : "Open",
+                onPress: () => resolve(true),
+              },
+            ],
+          );
+        }),
+    });
   };
 
   const onShouldStartLoad = (request: ShouldStartLoadRequest): boolean => {

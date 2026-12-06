@@ -2,6 +2,7 @@ import type { EventDto } from "@hark/contracts";
 import { memo, useState } from "react";
 import { StyleSheet, View } from "react-native";
 import { formatListDate } from "../lib/dates";
+import { deliveryStatus, deliveryStatusColor } from "../lib/delivery-status";
 import { spoken } from "../ui/a11y";
 import { SourceAvatar } from "../ui/avatar";
 import { Cell, useStackedRows } from "../ui/list";
@@ -10,31 +11,12 @@ import { StatusDot } from "../ui/status-dot";
 import { Text } from "../ui/text";
 import { type ColorName, colors, metrics, space } from "../ui/tokens";
 
+export { deliveryStatus, deliveryStatusColor };
+
 export const DELIVERY_AVATAR = 32;
 const DOT = 9;
 /** The ring that separates the status dot from the avatar. */
 const DOT_RING = 2;
-
-/** The status dot's colour; the status line says it in words too. */
-function statusColor(status: string): ColorName {
-  if (status === "accepted" || status === "delivered") return "accent";
-  if (status === "failed") return "danger";
-  if (status === "partial" || status === "withdraw_partial") return "warning";
-  return "placeholder";
-}
-
-/** "Delivered to 2 devices", "Failed · {error}", … */
-export function deliveryStatus(event: EventDto): string {
-  if (event.status === "accepted" || event.status === "delivered") {
-    return `Delivered to ${event.deliveredCount} ${event.deliveredCount === 1 ? "device" : "devices"}`;
-  }
-  if (event.status === "withdrawn") return "Withdrawal requested";
-  if (event.status === "withdraw_partial") return "Withdrawal partially accepted";
-  if (event.status === "partial") return "Partially delivered";
-  if (event.status === "no_devices") return "No active devices";
-  if (event.status === "processing") return "Processing";
-  return event.error ? `Failed · ${event.error}` : "Failed";
-}
 
 /**
  * One webhook SHark received and what happened to it, used in Set Up's grouped
@@ -86,7 +68,7 @@ export const DeliveryRow = memo(function DeliveryRow({
       <View style={styles.avatar}>
         <SourceAvatar name={event.serviceTitle} size={DELIVERY_AVATAR} url={event.imageUrl} />
         <View style={[styles.dotRing, { backgroundColor: colors[ringColor] }]}>
-          <StatusDot color={statusColor(event.status)} size={DOT} />
+          <StatusDot color={deliveryStatusColor(event.status)} size={DOT} />
         </View>
       </View>
       <View style={styles.copy}>

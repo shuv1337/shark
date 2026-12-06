@@ -10,7 +10,13 @@ import * as SecureStore from "expo-secure-store";
 import * as SplashScreen from "expo-splash-screen";
 import { useEffect, useRef } from "react";
 import { Alert, AppState, Platform, Settings, useColorScheme } from "react-native";
-import { flushDirectoryNotifications, setDirectoryUser } from "../src/lib/app-directory";
+import { flushPendingUnregister } from "../src/lib/account";
+import {
+  flushDirectoryNotifications,
+  getDirectoryGeneration,
+  setDirectoryUser,
+} from "../src/lib/app-directory";
+import { useAppleSignInInProgress } from "../src/lib/apple-auth";
 import { useSession } from "../src/lib/auth";
 import { setHourCycle } from "../src/lib/dates";
 import { readSecure } from "../src/lib/device-storage";
@@ -27,6 +33,7 @@ import {
 } from "../src/lib/interactions";
 import { startLiveActivityTokenSync } from "../src/lib/live-activities";
 import {
+  cancelPendingNavigation,
   type Destination,
   destinationPath,
   goTo,
@@ -103,8 +110,12 @@ Notifications.setNotificationHandler({
 
 export default function RootLayout() {
   const { data: session, isPending } = useSession();
-  const sessionRef = useRef(session);
-  sessionRef.current = session;
+  const appleSignInInProgress = useAppleSignInInProgress();
+  // Hold back a provisional Apple session until `/api/apple-auth/native-token`
+  // completes so signed-in effects and stack remounts never run prematurely.
+  const effectiveSession = appleSignInInProgress ? null : session;
+  const sessionRef = useRef(effectiveSession);
+  sessionRef.current = effectiveSession;
   const pathname = usePathname();
   const colorScheme = useColorScheme();
   const largeText = useLargeText();
@@ -113,7 +124,8 @@ export default function RootLayout() {
   // so directory, inbox-cache, and retry-queue generations are already aligned
   // when screens mount and their first loads are never dropped by a later reset.
   const resolvedUserId: string | null | undefined =
-    session?.user.id ?? (isSimulatorPreview ? previewViewer.userId : isPending ? undefined : null);
+    effectiveSession?.user.id ??
+    (isSimulatorPreview ? previewViewer.userId : isPending ? undefined : null);
   if (resolvedUserId !== undefined) {
     setDirectoryUser(resolvedUserId, { notify: false });
   }
@@ -128,14 +140,17 @@ export default function RootLayout() {
     lastUserId.current = resolvedUserId;
   }
 
-  const openNotificationDestination = useRef<(destination: Destination) => void>((destination) => {
+  const openNotificationDestination = useRef<
+    (destination: Destination, isCurrent?: () => boolean) => void
+  >((destination, isCurrent) => {
     const path = destinationPath(destination);
-    if (
-      !shouldOpenNotificationDestination(path, Boolean(sessionRef.current) || isSimulatorPreview)
-    ) {
-      return;
-    }
-    goTo(destination);
+    const generation = getDirectoryGeneration();
+    const shouldProceed = () =>
+      (isCurrent ? isCurrent() : true) &&
+      generation === getDirectoryGeneration() &&
+      shouldOpenNotificationDestination(path, Boolean(sessionRef.current) || isSimulatorPreview);
+    if (!shouldProceed()) return;
+    goTo(destination, { shouldProceed });
   });
 
   useEffect(() => {
@@ -146,6 +161,8 @@ export default function RootLayout() {
   const tapGate = useRef<NotificationTapGate | null>(null);
   if (!tapGate.current) {
     tapGate.current = createNotificationTapGate({
+      getGeneration: getDirectoryGeneration,
+      onClear: cancelPendingNavigation,
       clearLastNotificationResponse: () => Notifications.clearLastNotificationResponseAsync(),
       onError: async (error) => {
         await handleQueueFullActionError(error, {
@@ -155,18 +172,22 @@ export default function RootLayout() {
             Notifications.scheduleNotificationAsync({ content, trigger: null }),
         });
       },
-      handle: async (response) => {
+      handle: async (response, context) => {
         const data = response.notification.request.content.data;
         const inboxId = inboxIdFromNotificationData(data);
         const webApp = webAppFromNotificationData(data);
         await handleNotificationResponse(response, (detail) => {
+          if (!context.isCurrent()) return;
           // App notifications open inside SHark, signed in; the web view only
           // honors `url` when it belongs to the app origin.
           if (webApp) {
-            openNotificationDestination.current({
-              pathname: "/web/[id]",
-              params: { id: webApp.appId, ...(webApp.url ? { url: webApp.url } : {}) },
-            });
+            openNotificationDestination.current(
+              {
+                pathname: "/web/[id]",
+                params: { id: webApp.appId, ...(webApp.url ? { url: webApp.url } : {}) },
+              },
+              context.isCurrent,
+            );
             return;
           }
           if (inboxId) {
@@ -174,10 +195,13 @@ export default function RootLayout() {
             if (shouldOpenNotificationDestination("/inbox-detail", signedIn)) {
               notifyInboxDetailTap(inboxId);
             }
-            openNotificationDestination.current({
-              pathname: "/inbox-detail",
-              params: { id: inboxId },
-            });
+            openNotificationDestination.current(
+              {
+                pathname: "/inbox-detail",
+                params: { id: inboxId },
+              },
+              context.isCurrent,
+            );
             return;
           }
           const activeUserId =
@@ -192,7 +216,7 @@ export default function RootLayout() {
             userId: activeUserId,
             generation: getInboxCacheGeneration(),
           });
-          openNotificationDestination.current("/notification-detail");
+          openNotificationDestination.current("/notification-detail", context.isCurrent);
         });
       },
     });
@@ -269,9 +293,10 @@ export default function RootLayout() {
   }, [pathname]);
 
   useEffect(() => {
-    if (!session) return;
+    if (!effectiveSession) return;
+    void flushPendingUnregister().catch(() => {});
     return startLiveActivityTokenSync();
-  }, [session]);
+  }, [effectiveSession]);
 
   if (!navigatorReady) return null;
 
@@ -341,6 +366,8 @@ function LaunchNotificationResponse({
   navigatorReady: boolean;
 }) {
   const { data: session, isPending } = useSession();
+  const appleSignInInProgress = useAppleSignInInProgress();
+  const effectiveSession = appleSignInInProgress ? null : session;
   const pathname = usePathname();
   const stack = useRootNavigationState()?.routes?.[0]?.state as StackState;
   const launchRead = useRef(false);
@@ -350,7 +377,7 @@ function LaunchNotificationResponse({
     if (initial) gate.receiveLaunch(initial);
   }
 
-  const signedOut = !isSimulatorPreview && !isPending && !session;
+  const signedOut = !isSimulatorPreview && !isPending && !effectiveSession;
   const inAppReady = navigatorReady && pathname !== "/" && pathname !== "/home" && rootReady(stack);
   const ready = navigatorReady && (signedOut || inAppReady);
 
@@ -360,7 +387,7 @@ function LaunchNotificationResponse({
   }, [gate, pathname, ready]);
 
   // Resume pending invites once sign-in completes and tabs are mounted.
-  const signedInReady = Boolean(session) && inAppReady;
+  const signedInReady = Boolean(effectiveSession) && inAppReady;
   useEffect(() => {
     if (!signedInReady) return;
     void readSecure(PENDING_JOIN_CODE_KEY)

@@ -34,6 +34,7 @@ vi.mock("./api", () => ({
 
 import {
   clearDirectoryForSignOut,
+  evictAppFromDirectory,
   getDirectoryGeneration,
   publishInboxCounts,
   refreshDirectory,
@@ -186,5 +187,32 @@ describe("app-directory user scoping", () => {
     state.badgeCounts.length = 0;
     clearDirectoryForSignOut();
     expect(state.badgeCounts).toEqual([0]);
+  });
+
+  it("evicts a cached app from both directory and web-apps cache on authoritative 404 (and ignores stale generations)", async () => {
+    const app1 = makeApp("app_deleted", "Deleted App");
+    const app2 = makeApp("app_kept", "Kept App");
+    state.listApps.mockResolvedValueOnce({ apps: [app1, app2] });
+
+    setDirectoryUser("user_a");
+    const genA = getDirectoryGeneration();
+    const loaded = await refreshDirectory();
+    expect(loaded?.apps.map((a) => a.id)).toEqual(["app_deleted", "app_kept"]);
+    expect(cachedApp("app_deleted")?.name).toBe("Deleted App");
+
+    // Stale generation 404 must not evict active user's entry.
+    expect(evictAppFromDirectory("app_deleted", genA - 1)).toBe(false);
+    expect(cachedApp("app_deleted")?.name).toBe("Deleted App");
+
+    // Authoritative 404 for current generation evicts from web-apps cache and directory.
+    expect(evictAppFromDirectory("app_deleted", genA)).toBe(true);
+    expect(cachedApp("app_deleted")).toBeUndefined();
+    expect(cachedApp("app_kept")?.name).toBe("Kept App");
+
+    // Subsequent directory reload preserves the evicted list without reviving app_deleted.
+    state.listApps.mockResolvedValueOnce({ apps: [app2] });
+    const reloaded = await refreshDirectory();
+    const publishedApps = reloaded?.apps.map((a) => a.id);
+    expect(publishedApps).toEqual(["app_kept"]);
   });
 });

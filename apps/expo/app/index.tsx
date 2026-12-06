@@ -12,7 +12,13 @@ import {
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { isDeviceSetUp, registerThisDevice } from "../src/lib/account";
-import { signInWithApple } from "../src/lib/apple-auth";
+import {
+  clearAppleSignInError,
+  formatAppleSignInError,
+  signInWithApple,
+  useAppleSignInError,
+  useAppleSignInInProgress,
+} from "../src/lib/apple-auth";
 import { useSession } from "../src/lib/auth";
 import { isSimulatorPreview } from "../src/lib/inbox-preview";
 import { Text } from "../src/ui/text";
@@ -31,20 +37,6 @@ const WORDMARK_MAX_SCALE = 1.4;
 const COLUMN_WIDTH = 480;
 
 /**
- * What a failed sign-in says. Native errors (they carry an `ERR_…` code)
- * read like raw Swift exceptions, so they get a plain sentence; messages from
- * the server are already written for people.
- */
-function signInError(error: unknown): string {
-  const code = typeof error === "object" && error !== null && "code" in error ? error.code : null;
-  if (typeof code === "string" && code.startsWith("ERR_")) {
-    return "Couldn’t sign in with Apple. Try again.";
-  }
-  if (error instanceof Error && error.message) return error.message;
-  return "Couldn’t sign in with Apple. Try again.";
-}
-
-/**
  * Where a signed-in launch goes: straight to the Inbox when this device
  * finished Set Up (registered, notifications allowed), refreshing its
  * registration in the background; to Set Up otherwise. If Keychain is locked
@@ -54,7 +46,10 @@ function signInError(error: unknown): string {
 function useSignedInRoute(signedIn: boolean): "/inbox" | "/home" | undefined {
   const [route, setRoute] = useState<"/inbox" | "/home">();
   useEffect(() => {
-    if (!signedIn) return;
+    if (!signedIn) {
+      setRoute(undefined);
+      return;
+    }
     if (isSimulatorPreview) {
       setRoute("/inbox");
       return;
@@ -85,15 +80,19 @@ function useSignedInRoute(signedIn: boolean): "/inbox" | "/home" | undefined {
  */
 export default function SignInScreen() {
   const { data: session, isPending } = useSession();
+  const appleSignInInProgress = useAppleSignInInProgress();
+  const storedSignInError = useAppleSignInError();
   const params = useLocalSearchParams<{ preview?: string }>();
   const insets = useSafeAreaInsets();
   const colorScheme = useColorScheme();
   const [busy, setBusy] = useState<"apple" | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [localError, setLocalError] = useState<string | null>(null);
   const signInInFlight = useRef(false);
   const scrollView = useRef<ScrollView>(null);
   const [contentHeight, setContentHeight] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(0);
+  const error = localError ?? storedSignInError;
+
   // The message runs under the pinned button at the largest text sizes on
   // small iPhones: a hairline marks the edge and the indicator flashes once.
   const scrollable = viewportHeight > 0 && contentHeight > viewportHeight - insets.top + 1;
@@ -107,12 +106,14 @@ export default function SignInScreen() {
   }, [error]);
 
   const previewingSignIn = isSimulatorPreview && params.preview === "1";
-  const effectiveSignedIn = Boolean(session) || (isSimulatorPreview && !previewingSignIn);
+  // Never start device registration or signed-in routing while Apple's
+  // native-token exchange is still provisional.
+  const isBusy = busy === "apple" || appleSignInInProgress;
+  const effectiveSignedIn =
+    (Boolean(session) && !isBusy) || (isSimulatorPreview && !previewingSignIn);
   const signedInRoute = useSignedInRoute(effectiveSignedIn);
 
-  // Keep the sign-in screen mounted until the native authorization code is
-  // exchanged and its revocation token is safely stored server-side.
-  if (effectiveSignedIn && busy !== "apple") {
+  if (effectiveSignedIn) {
     return signedInRoute ? <Redirect href={signedInRoute} /> : <View style={styles.screen} />;
   }
 
@@ -120,11 +121,12 @@ export default function SignInScreen() {
     if (signInInFlight.current) return;
     signInInFlight.current = true;
     setBusy("apple");
-    setError(null);
+    setLocalError(null);
+    clearAppleSignInError();
     try {
       await signInWithApple();
     } catch (err) {
-      setError(signInError(err));
+      setLocalError(formatAppleSignInError(err));
     } finally {
       signInInFlight.current = false;
       setBusy(null);
@@ -205,11 +207,11 @@ export default function SignInScreen() {
               buttonType={AppleAuthentication.AppleAuthenticationButtonType.CONTINUE}
               cornerRadius={radius.capsule(BUTTON_HEIGHT)}
               onPress={() => {
-                if (!busy) void continueWithApple();
+                if (!isBusy) void continueWithApple();
               }}
               style={styles.appleButton}
             />
-            {busy === "apple" ? (
+            {isBusy ? (
               <View
                 accessibilityLabel="Signing in with Apple"
                 accessible

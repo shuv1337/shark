@@ -38,6 +38,124 @@ export function isAppOrigin(url: string, origin: string): boolean {
   return originOf(url) === origin;
 }
 
+/** Schemes that web-app content must never navigate the host device to. */
+const BLOCKED_WEB_EXIT_SCHEMES = new Set(["javascript:", "data:", "file:", "blob:", "about:"]);
+
+/** Schemes pointing back into SHark or the Expo dev launcher. */
+const WEB_EXIT_SELF_SCHEMES = new Set([
+  "shark:",
+  "hark:",
+  "dev.shuv.shark:",
+  "exp+shark:",
+  "exp+shark-shuv:",
+  "exp+hark:",
+  "exp:",
+  "exps:",
+]);
+const WEB_EXIT_DEV_LAUNCHER_HOST = "expo-development-client";
+
+export interface WebExitDestination {
+  url: string;
+  isHttp: boolean;
+  /** Destination host (for HTTP/HTTPS) or scheme + target (for app schemes like mailto:/tel:/sshuv:). */
+  label: string;
+}
+
+/**
+ * Classifies a top-frame navigation leaving a web app's origin.
+ * Blocks `javascript:`, `data:`, `file:`, `blob:`, `about:`, and SHark/Hark/Expo
+ * self-links. Allows HTTP(S) and external app schemes (`mailto:`, `tel:`,
+ * `sms:`, `sshuv:`, etc.) — all of which MUST be confirmed before opening.
+ */
+function hasControlCharacter(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+export function classifyWebExitUrl(rawUrl: string): WebExitDestination | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || hasControlCharacter(trimmed)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  const protocol = parsed.protocol.toLowerCase();
+  if (BLOCKED_WEB_EXIT_SCHEMES.has(protocol)) return null;
+  if (
+    WEB_EXIT_SELF_SCHEMES.has(protocol) ||
+    parsed.hostname.toLowerCase() === WEB_EXIT_DEV_LAUNCHER_HOST
+  ) {
+    return null;
+  }
+  if (protocol === "http:" || protocol === "https:") {
+    if (!parsed.hostname) return null;
+    return { url: parsed.toString(), isHttp: true, label: parsed.host };
+  }
+  const scheme = protocol.slice(0, -1);
+  const label = parsed.host
+    ? `${scheme}://${parsed.host}`
+    : parsed.pathname
+      ? `${protocol}${parsed.pathname}`
+      : protocol;
+  return { url: trimmed, isHttp: false, label };
+}
+
+export interface OpenWebExitRuntime {
+  openUrl: (url: string) => Promise<unknown>;
+  confirm: (destination: WebExitDestination) => Promise<boolean>;
+}
+
+/**
+ * Dedicated link policy for top-frame exits from untrusted web-app content.
+ * Blocks dangerous schemes and SHark/Hark self-links, and ALWAYS confirms
+ * everything else — including SSHuv (no SSHuv exemption from web content) and
+ * `mailto:` / `tel:` / `sms:` / other external app schemes.
+ */
+export async function openWebExitLink(url: string, runtime: OpenWebExitRuntime): Promise<boolean> {
+  const destination = classifyWebExitUrl(url);
+  if (!destination) return false;
+  const approved = await runtime.confirm(destination);
+  if (!approved) return false;
+  await runtime.openUrl(destination.url).catch(() => {});
+  return true;
+}
+
+/**
+ * Revokes SHark sign-in for a web app and closes only after `revokeApp`
+ * succeeds (matching App Info); failures stay open and surface a retryable error.
+ */
+export async function revokeWebApp(params: {
+  appId: string;
+  origin: string;
+  generation: number;
+  getGeneration: () => number;
+  isMounted: () => boolean;
+  revokeApp: (appId: string) => Promise<{ app: AppDto }>;
+  clearWebsiteData: (origin: string) => Promise<void>;
+  refreshDirectory: () => Promise<unknown>;
+  onSuccess: (app: AppDto) => void;
+  onError: (error: unknown) => void;
+}): Promise<boolean> {
+  try {
+    const result = await params.revokeApp(params.appId);
+    if (!params.isMounted() || params.generation !== params.getGeneration()) return false;
+    cacheApps([result.app], params.generation);
+    await params.clearWebsiteData(params.origin).catch(() => {});
+    void params.refreshDirectory().catch(() => {});
+    params.onSuccess(result.app);
+    return true;
+  } catch (error) {
+    if (!params.isMounted() || params.generation !== params.getGeneration()) return false;
+    params.onError(error);
+    return false;
+  }
+}
+
 const APP_ID_PATTERN = /^app_[A-Za-z0-9_-]{8,64}$/;
 
 /**
@@ -410,6 +528,22 @@ export function clearCachedApps(): void {
   cache.clear();
   edgeToEdgeApps.clear();
   stripColors.clear();
+}
+
+/**
+ * Evicts a single app from the per-user web-apps cache and its visual hints
+ * (e.g. after an authoritative 404). Respects `expectedGeneration` so a stale
+ * 404 from another account cannot evict the active user's entry.
+ */
+export function evictCachedApp(id: string, expectedGeneration?: number): boolean {
+  if (expectedGeneration !== undefined && expectedGeneration !== activeCacheGeneration) {
+    return false;
+  }
+  const deleted = cache.delete(id);
+  edgeToEdgeApps.delete(id);
+  stripColors.delete(`light:${id}`);
+  stripColors.delete(`dark:${id}`);
+  return deleted;
 }
 
 export function isEdgeToEdgeApp(id: string): boolean {

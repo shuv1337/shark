@@ -7,6 +7,7 @@ import { ActionSheetIOS, Alert, findNodeHandle, StyleSheet, View } from "react-n
 import { AppIcon } from "../../src/components/app-icon";
 import { ApiError, api } from "../../src/lib/api";
 import {
+  evictAppFromDirectory,
   getDirectoryGeneration,
   refreshDirectory,
   useDirectory,
@@ -88,8 +89,15 @@ export default function AppInfoSheet() {
       })
       .catch((cause: unknown) => {
         if (!mounted.current || generation !== getDirectoryGeneration()) return;
-        if (cause instanceof ApiError && cause.status === 404) setFailure("missing");
-        else setFailure(isNetworkError(cause) ? "network" : "other");
+        if (cause instanceof ApiError && cause.status === 404) {
+          // Authoritative 404: evict stale cached entry and render "App Unavailable"
+          // ahead of any cached content.
+          evictAppFromDirectory(appId, generation);
+          setApp(null);
+          setFailure("missing");
+        } else {
+          setFailure(isNetworkError(cause) ? "network" : "other");
+        }
       });
   }, [appId]);
 
@@ -303,14 +311,14 @@ export default function AppInfoSheet() {
         <Stack.Toolbar.Button accessibilityLabel="Close" icon="xmark" onPress={close} />
       </Stack.Toolbar>
       <List>
-        {!app ? (
-          failure === "missing" ? (
-            <EmptyState
-              message="It was removed, or you no longer have access to it."
-              symbol="square.grid.2x2"
-              title="App Unavailable"
-            />
-          ) : failure ? (
+        {failure === "missing" ? (
+          <EmptyState
+            message="It was removed, or you no longer have access to it."
+            symbol="square.grid.2x2"
+            title="App Unavailable"
+          />
+        ) : !app ? (
+          failure ? (
             <ErrorState
               network={failure === "network"}
               onRetry={() => {

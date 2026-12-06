@@ -1,20 +1,24 @@
 import type { AppDto } from "@hark/contracts";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildBridgeScript,
   buildResolveScript,
   cacheApps,
   cachedApp,
+  classifyWebExitUrl,
   clearCachedApps,
+  evictCachedApp,
   fallbackTint,
   getCachedStripColor,
   hostOf,
   isAppOrigin,
   isDarkColor,
   isEdgeToEdgeApp,
+  openWebExitLink,
   parseBridgeMessage,
   pickStripColor,
   resolveLaunchUrl,
+  revokeWebApp,
   setAppCacheScope,
   setCachedStripColor,
   setEdgeToEdgeApp,
@@ -265,5 +269,159 @@ describe("per-user generation-scoped web-apps cache (issue #180)", () => {
     expect(isEdgeToEdgeApp("app_a")).toBe(false);
     expect(getCachedStripColor("app_a", "light")).toBeUndefined();
     expect(getCachedStripColor("app_a", "dark")).toBeUndefined();
+  });
+
+  it("evicts a single cached app and its visual hints only for the matching generation", () => {
+    setAppCacheScope("user_a", 20);
+    cacheApps([makeApp("app_1", "One"), makeApp("app_2", "Two")], 20);
+    setEdgeToEdgeApp("app_1", true, 20);
+    setCachedStripColor("app_1", "light", "#FFFFFF", 20);
+
+    // Wrong generation does not evict.
+    expect(evictCachedApp("app_1", 19)).toBe(false);
+    expect(cachedApp("app_1")?.name).toBe("One");
+
+    // Matching generation evicts only app_1 and its visual hints.
+    expect(evictCachedApp("app_1", 20)).toBe(true);
+    expect(cachedApp("app_1")).toBeUndefined();
+    expect(isEdgeToEdgeApp("app_1")).toBe(false);
+    expect(getCachedStripColor("app_1", "light")).toBeUndefined();
+    expect(cachedApp("app_2")?.name).toBe("Two");
+  });
+});
+
+describe("web-view exit link policy and Stop Signing In", () => {
+  it("always confirms SSHuv links from web content (no SSHuv exemption)", async () => {
+    const confirm = vi.fn(async () => false);
+    const openUrl = vi.fn(async () => {});
+
+    // Custom sshuv:// scheme asks and does not open if cancelled.
+    await expect(openWebExitLink("sshuv://box.tail.ts.net/s1", { confirm, openUrl })).resolves.toBe(
+      false,
+    );
+    expect(confirm).toHaveBeenCalledWith({
+      url: "sshuv://box.tail.ts.net/s1",
+      isHttp: false,
+      label: "sshuv://box.tail.ts.net",
+    });
+    expect(openUrl).not.toHaveBeenCalled();
+
+    // HTTPS SSHuv handoff URL also asks from web content.
+    confirm.mockResolvedValueOnce(true);
+    await expect(
+      openWebExitLink("https://sshuv.example.test/connect/box", { confirm, openUrl }),
+    ).resolves.toBe(true);
+    expect(confirm).toHaveBeenLastCalledWith({
+      url: "https://sshuv.example.test/connect/box",
+      isHttp: true,
+      label: "sshuv.example.test",
+    });
+    expect(openUrl).toHaveBeenCalledWith("https://sshuv.example.test/connect/box");
+  });
+
+  it("confirms mailto:, tel:, sms:, and external app schemes and opens them after confirmation", async () => {
+    for (const [raw, expectedLabel] of [
+      ["mailto:ops@example.com", "mailto:ops@example.com"],
+      ["tel:+15550100", "tel:+15550100"],
+      ["sms:+15550100", "sms:+15550100"],
+    ] as const) {
+      const confirm = vi.fn(async () => true);
+      const openUrl = vi.fn(async () => {});
+      await expect(openWebExitLink(raw, { confirm, openUrl })).resolves.toBe(true);
+      expect(confirm).toHaveBeenCalledWith({
+        url: raw,
+        isHttp: false,
+        label: expectedLabel,
+      });
+      expect(openUrl).toHaveBeenCalledWith(raw);
+    }
+  });
+
+  it("blocks javascript:, data:, file:, blob:, and shark/hark self-links without confirming or opening", async () => {
+    const blocked = [
+      "javascript:alert(1)",
+      "JAVASCRIPT:void(0)",
+      "data:text/html,<h1>x</h1>",
+      "file:///etc/passwd",
+      "blob:https://example.com/123",
+      "shark://settings",
+      "hark://inbox",
+      "dev.shuv.shark://apps",
+      "exp+shark-shuv://expo-development-client/?url=http://127.0.0.1:8081",
+      "https://expo-development-client/evil",
+    ];
+    for (const url of blocked) {
+      expect(classifyWebExitUrl(url)).toBeNull();
+      const confirm = vi.fn(async () => true);
+      const openUrl = vi.fn(async () => {});
+      await expect(openWebExitLink(url, { confirm, openUrl })).resolves.toBe(false);
+      expect(confirm).not.toHaveBeenCalled();
+      expect(openUrl).not.toHaveBeenCalled();
+    }
+  });
+
+  it("closes Stop Signing In only after revokeApp succeeds and surfaces retryable error on failure", async () => {
+    setAppCacheScope("user_a", 1);
+    const revokedApp = {
+      id: "app_1",
+      name: "Status",
+      url: "https://status.example.test/",
+      origin: "https://status.example.test",
+      consentedAt: null,
+    } as AppDto;
+
+    // Failure: does NOT close, calls onError so user can retry.
+    const onSuccessFail = vi.fn();
+    const onErrorFail = vi.fn();
+    const clearFail = vi.fn(async () => {});
+    const refreshFail = vi.fn(async () => {});
+    await expect(
+      revokeWebApp({
+        appId: "app_1",
+        origin: "https://status.example.test",
+        generation: 1,
+        getGeneration: () => 1,
+        isMounted: () => true,
+        revokeApp: async () => {
+          throw new Error("server unavailable");
+        },
+        clearWebsiteData: clearFail,
+        refreshDirectory: refreshFail,
+        onSuccess: onSuccessFail,
+        onError: onErrorFail,
+      }),
+    ).resolves.toBe(false);
+    expect(onSuccessFail).not.toHaveBeenCalled();
+    expect(clearFail).not.toHaveBeenCalled();
+    expect(onErrorFail).toHaveBeenCalledTimes(1);
+
+    // Success: caches revoked app, clears website data, refreshes directory, then closes.
+    const order: string[] = [];
+    await expect(
+      revokeWebApp({
+        appId: "app_1",
+        origin: "https://status.example.test",
+        generation: 1,
+        getGeneration: () => 1,
+        isMounted: () => true,
+        revokeApp: async () => {
+          order.push("revokeApp");
+          return { app: revokedApp };
+        },
+        clearWebsiteData: async () => {
+          order.push("clearWebsiteData");
+        },
+        refreshDirectory: async () => {
+          order.push("refreshDirectory");
+        },
+        onSuccess: () => {
+          order.push("close");
+        },
+        onError: vi.fn(),
+      }),
+    ).resolves.toBe(true);
+    expect(order).toEqual(["revokeApp", "clearWebsiteData", "refreshDirectory", "close"]);
+    expect(cachedApp("app_1")?.consentedAt).toBeNull();
+    setAppCacheScope(null, 0);
   });
 });

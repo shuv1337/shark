@@ -8,7 +8,7 @@ import { api, type OncallMeDto } from "./api";
 import { previewApps, previewOncallMe, previewTeams } from "./inbox-preview";
 import { previewPending, previewProjects } from "./project-preview";
 import { onPageClaimed } from "./teams";
-import { cacheApps, cachedApp, setAppCacheScope } from "./web-apps";
+import { cacheApps, cachedApp, evictCachedApp, setAppCacheScope } from "./web-apps";
 
 /**
  * Shared snapshot for tab bar badges, the pages accessory, the Apps and Teams
@@ -160,6 +160,24 @@ export function publishDirectory(directory: Directory): void {
     currentJson = json;
   }
   if (changed) notify();
+}
+
+/**
+ * Evicts a single app from the per-user web-apps cache and the active
+ * directory snapshot (e.g. after an authoritative 404 from `GET /api/apps/:id`).
+ * Ignores stale calls whose `expectedGeneration` does not match the active user.
+ */
+export function evictAppFromDirectory(id: string, expectedGeneration?: number): boolean {
+  if (expectedGeneration !== undefined && expectedGeneration !== scopeGeneration) return false;
+  let removed = evictCachedApp(id, scopeGeneration);
+  if (current) {
+    const nextApps = current.apps.filter((app) => app.id !== id);
+    if (nextApps.length !== current.apps.length) {
+      removed = true;
+      publishDirectory({ ...current, apps: nextApps });
+    }
+  }
+  return removed;
 }
 
 export function publishInboxCounts(

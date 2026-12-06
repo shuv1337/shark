@@ -128,6 +128,11 @@ export function clearPendingNotificationTaps(): void {
   for (const reset of tapGateResetters) reset();
 }
 
+export interface NotificationTapContext {
+  /** False once the account generation has changed or `clearPending()` ran after acceptance. */
+  isCurrent: () => boolean;
+}
+
 /**
  * Shares one readiness gate and one coalescing `createNotificationResponseHandler`
  * across both the live notification listener and the cold-launch response.
@@ -135,19 +140,37 @@ export function clearPendingNotificationTaps(): void {
  * queued in the launch slot instead of being dropped while `currentPath` is `"/"`.
  */
 export function createNotificationTapGate(options: {
-  handle: (response: Notifications.NotificationResponse) => Promise<void>;
+  handle: (
+    response: Notifications.NotificationResponse,
+    context: NotificationTapContext,
+  ) => Promise<void>;
   clearLastNotificationResponse?: () => void | Promise<void>;
   onError?: (error: unknown, response: Notifications.NotificationResponse) => void | Promise<void>;
+  getGeneration?: () => number;
+  onClear?: () => void;
   now?: () => number;
 }): NotificationTapGate {
-  const dispatch = createNotificationResponseHandler(options.handle, options.now);
+  let clearSeq = 0;
+  const contexts = new WeakMap<Notifications.NotificationResponse, NotificationTapContext>();
+  const dispatch = createNotificationResponseHandler(
+    (response) => options.handle(response, contexts.get(response) ?? { isCurrent: () => true }),
+    options.now,
+  );
   let ready = false;
   let pending: Array<{ response: Notifications.NotificationResponse; fromLaunch: boolean }> = [];
 
   const accept = (response: Notifications.NotificationResponse, fromLaunch: boolean) => {
+    const acceptedGeneration = options.getGeneration?.();
+    const acceptedClearSeq = clearSeq;
+    const context: NotificationTapContext = {
+      isCurrent: () =>
+        acceptedClearSeq === clearSeq &&
+        (options.getGeneration === undefined || options.getGeneration() === acceptedGeneration),
+    };
+    contexts.set(response, context);
     void dispatch(response)
       .then(() => {
-        if (fromLaunch) {
+        if (fromLaunch && context.isCurrent()) {
           return options.clearLastNotificationResponse?.();
         }
       })
@@ -184,7 +207,9 @@ export function createNotificationTapGate(options: {
       }
     },
     clearPending() {
+      clearSeq += 1;
       pending = [];
+      options.onClear?.();
       void Promise.resolve(options.clearLastNotificationResponse?.()).catch(() => {});
     },
   };
