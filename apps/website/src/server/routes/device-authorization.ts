@@ -59,7 +59,7 @@ function consumeLimit(key: string, limit: number, windowMs: number): boolean {
 }
 
 /** Without a trusted client key the shared bucket is the only honest control. */
-function rateLimited(kind: string, key: string | null, limit: number): boolean {
+export function rateLimited(kind: string, key: string | null, limit: number): boolean {
   if (key !== null && !consumeLimit(`${kind}:client:${key}`, limit, 60_000)) return true;
   return !consumeLimit(`${kind}:global`, limit * 20, 60_000);
 }

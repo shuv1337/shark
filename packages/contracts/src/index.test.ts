@@ -6,11 +6,13 @@ import {
   agentNotificationCreateSchema,
   appCreateSchema,
   appIdSchema,
+  appleDeleteAccountSchema,
   appleNativeTokenExchangeSchema,
   appOrigin,
   appUrlSchema,
   boardAskUpsertSchema,
   deviceRegisterSchema,
+  deviceUnregisterProofSchema,
   findBoardSecret,
   inboxMarkAllReadSchema,
   interactionCreateSchema,
@@ -60,6 +62,36 @@ describe("inbox lifecycle semantics", () => {
     expect(isInboxItemWithdrawn({ status: "withdrawn" })).toBe(true);
     expect(isInboxItemWithdrawn({ status: "withdraw_partial" })).toBe(true);
     expect(isInboxItemWithdrawn({ status: "partial" })).toBe(false);
+  });
+});
+
+describe("account and device removal proofs", () => {
+  it("requires the exact device and a bounded 32-byte base64url secret", () => {
+    const proof = { deviceId: "dev_fixture", unregisterSecret: "a".repeat(43) };
+    expect(deviceUnregisterProofSchema.parse(proof)).toEqual(proof);
+    for (const invalid of [
+      { expoPushToken: "synthetic" },
+      { ...proof, deviceId: "" },
+      { ...proof, unregisterSecret: "a".repeat(42) },
+      { ...proof, unregisterSecret: "a".repeat(44) },
+      { ...proof, unregisterSecret: "/".repeat(43) },
+      { ...proof, userId: "other" },
+    ]) {
+      expect(deviceUnregisterProofSchema.safeParse(invalid).success).toBe(false);
+    }
+  });
+
+  it("separates deletion from the native authorization code exchange", () => {
+    const body = { nonce: "a".repeat(64), identityToken: "synthetic" };
+    expect(appleDeleteAccountSchema.parse(body)).toEqual(body);
+    for (const invalid of [
+      { identityToken: body.identityToken, authorizationCode: "login" },
+      { ...body, nonce: "" },
+      { ...body, identityToken: "" },
+      { ...body, identityToken: "x".repeat(8193) },
+    ]) {
+      expect(appleDeleteAccountSchema.safeParse(invalid).success).toBe(false);
+    }
   });
 });
 

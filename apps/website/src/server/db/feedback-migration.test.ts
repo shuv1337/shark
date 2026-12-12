@@ -111,3 +111,24 @@ describe("0031_agent_feedback migration", () => {
     expect(database.prepare("select count(*) as n from feedback").get()).toEqual({ n: 0 });
   });
 });
+
+it("0032 preserves registered devices and requires a new registration before anonymous removal", () => {
+  const database = open();
+  runDrizzle(database, migrationsUpTo(FEEDBACK_INDEX + 1));
+  database.exec(`
+    INSERT INTO user (id, name, email, email_verified, created_at, updated_at)
+      VALUES ('owner', 'Owner', 'owner@example.test', 1, 1, 1);
+    INSERT INTO device (id, user_id, expo_push_token, created_at, last_seen_at)
+      VALUES ('dev', 'owner', 'synthetic-push-token', 1, 1);
+  `);
+  runDrizzle(database, migrationRoot);
+  expect(databaseContractIssue(database)).toBeNull();
+  expect(
+    database.prepare("SELECT id, user_id, active, unregister_secret_hash FROM device").get(),
+  ).toEqual({
+    id: "dev",
+    user_id: "owner",
+    active: 1,
+    unregister_secret_hash: null,
+  });
+});

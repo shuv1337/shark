@@ -2,6 +2,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "./api-error";
 
 const state = vi.hoisted(() => ({
+  challenge: vi.fn<() => Promise<{ nonce: string }>>(),
+  applePrompt: vi.fn(),
+  appleDelete: vi.fn(),
+  proofUnregister: vi.fn(),
   calls: [] as string[],
   secureStore: new Map<string, string>(),
   secureReadErrorKeys: new Set<string>(),
@@ -22,7 +26,9 @@ const state = vi.hoisted(() => ({
     error: { code?: string; message?: string } | null;
   },
   signOutThrows: null as Error | null,
-  registerDeviceHandler: null as ((input: unknown) => Promise<{ device: { id: string } }>) | null,
+  registerDeviceHandler: null as
+    | ((input: unknown) => Promise<{ device: { id: string }; unregisterSecret?: string }>)
+    | null,
   unregisterDeviceHandler: null as ((input: unknown) => Promise<{ ok: true }>) | null,
   unregisterError: null as Error | null,
   registerDeviceCalls: [] as unknown[],
@@ -42,13 +48,16 @@ const state = vi.hoisted(() => ({
 
 vi.mock("expo-apple-authentication", () => ({
   AppleAuthenticationScope: { FULL_NAME: 0, EMAIL: 1 },
-  signInAsync: async ({ state: oauthState }: { state: string }) => ({
-    state: oauthState,
-    identityToken: "synthetic.identity.jwt",
-    authorizationCode: "synthetic.auth.code",
-    fullName: { givenName: "User", familyName: "B" },
-    email: "user-b@example.test",
-  }),
+  signInAsync: async ({ state: oauthState, nonce }: { state?: string; nonce: string }) =>
+    oauthState
+      ? {
+          state: oauthState,
+          identityToken: "synthetic.identity.jwt",
+          authorizationCode: "synthetic.auth.code",
+          fullName: { givenName: "User", familyName: "B" },
+          email: "user-b@example.test",
+        }
+      : state.applePrompt({ nonce }),
 }));
 
 vi.mock("expo-crypto", () => ({
@@ -126,6 +135,9 @@ vi.mock("react-native", () => ({
 vi.mock("./api", () => ({
   ApiError,
   api: {
+    appleDeleteChallenge: state.challenge,
+    deleteWithApple: state.appleDelete,
+    unregisterWithProof: state.proofUnregister,
     registerDevice: async (input: unknown) => {
       state.calls.push("api.registerDevice");
       state.registerDeviceCalls.push(input);
@@ -272,10 +284,12 @@ import {
   isDeviceSetUp,
   MAX_CLEANUP_RETRY_ATTEMPTS,
   registerThisDevice,
+  retryPendingUnregister,
   runPendingLocalCleanup,
   signOut,
 } from "./account";
 import { resetAppleExchangeStateForTest, signInWithApple } from "./apple-auth";
+import { PENDING_UNREGISTER_KEY, UNREGISTER_PROOF_KEY } from "./device-storage";
 
 const originalFetch = globalThis.fetch;
 
@@ -283,6 +297,11 @@ const DEVICE_ID_KEY = "hark.device.serverId";
 const PENDING_JOIN_CODE_KEY = "hark.team.pendingJoinCode";
 
 afterEach(() => {
+  vi.useRealTimers();
+  state.challenge.mockReset();
+  state.applePrompt.mockReset();
+  state.appleDelete.mockReset();
+  state.proofUnregister.mockReset();
   globalThis.fetch = originalFetch;
   resetAppleExchangeStateForTest();
   state.calls.length = 0;
@@ -384,6 +403,7 @@ describe("account Delete Account ordering (upstream 0450441) and SESSION_EXPIRED
   });
 
   it("maps Better Auth SESSION_EXPIRED on deleteUser to re-authentication guidance without clearing local state", async () => {
+    state.challenge.mockRejectedValueOnce(new ApiError("Not found", 404));
     state.secureStore.set(EXPO_TOKEN_KEY, "ExponentPushToken[keep-me]");
     state.deleteUserResult = {
       error: { code: "SESSION_EXPIRED", message: "Session expired" },
@@ -782,5 +802,148 @@ describe("account registration vs teardown and setup check", () => {
 
     state.permissionGranted = false;
     await expect(isDeviceSetUp()).resolves.toBe(false);
+  });
+});
+
+const proof = { deviceId: "dev_proof", unregisterSecret: "a".repeat(43) };
+
+describe("registration-scoped sign-out", () => {
+  it("coalesces concurrent registrations and sends only the latest stored proof, never an authenticated retry", async () => {
+    state.registerDeviceHandler = async () => ({
+      device: { id: proof.deviceId },
+      unregisterSecret: "b".repeat(43),
+    });
+    await Promise.all([registerThisDevice(), registerThisDevice()]);
+    expect(state.registerDeviceCalls).toHaveLength(1);
+    state.registerDeviceHandler = async () => ({
+      device: { id: proof.deviceId },
+      unregisterSecret: proof.unregisterSecret,
+    });
+    await registerThisDevice();
+    expect(state.secureStore.get(UNREGISTER_PROOF_KEY)).toBe(JSON.stringify(proof));
+    state.proofUnregister.mockResolvedValue({ ok: true });
+    await expect(signOut()).resolves.toBe(true);
+    expect(state.proofUnregister).toHaveBeenCalledExactlyOnceWith(proof);
+    expect(state.unregisterDeviceCalls).toEqual([]);
+    expect(state.secureStore.size).toBe(0);
+  });
+
+  it("finishes in five seconds and retries only the timed out proof after switching accounts", async () => {
+    vi.useFakeTimers();
+    state.secureStore.set(UNREGISTER_PROOF_KEY, JSON.stringify(proof));
+    state.secureStore.set(EXPO_TOKEN_KEY, "synthetic-expo");
+    state.proofUnregister.mockImplementationOnce(() => new Promise(() => {}));
+    const pending = signOut();
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(state.calls).not.toContain("authClient.signOut");
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(pending).resolves.toBe(true);
+    expect(state.secureStore.get(PENDING_UNREGISTER_KEY)).toBe(JSON.stringify(proof));
+    expect(state.secureStore.has(UNREGISTER_PROOF_KEY)).toBe(false);
+    const newer = { ...proof, unregisterSecret: "b".repeat(43) };
+    state.secureStore.set(UNREGISTER_PROOF_KEY, JSON.stringify(newer));
+    state.proofUnregister.mockRejectedValueOnce(new Error("offline"));
+    await expect(retryPendingUnregister()).rejects.toThrow("offline");
+    state.proofUnregister.mockResolvedValueOnce({ ok: true });
+    await retryPendingUnregister();
+    await retryPendingUnregister();
+    expect(state.proofUnregister.mock.calls).toEqual([[proof], [proof], [proof]]);
+    expect(state.unregisterDeviceCalls).toEqual([]);
+    expect(state.secureStore.has(PENDING_UNREGISTER_KEY)).toBe(false);
+    expect(state.secureStore.get(UNREGISTER_PROOF_KEY)).toBe(JSON.stringify(newer));
+  });
+
+  it("unregisters a late successful registration by its own proof without writing over the next account", async () => {
+    let complete!: () => void;
+    const response = new Promise<void>((resolve) => {
+      complete = resolve;
+    });
+    let started!: () => void;
+    const request = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    state.registerDeviceHandler = async () => {
+      started();
+      await response;
+      return { device: { id: proof.deviceId }, unregisterSecret: proof.unregisterSecret };
+    };
+    const registering = registerThisDevice();
+    await request;
+    await signOut();
+    const newer = JSON.stringify({ ...proof, unregisterSecret: "b".repeat(43) });
+    state.secureStore.set(UNREGISTER_PROOF_KEY, newer);
+    state.proofUnregister.mockResolvedValue({ ok: true });
+    complete();
+    await expect(registering).resolves.toBe(false);
+    expect(state.proofUnregister).toHaveBeenCalledExactlyOnceWith(proof);
+    expect(state.unregisterDeviceCalls).toEqual([]);
+    expect(state.secureStore.get(UNREGISTER_PROOF_KEY)).toBe(newer);
+    expect(state.liveActivityRefreshes).toEqual([]);
+  });
+
+  it("keeps local state on a failed proof read and never falls back to push token deletion", async () => {
+    state.secureStore.set(EXPO_TOKEN_KEY, "synthetic-expo");
+    state.secureReadErrorKeys.add(UNREGISTER_PROOF_KEY);
+    await expect(signOut()).resolves.toBe(false);
+    expect(state.secureStore.has(EXPO_TOKEN_KEY)).toBe(true);
+    expect(state.unregisterDeviceCalls).toEqual([]);
+    expect(state.calls).not.toContain("authClient.signOut");
+  });
+
+  it("keeps malformed Keychain contents out of sign-out errors", async () => {
+    state.secureStore.set(UNREGISTER_PROOF_KEY, "private-synthetic-value");
+    await expect(signOut()).resolves.toBe(false);
+    expect(String(state.alertFailures[0]?.error)).not.toContain("private-synthetic-value");
+    expect(state.unregisterDeviceCalls).toEqual([]);
+    expect(state.proofUnregister).not.toHaveBeenCalled();
+  });
+});
+
+describe("Apple deletion fallback", () => {
+  const nonce = "d".repeat(64);
+  const identityToken = "synthetic.apple.token";
+
+  it("finishes a stale session deletion in place and only clears state after confirmation", async () => {
+    state.secureStore.set(UNREGISTER_PROOF_KEY, JSON.stringify(proof));
+    state.deleteUserResult = { error: { code: "SESSION_EXPIRED" } };
+    state.challenge.mockResolvedValueOnce({ nonce });
+    state.applePrompt.mockResolvedValueOnce({ identityToken });
+    state.appleDelete.mockImplementationOnce(async () => {
+      expect(state.calls).not.toContain("clearDirectoryForSignOut");
+      expect(state.calls).not.toContain("clearLocalAuthSession");
+      return { success: true };
+    });
+    await expect(deleteAccount()).resolves.toBe(true);
+    expect(state.applePrompt).toHaveBeenCalledExactlyOnceWith({ nonce });
+    expect(state.appleDelete).toHaveBeenCalledExactlyOnceWith({ nonce, identityToken });
+    expect(state.calls).toContain("clearLocalAuthSession");
+    expect(state.calls).toContain("leaveAppTo:/");
+    expect(state.calls).not.toContain("authClient.signIn.social");
+    expect(state.secureStore.size).toBe(0);
+    expect(state.proofUnregister).not.toHaveBeenCalled();
+    expect(state.unregisterDeviceCalls).toEqual([]);
+  });
+
+  it("leaves the account untouched on cancellation", async () => {
+    state.deleteUserThrows = new Error("Session expired");
+    state.challenge.mockResolvedValueOnce({ nonce });
+    state.applePrompt.mockRejectedValueOnce({ code: "ERR_REQUEST_CANCELED" });
+    await expect(deleteAccount()).resolves.toBe(false);
+    expect(state.alertFailures).toEqual([]);
+    expect(state.appleDelete).not.toHaveBeenCalled();
+    expect(state.calls).not.toContain("clearDirectoryForSignOut");
+    expect(state.calls).not.toContain("clearLocalAuthSession");
+  });
+
+  it("preserves local registration and the fallback guidance if verification fails", async () => {
+    state.secureStore.set(UNREGISTER_PROOF_KEY, JSON.stringify(proof));
+    state.deleteUserResult = { error: { code: "SESSION_EXPIRED" } };
+    state.challenge.mockResolvedValueOnce({ nonce });
+    state.applePrompt.mockResolvedValueOnce({ identityToken });
+    state.appleDelete.mockRejectedValueOnce(new ApiError("Not verified", 403));
+    await expect(deleteAccount()).resolves.toBe(false);
+    expect(state.alertFailures[0]?.error).toEqual(new Error(DELETE_ACCOUNT_REAUTH_MESSAGE));
+    expect(state.calls).not.toContain("clearLocalAuthSession");
+    expect(state.secureStore.get(UNREGISTER_PROOF_KEY)).toBe(JSON.stringify(proof));
   });
 });

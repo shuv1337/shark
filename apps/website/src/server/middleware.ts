@@ -19,6 +19,7 @@ export interface AuthedUser {
 export type AuthedEnv = {
   Variables: {
     user: AuthedUser;
+    sessionId?: string;
   };
 };
 
@@ -63,6 +64,7 @@ export const requireAuth = createMiddleware<AuthedEnv>(async (c, next) => {
   if (!isEmailAllowed(session.user.email)) {
     return c.json({ error: "Unauthorized" }, 401);
   }
+  c.set("sessionId", session.session?.id);
   c.set("user", {
     id: session.user.id,
     name: session.user.name,

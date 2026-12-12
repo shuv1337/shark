@@ -1,3 +1,5 @@
+import { type DeviceUnregisterProof, deviceUnregisterProofSchema } from "@hark/contracts";
+import * as AppleAuthentication from "expo-apple-authentication";
 import Constants from "expo-constants";
 import * as Device from "expo-device";
 import * as Notifications from "expo-notifications";
@@ -5,8 +7,14 @@ import * as SecureStore from "expo-secure-store";
 import { Alert } from "react-native";
 import { api } from "./api";
 import { clearDirectoryForSignOut, getDirectoryGeneration } from "./app-directory";
-import { authClient } from "./auth";
-import { APNS_TOKEN_KEY, EXPO_TOKEN_KEY, readSecure } from "./device-storage";
+import { authClient, clearLocalAuthSession } from "./auth";
+import {
+  APNS_TOKEN_KEY,
+  EXPO_TOKEN_KEY,
+  PENDING_UNREGISTER_KEY,
+  readSecure,
+  UNREGISTER_PROOF_KEY,
+} from "./device-storage";
 import { alertFailure } from "./haptics";
 import { resetInboxCache } from "./inbox-cache";
 import {
@@ -77,15 +85,37 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: s
   }
 }
 
-async function unregisterWithTimeout(
-  expoPushToken: string,
+function parseStoredProof(raw: string): DeviceUnregisterProof {
+  try {
+    return deviceUnregisterProofSchema.parse(JSON.parse(raw));
+  } catch {
+    throw new Error("Couldn’t read the device registration. Reopen SHark and try again.");
+  }
+}
+
+async function unregisterWithProof(
+  proof: DeviceUnregisterProof,
   timeoutMs = UNREGISTER_TIMEOUT_MS,
 ): Promise<void> {
+  try {
+    await withTimeout(api.unregisterWithProof(proof), timeoutMs, "Device unregistration timed out");
+  } catch {
+    await SecureStore.setItemAsync(PENDING_UNREGISTER_KEY, JSON.stringify(proof)).catch(() => {});
+  }
+}
+
+export async function retryPendingUnregister(): Promise<void> {
+  const pending = await readSecure(PENDING_UNREGISTER_KEY);
+  if (!pending) return;
+  const proof = parseStoredProof(pending);
   await withTimeout(
-    api.unregisterDevice({ expoPushToken }),
-    timeoutMs,
+    api.unregisterWithProof(proof),
+    UNREGISTER_TIMEOUT_MS,
     "Device unregistration timed out",
   );
+  if ((await readSecure(PENDING_UNREGISTER_KEY)) === pending) {
+    await SecureStore.deleteItemAsync(PENDING_UNREGISTER_KEY);
+  }
 }
 
 async function markCleanupIncomplete(failedSteps: string[], attempts = 0): Promise<void> {
@@ -194,16 +224,19 @@ export async function runPendingLocalCleanup(
   return false;
 }
 
-/**
- * Registers this device for pushes (or refreshes its registration): fetches
- * push tokens and registers notification actions, then stores what the server
- * returned. Captures the account generation before the POST: if sign-out or an
- * account switch happened while registration was in flight, skips Keychain
- * writes and Live Activity sync without issuing a `DELETE`.
- */
-export async function registerThisDevice(): Promise<boolean> {
-  const generation = getDirectoryGeneration();
+let registration: { generation: number; result: Promise<boolean> } | undefined;
 
+export function registerThisDevice(): Promise<boolean> {
+  const generation = getDirectoryGeneration();
+  if (registration?.generation === generation) return registration.result;
+  const result = registerForGeneration(generation).finally(() => {
+    if (registration?.result === result) registration = undefined;
+  });
+  registration = { generation, result };
+  return result;
+}
+
+async function registerForGeneration(generation: number): Promise<boolean> {
   if (!Device.isDevice) {
     throw new Error(`Push notifications require a physical ${deviceNoun}.`);
   }
@@ -235,14 +268,20 @@ export async function registerThisDevice(): Promise<boolean> {
     ...(!isPad ? { liveActivityInteractionVersion: 1 as const } : {}),
   });
 
-  // Account exited or switched while POST /api/devices was in flight: do not
-  // persist tokens, start Live Activity sync, or send DELETE (a different
-  // session may already be active or no session may remain).
-  if (generation !== getDirectoryGeneration()) return false;
+  const proof = registered.unregisterSecret
+    ? { deviceId: registered.device.id, unregisterSecret: registered.unregisterSecret }
+    : null;
+  if (generation !== getDirectoryGeneration()) {
+    if (proof) void unregisterWithProof(proof);
+    return false;
+  }
 
   await Promise.all([
     SecureStore.setItemAsync(EXPO_TOKEN_KEY, expoToken),
     SecureStore.setItemAsync(DEVICE_ID_KEY, registered.device.id),
+    proof
+      ? SecureStore.setItemAsync(UNREGISTER_PROOF_KEY, JSON.stringify(proof))
+      : SecureStore.deleteItemAsync(UNREGISTER_PROOF_KEY),
     apns
       ? SecureStore.setItemAsync(APNS_TOKEN_KEY, apns)
       : SecureStore.deleteItemAsync(APNS_TOKEN_KEY),
@@ -303,6 +342,7 @@ export async function clearDevice(): Promise<ClearDeviceResult> {
     ["deleteExpoToken", () => SecureStore.deleteItemAsync(EXPO_TOKEN_KEY)],
     ["deleteApnsToken", () => SecureStore.deleteItemAsync(APNS_TOKEN_KEY)],
     ["deleteDeviceId", () => SecureStore.deleteItemAsync(DEVICE_ID_KEY)],
+    ["deleteUnregisterProof", () => SecureStore.deleteItemAsync(UNREGISTER_PROOF_KEY)],
     ["deletePendingJoinCode", () => SecureStore.deleteItemAsync(PENDING_JOIN_CODE_KEY)],
     ["clearInteractionResponses", () => clearInteractionResponses()],
     ["clearLastNotificationResponse", () => Notifications.clearLastNotificationResponseAsync()],
@@ -330,8 +370,7 @@ export async function clearDevice(): Promise<ClearDeviceResult> {
  * physical device, keeps the token intact and shows a retryable error rather
  * than skipping unregistration and deleting local state (issue #180).
  *
- * Performs a single best-effort `unregisterDevice` raced with
- * `UNREGISTER_TIMEOUT_MS`, runs local cleanup (persisting
+ * Runs bounded unregistration and local cleanup (persisting
  * `CLEANUP_INCOMPLETE_KEY` if any step fails or throws), then always attempts
  * `authClient.signOut()` and surfaces an error if ending the session itself
  * fails.
@@ -345,20 +384,25 @@ export async function signOut(
   const unregisterTimeoutMs = options.unregisterTimeoutMs ?? UNREGISTER_TIMEOUT_MS;
   const clearLocal = options.clearLocalDevice ?? clearDevice;
   let expoPushToken: string | null;
+  let proof: DeviceUnregisterProof | null;
   try {
-    expoPushToken = await readSecure(EXPO_TOKEN_KEY);
+    const raw = await readSecure(UNREGISTER_PROOF_KEY);
+    proof = raw !== null ? parseStoredProof(raw) : null;
+    expoPushToken = proof ? null : await readSecure(EXPO_TOKEN_KEY);
   } catch (error) {
     alertFailure("Couldn’t Sign Out", error);
     return false;
   }
 
-  if (expoPushToken) {
-    try {
-      await unregisterWithTimeout(expoPushToken, unregisterTimeoutMs);
-    } catch {
-      // Best-effort single attempt; do not replay under a later session.
-    }
-  }
+  const unregistration = proof
+    ? unregisterWithProof(proof, unregisterTimeoutMs)
+    : expoPushToken
+      ? withTimeout(
+          api.unregisterDevice({ expoPushToken }),
+          unregisterTimeoutMs,
+          "Device unregistration timed out",
+        ).catch(() => {})
+      : undefined;
 
   try {
     const cleanup = await clearLocal();
@@ -370,6 +414,7 @@ export async function signOut(
     await markCleanupIncomplete(["clearDevice"]);
   }
 
+  await unregistration;
   let signOutError: unknown = null;
   try {
     const result = await authClient.signOut();
@@ -407,28 +452,52 @@ export function isDeleteAccountSessionExpired(error: unknown): boolean {
   return false;
 }
 
+async function requestAccountDeletion(): Promise<boolean> {
+  try {
+    const result = await authClient.deleteUser();
+    if (!result.error) return true;
+    if (!isDeleteAccountSessionExpired(result.error)) {
+      throw new Error(result.error.message ?? "Account deletion was not completed.");
+    }
+  } catch (error) {
+    if (!isDeleteAccountSessionExpired(error)) throw error;
+  }
+
+  try {
+    const { nonce } = await api.appleDeleteChallenge();
+    if (!nonce) throw new Error(DELETE_ACCOUNT_REAUTH_MESSAGE);
+    const { identityToken } = await AppleAuthentication.signInAsync({ nonce });
+    if (!identityToken) throw new Error(DELETE_ACCOUNT_REAUTH_MESSAGE);
+    const result = await api.deleteWithApple({ nonce, identityToken });
+    if (result.success !== true) throw new Error(DELETE_ACCOUNT_REAUTH_MESSAGE);
+  } catch (error) {
+    if (
+      error &&
+      typeof error === "object" &&
+      "code" in error &&
+      error.code === "ERR_REQUEST_CANCELED"
+    ) {
+      return false;
+    }
+    throw new Error(DELETE_ACCOUNT_REAUTH_MESSAGE);
+  }
+  await clearLocalAuthSession().catch(() => {});
+  return true;
+}
+
 /**
  * Permanently deletes the account (upstream 0450441 ordering): never
  * unregisters the device's push token before `authClient.deleteUser()`.
  * Device rows already cascade on user deletion (`ON DELETE CASCADE`);
  * unregistering first silently broke notifications whenever deletion failed.
- * Once `deleteUser()` succeeds, runs cleanup best-effort and ALWAYS calls
+ * Once deletion succeeds, runs cleanup best-effort and ALWAYS calls
  * `leaveAppTo("/")`.
  */
 export async function deleteAccount(): Promise<boolean> {
   try {
-    const result = await authClient.deleteUser();
-    if (result.error) {
-      if (isDeleteAccountSessionExpired(result.error)) {
-        throw new Error(DELETE_ACCOUNT_REAUTH_MESSAGE);
-      }
-      throw new Error(result.error.message ?? "Account deletion was not completed.");
-    }
+    if (!(await requestAccountDeletion())) return false;
   } catch (error) {
-    const mapped = isDeleteAccountSessionExpired(error)
-      ? new Error(DELETE_ACCOUNT_REAUTH_MESSAGE)
-      : error;
-    alertFailure("Couldn’t Delete Account", mapped);
+    alertFailure("Couldn’t Delete Account", error);
     return false;
   }
 

@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import type { DeviceRegisterResponse } from "@hark/contracts";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -5,19 +7,21 @@ process.env.NODE_ENV = "test";
 process.env.DATABASE_URL = ":memory:";
 
 const sent = vi.hoisted(() => [] as Array<Record<string, unknown>>);
+const session = vi.hoisted(() => ({ userId: "welcome_user" as string | null }));
 
 vi.mock("../auth", () => ({
   auth: {
     handler: () => new Response("not used"),
     api: {
-      getSession: async () => ({
-        user: {
-          id: "welcome_user",
-          name: "Welcome User",
-          email: "welcome@example.com",
-          image: null,
+      getSession: async () =>
+        session.userId && {
+          user: {
+            id: session.userId,
+            name: "Welcome User",
+            email: "welcome@example.com",
+            image: null,
+          },
         },
-      }),
     },
   },
 }));
@@ -81,6 +85,7 @@ beforeAll(async () => {
 });
 
 beforeEach(async () => {
+  session.userId = "welcome_user";
   vi.useFakeTimers();
   sent.length = 0;
   await db.delete(schema.device);
@@ -205,5 +210,123 @@ describe("POST /api/devices onboarding", () => {
       }),
     });
     expect(response.status).toBe(403);
+  });
+});
+
+describe("POST /api/devices/unregister", () => {
+  const expoPushToken = "ExponentPushToken[proof]";
+  const apnsToken = "synthetic-apns";
+  async function registerProof() {
+    const response = await register(expoPushToken, { apnsToken });
+    expect(response.status).toBe(201);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    const { device, unregisterSecret }: Required<DeviceRegisterResponse> = await response.json();
+    expect(unregisterSecret).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    return { deviceId: device.id, unregisterSecret };
+  }
+  function unregister(body: object, headers: Record<string, string> = {}) {
+    return app.request("/api/devices/unregister", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+  }
+  function legacyUnregister() {
+    return app.request("/api/devices", {
+      method: "DELETE",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ expoPushToken }),
+    });
+  }
+
+  it("stores only a digest, keeps listings private and accepts the exact proof without a session", async () => {
+    const proof = await registerProof();
+    const hash = createHash("sha256").update(proof.unregisterSecret).digest("hex");
+    const row = db.select().from(schema.device).get();
+    expect(row?.unregisterSecretHash).toBe(hash);
+    expect(JSON.stringify(row)).not.toContain(proof.unregisterSecret);
+    const list = await (await app.request("/api/devices")).text();
+    expect(list).not.toContain("unregister");
+    expect(list).not.toContain(proof.unregisterSecret);
+    expect(list).not.toContain(hash);
+    session.userId = null;
+    expect((await legacyUnregister()).status).toBe(401);
+    expect((await register(expoPushToken)).status).toBe(401);
+    expect((await unregister({ expoPushToken })).status).toBe(400);
+    expect((await unregister({ deviceId: proof.deviceId })).status).toBe(400);
+    for (const invalid of [
+      { ...proof, unregisterSecret: "x".repeat(43) },
+      { ...proof, deviceId: "other" },
+    ]) {
+      expect(await (await unregister(invalid)).json()).toEqual({ ok: true });
+      expect(db.select().from(schema.device).get()?.id).toBe(proof.deviceId);
+    }
+    for (let i = 0; i < 2; i++) {
+      const response = await unregister(proof);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ ok: true });
+      expect(db.select().from(schema.device).get()).toBeUndefined();
+    }
+    const events = db.select().from(schema.analyticsEvent).all();
+    expect(JSON.stringify(events)).not.toContain(proof.unregisterSecret);
+    expect(
+      events.filter(
+        (event) => event.deviceId === proof.deviceId && event.name === "device_unregistered",
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("rotates on every refresh and transfer, even for retries with the new owner's cookie", async () => {
+    const now = new Date();
+    await db.insert(schema.user).values({
+      id: "new_owner",
+      name: "New owner",
+      email: "new@example.test",
+      emailVerified: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+    const previous = [];
+    for (const userId of ["welcome_user", "welcome_user", "new_owner", "welcome_user"]) {
+      session.userId = userId;
+      const current = await registerProof();
+      for (const stale of previous) {
+        expect(current.deviceId).toBe(stale.deviceId);
+        expect(current.unregisterSecret).not.toBe(stale.unregisterSecret);
+        expect(await (await unregister(stale)).json()).toEqual({ ok: true });
+        expect(db.select().from(schema.device).get()?.userId).toBe(userId);
+      }
+      previous.push(current);
+    }
+    expect((await unregister(previous[previous.length - 1] ?? {})).status).toBe(200);
+    expect(db.select().from(schema.device).get()).toBeUndefined();
+  });
+
+  it("leaves a legacy row alone without proof and keeps the signed-in DELETE working", async () => {
+    const proof = await registerProof();
+    await db.update(schema.device).set({ unregisterSecretHash: null });
+    expect((await unregister(proof)).status).toBe(200);
+    expect(db.select().from(schema.device).get()?.id).toBe(proof.deviceId);
+    expect((await legacyUnregister()).status).toBe(200);
+    expect(db.select().from(schema.device).get()).toBeUndefined();
+  });
+
+  it("bounds the body and rate limits requests by trusted client, including malformed proofs", async () => {
+    const { env } = await import("../env");
+    const prior = env.TRUSTED_FORWARDED_FOR_HOPS;
+    env.TRUSTED_FORWARDED_FOR_HOPS = 1;
+    try {
+      const client = { "x-forwarded-for": "192.0.2.10" };
+      expect((await unregister({ garbage: "x".repeat(1024) }, client)).status).toBe(413);
+      for (let i = 0; i < 30; i++) {
+        expect((await unregister({}, client)).status).toBe(400);
+      }
+      expect((await unregister({}, client)).status).toBe(429);
+      expect((await unregister({}, { "x-forwarded-for": "192.0.2.11" })).status).toBe(400);
+      vi.advanceTimersByTime(60_000);
+      expect((await unregister({}, client)).status).toBe(400);
+    } finally {
+      env.TRUSTED_FORWARDED_FOR_HOPS = prior;
+    }
   });
 });

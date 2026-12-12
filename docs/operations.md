@@ -112,6 +112,32 @@ and unexchanged authorization codes) but preserves account data. Re-admitting th
 MCP consent. Use the separate
 authenticated account-deletion flow only for permanent deletion.
 
+### iPhone sign-out and account deletion
+
+`POST /api/devices` returns an `unregisterSecret` once alongside the device. A successful
+registration, refresh or ownership transfer replaces the SHA-256 digest stored on the device.
+Existing rows get a digest when the phone next registers. Treat the proof as a credential. Keep
+it in SecureStore, out of logs, URLs, device listings and verification records.
+
+`POST /api/devices/unregister` accepts a JSON body with `deviceId` and `unregisterSecret`
+without a session. It returns the same success for a current, stale, wrong or already consumed
+well-formed proof. Only the exact current proof can delete a row. The body limit is 1 KiB.
+Each trusted client can make 30 requests per minute, with a global cap of 600 per minute.
+The iPhone waits up to five seconds at sign-out and keeps a failed proof in a separate
+SecureStore slot to retry on launch. Until the server receives it or the device moves, the
+old account may still send pushes. Older registrations use the original session-authenticated
+`DELETE /api/devices` once, with no deferred retry.
+
+Deploy the server before distributing the updated iPhone app. A valid session aged 24 hours
+or more still receives `SESSION_EXPIRED` from Better Auth's ordinary deletion request. The
+updated app then requests a five-minute, single-use nonce at `POST /api/apple-auth/delete-challenge`.
+It prompts for Apple sign-in and submits the nonce and identity token to
+`POST /api/apple-auth/delete-account` under the same session. The server verifies the native
+audience, Apple signature, issuer, token age, expiry, nonce and linked subject before invoking
+Better Auth's deletion callback. Revoking the stored Apple grants remains mandatory. If the
+server lacks these routes or the session has expired, sign out and sign in again before
+retrying deletion. Never test deletion on a real operator account.
+
 ## Backup and restore
 
 Before every non-first deployment, the operator promotion helper stops the app, checkpoints the WAL,
@@ -241,6 +267,17 @@ alert break the request or worker that raised it. It receives:
 
 `compose.yaml` and `shark-materialize-secrets` do not pass `OPS_WEBHOOK_URL`. Enabling it in
 production is a separate reviewed change to both, with the URL stored in the application vault.
+
+#### Rolling back across migration 0032
+
+Migration `0032_device_unregister` adds nullable `device.unregister_secret_hash`. Readiness
+requires exactly 33 migrations. The previous image expects 32 and reports 503 against the new
+database even though the column is additive. Stop the upgraded service and restore the verified
+pre-deploy snapshot for that upgrade using the procedure below. Substitute the attempted
+0032 release SHA and the previous 32-migration image. If promotion failed after applying 0032,
+locate the snapshot by the attempted SHA, since no successful provenance record was written.
+Restoring loses all later writes, including registrations, sign-outs and account deletions.
+Reconcile account and push access before resuming delivery. Reopen the app to refresh registrations.
 
 #### Rolling back across migration 0031
 

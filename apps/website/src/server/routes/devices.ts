@@ -1,6 +1,9 @@
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   type DeviceDto,
+  type DeviceRegisterResponse,
   deviceRegisterSchema,
+  deviceUnregisterProofSchema,
   deviceUnregisterSchema,
   LIVE_ACTIVITY_SCHEMA_VERSION,
   liveActivityPushToStartTokenSchema,
@@ -8,6 +11,7 @@ import {
 } from "@hark/contracts";
 import { and, count, desc, eq, inArray, isNull, or } from "drizzle-orm";
 import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { db } from "../db";
 import {
   device,
@@ -31,6 +35,7 @@ import {
   requireScopes,
 } from "../middleware";
 import { replayLateTerminalDelivery, unsentTerminalDelivery } from "./activities";
+import { rateLimited, requestKey } from "./device-authorization";
 
 /**
  * Whether a registration may move a device row off another account. A push
@@ -153,7 +158,44 @@ async function removeDeviceForUser(userId: string, id: string): Promise<boolean>
 const wait = (milliseconds: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, milliseconds));
 
+function unregisterDigest(secret: string) {
+  return createHash("sha256").update(secret).digest();
+}
+
 export const devicesRoute = new Hono<AuthedEnv>()
+  .post("/unregister", bodyLimit({ maxSize: 1024 }), async (c) => {
+    if (rateLimited("device-unregister", requestKey(c), 30)) {
+      c.header("Retry-After", "60");
+      return c.json({ error: "rate_limited" }, 429);
+    }
+    const proof = deviceUnregisterProofSchema.safeParse(await c.req.json().catch(() => null));
+    if (!proof.success) return c.json({ error: "Invalid unregister proof" }, 400);
+    const { deviceId, unregisterSecret } = proof.data;
+    const digest = unregisterDigest(unregisterSecret);
+    const row = db
+      .select({ hash: device.unregisterSecretHash })
+      .from(device)
+      .where(eq(device.id, deviceId))
+      .get();
+    const expected = row?.hash ? Buffer.from(row.hash, "hex") : Buffer.alloc(digest.length);
+    if (expected.length === digest.length && timingSafeEqual(digest, expected) && row?.hash) {
+      const removed = db
+        .delete(device)
+        .where(and(eq(device.id, deviceId), eq(device.unregisterSecretHash, row.hash)))
+        .returning({ userId: device.userId })
+        .get();
+      if (removed) {
+        track({
+          name: "device_unregistered",
+          userId: removed.userId,
+          deviceId,
+          outcome: "by_proof",
+          value: 1,
+        });
+      }
+    }
+    return c.json({ ok: true });
+  })
   .use("*", requireAuth)
   .get("/", async (c) => {
     return c.json({ devices: await listDevices(c.get("user").id) });
@@ -373,6 +415,8 @@ export const devicesRoute = new Hono<AuthedEnv>()
       return c.json({ error: "This account has reached its active device limit." }, 402);
     }
     const now = new Date();
+    const unregisterSecret = randomBytes(32).toString("base64url");
+    const unregisterSecretHash = unregisterDigest(unregisterSecret).toString("hex");
     const registration = db.transaction((tx) => {
       const previous = tx
         .select({
@@ -420,6 +464,7 @@ export const devicesRoute = new Hono<AuthedEnv>()
           id: newId("dev"),
           userId: user.id,
           expoPushToken: parsed.data.expoPushToken,
+          unregisterSecretHash,
           apnsToken: parsed.data.apnsToken ?? null,
           platform: "ios",
           deviceName: parsed.data.deviceName ?? null,
@@ -433,6 +478,7 @@ export const devicesRoute = new Hono<AuthedEnv>()
           target: device.expoPushToken,
           set: {
             userId: user.id,
+            unregisterSecretHash,
             apnsToken: parsed.data.apnsToken ?? null,
             deviceName: parsed.data.deviceName ?? null,
             interactionSchemaVersion: parsed.data.interactionSchemaVersion ?? null,
@@ -531,7 +577,10 @@ export const devicesRoute = new Hono<AuthedEnv>()
         value: sentWelcome,
       });
     }
-    return c.json({ device: toDto(responseRow) }, 201);
+    return c.json(
+      { device: toDto(responseRow), unregisterSecret } satisfies Required<DeviceRegisterResponse>,
+      201,
+    );
   })
   .delete("/:id", async (c) => {
     if (!isSameOrigin(c.req.raw)) return c.json({ error: "Invalid request origin" }, 403);
