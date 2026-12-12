@@ -5,13 +5,13 @@ import * as Device from "expo-device";
 import * as Notifications from "expo-notifications";
 import * as SecureStore from "expo-secure-store";
 import { Alert } from "react-native";
-import { api } from "./api";
+import { ApiError, api } from "./api";
 import { clearDirectoryForSignOut, getDirectoryGeneration } from "./app-directory";
-import { authClient, clearLocalAuthSession } from "./auth";
+import { authClient, clearLocalAuthSession, getCookie } from "./auth";
 import {
   APNS_TOKEN_KEY,
   EXPO_TOKEN_KEY,
-  PENDING_UNREGISTER_KEY,
+  REGISTRATION_IN_FLIGHT_KEY,
   readSecure,
   UNREGISTER_PROOF_KEY,
 } from "./device-storage";
@@ -29,6 +29,7 @@ import { leaveAppTo } from "./navigation";
 import { clearNotificationDetail } from "./notification-detail";
 import { resetNotificationReadQueue } from "./notification-read-queue";
 import { clearPendingNotificationTaps } from "./notification-response-handler";
+import { claimUnregisterRetries, recordUnregisterResult } from "./pending-unregister";
 import { PENDING_JOIN_CODE_KEY } from "./teams";
 import { clearCachedApps } from "./web-apps";
 import { clearAllWebsiteData } from "./website-data";
@@ -54,6 +55,8 @@ export const UNREGISTER_TIMEOUT_MS = 5_000;
 /** User-facing guidance when Better Auth rejects `deleteUser()` with `SESSION_EXPIRED`. */
 export const DELETE_ACCOUNT_REAUTH_MESSAGE =
   "For security, sign out and sign in again, then delete your account.";
+const DELETE_ACCOUNT_RETRY_MESSAGE =
+  "Couldn’t confirm account deletion. Check your connection and try again.";
 
 export interface CleanupIncompleteRecord {
   failedSteps: string[];
@@ -85,37 +88,63 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: s
   }
 }
 
-function parseStoredProof(raw: string): DeviceUnregisterProof {
+function parseStoredProof(raw: string | null): DeviceUnregisterProof | null {
+  if (raw === null) return null;
   try {
     return deviceUnregisterProofSchema.parse(JSON.parse(raw));
   } catch {
-    throw new Error("Couldn’t read the device registration. Reopen SHark and try again.");
+    console.warn("Discarding an invalid device unregister proof.");
+    return null;
   }
 }
 
-async function unregisterWithProof(
+async function tryUnregisterProof(
   proof: DeviceUnregisterProof,
   timeoutMs = UNREGISTER_TIMEOUT_MS,
-): Promise<void> {
+): Promise<"done" | "retry"> {
   try {
     await withTimeout(api.unregisterWithProof(proof), timeoutMs, "Device unregistration timed out");
-  } catch {
-    await SecureStore.setItemAsync(PENDING_UNREGISTER_KEY, JSON.stringify(proof)).catch(() => {});
+    return "done";
+  } catch (error) {
+    if (
+      error instanceof ApiError &&
+      error.status >= 400 &&
+      error.status < 500 &&
+      error.status !== 408 &&
+      error.status !== 429
+    )
+      return "done";
+    return "retry";
   }
 }
 
 export async function retryPendingUnregister(): Promise<void> {
-  const pending = await readSecure(PENDING_UNREGISTER_KEY);
-  if (!pending) return;
-  const proof = parseStoredProof(pending);
-  await withTimeout(
-    api.unregisterWithProof(proof),
-    UNREGISTER_TIMEOUT_MS,
-    "Device unregistration timed out",
+  const proofs = await claimUnregisterRetries();
+  await Promise.all(
+    proofs.map(async (proof) => {
+      if ((await tryUnregisterProof(proof)) === "done") await recordUnregisterResult(proof, "done");
+    }),
   );
-  if ((await readSecure(PENDING_UNREGISTER_KEY)) === pending) {
-    await SecureStore.deleteItemAsync(PENDING_UNREGISTER_KEY);
-  }
+}
+
+async function unregisterOnSignOut(
+  proof: DeviceUnregisterProof | null,
+  tokens: string[],
+  cookie: string,
+  timeoutMs: number,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  const proofBudget = tokens.length && cookie ? timeoutMs / 2 : timeoutMs;
+  const outcome = proof ? await tryUnregisterProof(proof, proofBudget) : null;
+  const requests = cookie
+    ? tokens.map((expoPushToken) => api.unregisterDevice({ expoPushToken }, cookie))
+    : [];
+  const persist = proof && outcome ? recordUnregisterResult(proof, outcome) : undefined;
+  await withTimeout(
+    Promise.allSettled([...requests, persist]),
+    Math.max(0, deadline - Date.now()),
+    "Device unregistration timed out",
+  ).catch(() => {});
 }
 
 async function markCleanupIncomplete(failedSteps: string[], attempts = 0): Promise<void> {
@@ -259,6 +288,8 @@ async function registerForGeneration(generation: number): Promise<boolean> {
   await registerInteractionCategories();
   if (generation !== getDirectoryGeneration()) return false;
 
+  await SecureStore.setItemAsync(REGISTRATION_IN_FLIGHT_KEY, expoToken);
+  if (generation !== getDirectoryGeneration()) return false;
   const registered = await api.registerDevice({
     expoPushToken: expoToken,
     ...(apns ? { apnsToken: apns } : {}),
@@ -272,7 +303,11 @@ async function registerForGeneration(generation: number): Promise<boolean> {
     ? { deviceId: registered.device.id, unregisterSecret: registered.unregisterSecret }
     : null;
   if (generation !== getDirectoryGeneration()) {
-    if (proof) void unregisterWithProof(proof);
+    if (proof) {
+      void tryUnregisterProof(proof)
+        .then((outcome) => recordUnregisterResult(proof, outcome))
+        .catch(() => {});
+    }
     return false;
   }
 
@@ -287,6 +322,8 @@ async function registerForGeneration(generation: number): Promise<boolean> {
       : SecureStore.deleteItemAsync(APNS_TOKEN_KEY),
   ]);
 
+  if (generation !== getDirectoryGeneration()) return false;
+  await SecureStore.deleteItemAsync(REGISTRATION_IN_FLIGHT_KEY);
   if (generation !== getDirectoryGeneration()) return false;
 
   void flushInteractionResponses().catch(() => {});
@@ -342,6 +379,7 @@ export async function clearDevice(): Promise<ClearDeviceResult> {
     ["deleteExpoToken", () => SecureStore.deleteItemAsync(EXPO_TOKEN_KEY)],
     ["deleteApnsToken", () => SecureStore.deleteItemAsync(APNS_TOKEN_KEY)],
     ["deleteDeviceId", () => SecureStore.deleteItemAsync(DEVICE_ID_KEY)],
+    ["deleteInFlightRegistration", () => SecureStore.deleteItemAsync(REGISTRATION_IN_FLIGHT_KEY)],
     ["deleteUnregisterProof", () => SecureStore.deleteItemAsync(UNREGISTER_PROOF_KEY)],
     ["deletePendingJoinCode", () => SecureStore.deleteItemAsync(PENDING_JOIN_CODE_KEY)],
     ["clearInteractionResponses", () => clearInteractionResponses()],
@@ -383,26 +421,24 @@ export async function signOut(
 ): Promise<boolean> {
   const unregisterTimeoutMs = options.unregisterTimeoutMs ?? UNREGISTER_TIMEOUT_MS;
   const clearLocal = options.clearLocalDevice ?? clearDevice;
-  let expoPushToken: string | null;
+  let tokens: string[];
   let proof: DeviceUnregisterProof | null;
+  let cookie: string;
   try {
-    const raw = await readSecure(UNREGISTER_PROOF_KEY);
-    proof = raw !== null ? parseStoredProof(raw) : null;
-    expoPushToken = proof ? null : await readSecure(EXPO_TOKEN_KEY);
+    cookie = getCookie();
+    const [raw, confirmed, unconfirmed] = await Promise.all([
+      readSecure(UNREGISTER_PROOF_KEY),
+      readSecure(EXPO_TOKEN_KEY),
+      readSecure(REGISTRATION_IN_FLIGHT_KEY),
+    ]);
+    proof = parseStoredProof(raw);
+    tokens = [...new Set([confirmed, unconfirmed].filter((value): value is string => !!value))];
   } catch (error) {
     alertFailure("Couldn’t Sign Out", error);
     return false;
   }
 
-  const unregistration = proof
-    ? unregisterWithProof(proof, unregisterTimeoutMs)
-    : expoPushToken
-      ? withTimeout(
-          api.unregisterDevice({ expoPushToken }),
-          unregisterTimeoutMs,
-          "Device unregistration timed out",
-        ).catch(() => {})
-      : undefined;
+  const unregistration = unregisterOnSignOut(proof, tokens, cookie, unregisterTimeoutMs);
 
   try {
     const cleanup = await clearLocal();
@@ -442,7 +478,8 @@ export async function signOut(
 /** True when Better Auth rejected `deleteUser()` because the session exceeded `freshAge`. */
 export function isDeleteAccountSessionExpired(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
-  const record = error as { code?: unknown; message?: unknown };
+  const record = error as { code?: unknown; message?: unknown; status?: unknown };
+  if (typeof record.status === "number" && record.status >= 500) return false;
   if (typeof record.code === "string" && record.code.toUpperCase() === "SESSION_EXPIRED") {
     return true;
   }
@@ -453,23 +490,25 @@ export function isDeleteAccountSessionExpired(error: unknown): boolean {
 }
 
 async function requestAccountDeletion(): Promise<boolean> {
-  try {
-    const result = await authClient.deleteUser();
+  const result = await authClient.deleteUser().catch((error: unknown) => {
+    if (!isDeleteAccountSessionExpired(error)) throw new Error(DELETE_ACCOUNT_RETRY_MESSAGE);
+    return null;
+  });
+  if (result) {
     if (!result.error) return true;
+    if (result.error.status >= 500) throw new Error(DELETE_ACCOUNT_RETRY_MESSAGE);
     if (!isDeleteAccountSessionExpired(result.error)) {
-      throw new Error(result.error.message ?? "Account deletion was not completed.");
+      throw new Error(result.error.message ?? DELETE_ACCOUNT_RETRY_MESSAGE);
     }
-  } catch (error) {
-    if (!isDeleteAccountSessionExpired(error)) throw error;
   }
 
   try {
     const { nonce } = await api.appleDeleteChallenge();
-    if (!nonce) throw new Error(DELETE_ACCOUNT_REAUTH_MESSAGE);
+    if (!nonce) throw new Error("Missing Apple deletion challenge");
     const { identityToken } = await AppleAuthentication.signInAsync({ nonce });
-    if (!identityToken) throw new Error(DELETE_ACCOUNT_REAUTH_MESSAGE);
-    const result = await api.deleteWithApple({ nonce, identityToken });
-    if (result.success !== true) throw new Error(DELETE_ACCOUNT_REAUTH_MESSAGE);
+    if (!identityToken) throw new Error("Missing Apple identity token");
+    const deletion = await api.deleteWithApple({ nonce, identityToken });
+    if (deletion.success !== true) throw new Error("Deletion was not confirmed");
   } catch (error) {
     if (
       error &&
@@ -479,7 +518,13 @@ async function requestAccountDeletion(): Promise<boolean> {
     ) {
       return false;
     }
-    throw new Error(DELETE_ACCOUNT_REAUTH_MESSAGE);
+    if (
+      isDeleteAccountSessionExpired(error) ||
+      (error instanceof ApiError && error.status === 403)
+    ) {
+      throw new Error(DELETE_ACCOUNT_REAUTH_MESSAGE);
+    }
+    throw new Error(DELETE_ACCOUNT_RETRY_MESSAGE);
   }
   await clearLocalAuthSession().catch(() => {});
   return true;

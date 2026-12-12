@@ -216,8 +216,8 @@ describe("POST /api/devices onboarding", () => {
 describe("POST /api/devices/unregister", () => {
   const expoPushToken = "ExponentPushToken[proof]";
   const apnsToken = "synthetic-apns";
-  async function registerProof() {
-    const response = await register(expoPushToken, { apnsToken });
+  async function registerProof(token = expoPushToken) {
+    const response = await register(token, { apnsToken });
     expect(response.status).toBe(201);
     expect(response.headers.get("cache-control")).toBe("no-store");
     const { device, unregisterSecret }: Required<DeviceRegisterResponse> = await response.json();
@@ -274,6 +274,36 @@ describe("POST /api/devices/unregister", () => {
         (event) => event.deviceId === proof.deviceId && event.name === "device_unregistered",
       ),
     ).toHaveLength(1);
+  });
+
+  it("cannot apply A's proof to live registration B", async () => {
+    const a = await registerProof();
+    const b = await registerProof("ExponentPushToken[second]");
+    session.userId = null;
+    const mixed = { deviceId: b.deviceId, unregisterSecret: a.unregisterSecret };
+    expect((await unregister(mixed)).status).toBe(200);
+    expect(db.select().from(schema.device).all()).toHaveLength(2);
+    expect((await unregister(a)).status).toBe(200);
+    expect(db.select({ id: schema.device.id }).from(schema.device).all()).toEqual([
+      { id: b.deviceId },
+    ]);
+    expect((await unregister(b)).status).toBe(200);
+    expect(db.select().from(schema.device).all()).toHaveLength(0);
+  });
+
+  it("lets the signing-out owner remove a rotation whose response was lost", async () => {
+    const previous = await registerProof();
+    const lost = await register(expoPushToken, { apnsToken });
+    expect(lost.status).toBe(201);
+    await lost.body?.cancel();
+    expect((await unregister(previous)).status).toBe(200);
+    expect(db.select().from(schema.device).get()?.active).toBe(true);
+    session.userId = "different_user";
+    expect((await legacyUnregister()).status).toBe(200);
+    expect(db.select().from(schema.device).get()?.userId).toBe("welcome_user");
+    session.userId = "welcome_user";
+    expect((await legacyUnregister()).status).toBe(200);
+    expect(db.select().from(schema.device).get()).toBeUndefined();
   });
 
   it("rotates on every refresh and transfer, even for retries with the new owner's cookie", async () => {

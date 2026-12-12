@@ -7,7 +7,24 @@ vi.mock("./auth", () => ({
   getCookie: vi.fn(() => "session=synthetic"),
 }));
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.clearAllMocks();
+});
+
+it("uses only the session captured at sign-out for the authenticated DELETE", async () => {
+  const fetch = vi.fn(async () => Response.json({ ok: true }));
+  vi.stubGlobal("fetch", fetch);
+  const input = { expoPushToken: "synthetic-expo" };
+  await api.unregisterDevice(input, "session=signing-out");
+  expect(getCookie).not.toHaveBeenCalled();
+  expect(fetch).toHaveBeenCalledExactlyOnceWith("https://shark.example.test/api/devices", {
+    method: "DELETE",
+    credentials: "omit",
+    headers: { "content-type": "application/json", cookie: "session=signing-out" },
+    body: JSON.stringify(input),
+  });
+});
 
 it("sends proof in the POST body without reading or attaching session cookies", async () => {
   const fetch = vi.fn(async () => Response.json({ ok: true }));

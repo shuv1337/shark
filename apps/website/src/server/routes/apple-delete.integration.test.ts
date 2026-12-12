@@ -163,6 +163,33 @@ describe("in-place Apple account deletion", () => {
     expect(await db.select().from(schema.user)).toHaveLength(1);
   });
 
+  it("refuses a valid Apple subject belonging to a second SHark user", async () => {
+    const now = new Date();
+    await db.insert(schema.user).values({
+      id: "other_owner",
+      name: "Other",
+      email: "other@example.test",
+      emailVerified: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.insert(schema.account).values({
+      id: "acct_other",
+      userId: "other_owner",
+      providerId: "apple",
+      accountId: "other-linked-subject",
+      createdAt: now,
+      updatedAt: now,
+    });
+    const nonce = await challenge();
+    const token = await sign(nonce, { sub: "other-linked-subject" });
+    expect((await remove(nonce, token)).status).toBe(403);
+    expect(revokeGrants).not.toHaveBeenCalled();
+    expect(await db.select().from(schema.user)).toHaveLength(2);
+    expect(await db.select().from(schema.account)).toHaveLength(2);
+    expect(await db.select().from(schema.device)).toHaveLength(1);
+  });
+
   it.each([
     ["unlinked subject", { sub: "another-subject" }],
     ["web audience", { aud: "dev.shuv.shark.web" }],

@@ -123,10 +123,22 @@ it in SecureStore, out of logs, URLs, device listings and verification records.
 without a session. It returns the same success for a current, stale, wrong or already consumed
 well-formed proof. Only the exact current proof can delete a row. The body limit is 1 KiB.
 Each trusted client can make 30 requests per minute, with a global cap of 600 per minute.
-The iPhone waits up to five seconds at sign-out and keeps a failed proof in a separate
-SecureStore slot to retry on launch. Until the server receives it or the device moves, the
-old account may still send pushes. Older registrations use the original session-authenticated
-`DELETE /api/devices` once, with no deferred retry.
+
+The iPhone records the Expo token in SecureStore before posting registration and clears that
+marker after saving the response. If the response was lost, the previous proof may be stale.
+At sign-out the app tries a valid proof first. While the original session is available it also
+calls `DELETE /api/devices` once per distinct confirmed or unconfirmed Expo token, even after a
+successful proof response. The server scopes each DELETE to the signing-out user. Both steps
+share a five-second budget, with at least half reserved for the authenticated request when
+both are possible. Malformed proofs are discarded with a fixed warning. Keychain read failures
+still leave local state intact so the user can retry.
+
+Only proof requests can retry on launch. SecureStore keeps up to four distinct pending
+registrations, dropping the oldest when full. Each gets at most three launch attempts, without
+a cookie. Success and 4xx responses other than 408 or 429 end retries. Offline cleanup remains
+best effort. In particular, if a rotation response was lost and the authenticated DELETE also
+fails, the previous proof cannot remove the rotated row. Pushes can continue until removal or
+transfer. Never replay the authenticated DELETE after sign-out.
 
 Deploy the server before distributing the updated iPhone app. A valid session aged 24 hours
 or more still receives `SESSION_EXPIRED` from Better Auth's ordinary deletion request. The
@@ -134,9 +146,10 @@ updated app then requests a five-minute, single-use nonce at `POST /api/apple-au
 It prompts for Apple sign-in and submits the nonce and identity token to
 `POST /api/apple-auth/delete-account` under the same session. The server verifies the native
 audience, Apple signature, issuer, token age, expiry, nonce and linked subject before invoking
-Better Auth's deletion callback. Revoking the stored Apple grants remains mandatory. If the
-server lacks these routes or the session has expired, sign out and sign in again before
-retrying deletion. Never test deletion on a real operator account.
+Better Auth's deletion callback. Revoking the stored Apple grants remains mandatory. A session
+expiry or verification refusal prompts the user to sign in again. Transport failures and 5xx
+responses prompt a retry and leave local state intact. Never test deletion on a real operator
+account.
 
 ## Backup and restore
 

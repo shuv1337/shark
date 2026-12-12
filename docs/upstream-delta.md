@@ -483,8 +483,9 @@ Server follow-ups from S2:
   the native app can finish deletion with a fresh, session-bound Apple challenge. The original
   native authorization-code exchange supplies revocable grants only.
 - [#185](https://github.com/shuv1337/shark/issues/185) — Each registration rotates the unregister
-  proof. A delayed sign-out can release only that registration, even if another account has since
-  claimed the same push token. Existing authenticated device removal remains available.
+  proof. Sign-out also attempts owner-scoped removal with its original session in case the
+  registration response was lost. Deferred retries use only the exact registration proof,
+  even if another account has since claimed the same push token.
 
 ## Upstream review
 

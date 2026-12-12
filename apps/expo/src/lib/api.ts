@@ -44,12 +44,7 @@ import { API_URL, getCookie } from "./auth";
 export type { NotificationDetailFailure } from "./api-error";
 export { ApiError, classifyNotificationDetailFailure } from "./api-error";
 
-async function request<T>(
-  path: string,
-  init?: RequestInit,
-  session: "include" | "omit" = "include",
-): Promise<T> {
-  const cookie = session === "include" ? getCookie() : "";
+async function request<T>(path: string, init?: RequestInit, cookie = getCookie()): Promise<T> {
   const response = await fetch(`${API_URL}${path}`, {
     ...init,
     // Keep the native session separate from the web view cookie jar.
@@ -74,11 +69,15 @@ export const api = {
       method: "POST",
       body: JSON.stringify(input),
     }),
-  unregisterDevice: (input: DeviceUnregisterInput) =>
-    request<{ ok: true }>("/api/devices", {
-      method: "DELETE",
-      body: JSON.stringify(input),
-    }),
+  unregisterDevice: (input: DeviceUnregisterInput, signOutCookie: string) =>
+    request<{ ok: true }>(
+      "/api/devices",
+      {
+        method: "DELETE",
+        body: JSON.stringify(input),
+      },
+      signOutCookie,
+    ),
   unregisterWithProof: (proof: DeviceUnregisterProof) =>
     request<{ ok: true }>(
       "/api/devices/unregister",
@@ -86,7 +85,7 @@ export const api = {
         method: "POST",
         body: JSON.stringify(proof),
       },
-      "omit",
+      "",
     ),
   appleDeleteChallenge: () =>
     request<{ nonce: string }>("/api/apple-auth/delete-challenge", { method: "POST" }),
