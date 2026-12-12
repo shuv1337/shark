@@ -140,6 +140,7 @@ export const device = sqliteTable("device", {
     .notNull()
     .references(() => user.id, { onDelete: "cascade" }),
   expoPushToken: text("expo_push_token").notNull().unique(),
+  unregisterSecretHash: text("unregister_secret_hash"),
   apnsToken: text("apns_token"),
   platform: text("platform").notNull().default("ios"),
   deviceName: text("device_name"),

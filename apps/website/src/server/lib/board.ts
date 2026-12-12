@@ -43,6 +43,7 @@ import { apiToken, boardAsk, boardAskEvent, boardNote, boardWorkItem } from "../
 import { deliverBoardCallbacks } from "./board-callbacks";
 import { sendBoardAskPush, sweepBoardPushRetries } from "./board-push";
 import { boardVersion, notifyBoardChanged } from "./board-stream";
+import { errorClass } from "./error-class";
 import { newId } from "./id";
 import { encryptCallbackToken } from "./token";
 
@@ -390,7 +391,6 @@ export async function upsertAsk(
   const rejected = screenAsk(input);
   if (rejected) return rejected;
   const now = new Date();
-  const body = input.body?.length ? input.body : null;
   const expiresAt =
     input.expiresInSeconds === undefined || input.expiresInSeconds === null
       ? null
@@ -402,17 +402,6 @@ export async function upsertAsk(
         callbackStatus: null as string | null,
       }
     : {};
-  const content = {
-    title: input.title,
-    body,
-    kind: input.kind,
-    options: input.options,
-    allowText: input.allowText,
-    allowLater: input.allowLater,
-    priority: input.priority,
-    taskId: input.taskId ?? null,
-    links: input.links,
-  };
   const shouldPush = input.push === "auto" && input.priority !== "p2";
 
   // Synchronous transaction: the open-row read, the cap check, and the write
@@ -433,6 +422,19 @@ export async function upsertAsk(
           ),
         )
         .get();
+      // Reassertions without a body keep the stored text. An explicit empty
+      // string from an API client still clears it.
+      const content = {
+        title: input.title,
+        body: input.body === undefined ? (existing?.body ?? null) : input.body || null,
+        kind: input.kind,
+        options: input.options,
+        allowText: input.allowText,
+        allowLater: input.allowLater,
+        priority: input.priority,
+        taskId: input.taskId ?? null,
+        links: input.links,
+      };
       if (existing) {
         if (existing.requesterTokenId !== token.id) {
           return { ok: false, status: 409, error: "Another agent owns this ask key" };
@@ -958,6 +960,8 @@ export async function upsertWork(
       ) {
         return { ok: false, status: 409, error: "Another agent owns this work key" };
       }
+      const title = input.title ?? existing?.title;
+      if (!title) return { ok: false, status: 422, error: "A new work item needs a title" };
       let waitingAskId: string | null;
       if (input.waitingAskKey) {
         const asks = tx
@@ -997,7 +1001,7 @@ export async function upsertWork(
         requesterTokenId: token.id,
         agentLabel: token.name,
         agentDisplay: kept(input.agentDisplay, existing?.agentDisplay),
-        title: input.title,
+        title,
         state: input.state,
         statusLabel: kept(input.statusLabel, existing?.statusLabel),
         detail: kept(input.detail, existing?.detail),
@@ -1232,7 +1236,7 @@ export function startBoardSweeper(): () => void {
     try {
       sweepBoardPushRetries();
     } catch (error) {
-      console.error("[board] Retry sweep failed", error);
+      console.error("[board] Retry sweep failed", errorClass(error));
     }
   };
   sweep();

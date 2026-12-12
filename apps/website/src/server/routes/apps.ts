@@ -27,10 +27,11 @@ import {
   visibleAppDto,
   visibleAppsFilter,
 } from "../lib/apps";
+import { errorClass } from "../lib/error-class";
 import { newId } from "../lib/id";
 import { resolveProjectForDelivery } from "../lib/projects";
 import { isSameOriginOrNative } from "../lib/same-origin";
-import { errorClass, memberIds, membership, returnAppToAdder, sendNotice } from "../lib/teams";
+import { memberIds, membership, returnAppToAdder, sendNotice } from "../lib/teams";
 import {
   type AgentEnv,
   type AuthedEnv,

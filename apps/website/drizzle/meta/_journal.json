@@ -229,8 +229,15 @@
     {
       "idx": 32,
       "version": "6",
-      "when": 1797051857734,
-      "tag": "0032_live_activity_recovery",
+      "when": 1797050703544,
+      "tag": "0032_device_unregister",
+      "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "6",
+      "when": 1797053290181,
+      "tag": "0033_live_activity_recovery",
       "breakpoints": true
     }
   ]

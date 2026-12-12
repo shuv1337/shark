@@ -8,6 +8,7 @@ import { assertRuntimeEnv, env } from "./env";
 import { pruneAnalytics } from "./lib/analytics";
 import { startBoardSweeper } from "./lib/board";
 import { startBoardCallbackWorker } from "./lib/board-callbacks";
+import { errorClass } from "./lib/error-class";
 import { startInteractionCallbackWorker } from "./lib/interaction-callbacks";
 import { startOAuthSweeper } from "./lib/oauth";
 import { startOncallEscalationWorker } from "./lib/oncall";
@@ -53,7 +54,7 @@ function shutdown(signal: NodeJS.Signals): void {
       sqlite.pragma("wal_checkpoint(TRUNCATE)");
       sqlite.close();
     } catch (error) {
-      console.error("Failed to checkpoint SQLite on shutdown", error);
+      console.error("Failed to checkpoint SQLite on shutdown", errorClass(error));
     }
     process.exit(0);
   });

@@ -34,13 +34,17 @@ const TERMINAL = new Set(["approved", "denied", "yes", "no", "replied", "cancele
 export class UsageError extends Error {}
 export { RequestError } from "./client.mjs";
 
-export function parseDuration(value) {
+function durationSeconds(value) {
   const match = String(value).match(/^(\d+(?:\.\d+)?)(s|m|h|d)?$/);
   if (!match) throw new UsageError(`Invalid duration: ${value}`);
   const amount = Number(match[1]);
   const multiplier =
     match[2] === "d" ? 86_400 : match[2] === "h" ? 3600 : match[2] === "m" ? 60 : 1;
-  return Math.round(amount * multiplier);
+  return amount * multiplier;
+}
+
+export function parseDuration(value) {
+  return Math.round(durationSeconds(value));
 }
 
 function parseAccentColor(value) {
@@ -224,7 +228,9 @@ export function parseArgs(argv) {
       positionals.push(argument);
       continue;
     }
-    const [rawName, inline] = argument.slice(2).split("=", 2);
+    const equals = argument.indexOf("=");
+    const rawName = equals < 0 ? argument.slice(2) : argument.slice(2, equals);
+    const inline = equals < 0 ? undefined : argument.slice(equals + 1);
     if (valueFlags.has(rawName)) {
       const value = inline ?? argv[++index];
       if (!value || value.startsWith("--")) throw new UsageError(`--${rawName} requires a value`);
@@ -490,18 +496,53 @@ function interactionExitCode(interaction) {
 /** `--poll` waits this long at most for an instant answer before returning. */
 const POLL_TIMEOUT_SECONDS = 20;
 
+// Allow the final pending response to travel back, including a single read
+// for --timeout 0. Never extend the retry or answer deadline by this amount.
+const WAIT_TRANSPORT_GRACE_MS = 200;
+
 async function waitForInteraction(config, id, timeoutSeconds, runtime) {
-  const now = runtime?.now ?? (() => Date.now());
-  const deadline = now() + timeoutSeconds * 1000;
+  const now = runtime?.now ?? Date.now;
+  const pause = runtime?.sleep ?? sleep;
+  const deadline = now() + Math.round(timeoutSeconds * 1000);
+  let backoff = 250;
   let body;
   while (true) {
-    const remaining = Math.max(0, (deadline - now()) / 1000);
-    body = await request(
-      config,
-      `/api/agent/interactions/${encodeURIComponent(id)}/wait?timeout=${Math.min(25, Math.round(remaining * 10) / 10)}`,
-    );
-    if (TERMINAL.has(body.interaction.status)) return body;
-    if (now() >= deadline) return { ...body, timedOut: true };
+    const remaining = Math.max(0, deadline - now());
+    const timeout = Math.min(25, Math.round(remaining / 100) / 10);
+    const signal = AbortSignal.timeout(Math.min(25_000, remaining) + WAIT_TRANSPORT_GRACE_MS);
+    let response;
+    try {
+      response = await request(
+        config,
+        `/api/agent/interactions/${encodeURIComponent(id)}/wait?timeout=${timeout}`,
+        { signal },
+      );
+    } catch (error) {
+      if (!(error instanceof RequestError)) throw error;
+      const transient = error.status === 0 || (error.status >= 500 && error.status < 600);
+      if (!transient) throw error;
+      const delay = Math.min(backoff, deadline - now());
+      if (delay > 0) await pause(delay);
+      if (now() >= deadline) {
+        // Without a successful read there is no interaction to return. Keep
+        // the existing network/API failure instead of inventing a pending one.
+        if (body) return { ...body, timedOut: true };
+        if (signal.aborted) throw new RequestError("Interaction wait timed out", 408);
+        throw error;
+      }
+      backoff = Math.min(4000, backoff * 2);
+      continue;
+    }
+    const receivedAt = now();
+    if (TERMINAL.has(response.interaction.status)) {
+      const cutoff = timeoutSeconds === 0 ? deadline + WAIT_TRANSPORT_GRACE_MS : deadline;
+      if (receivedAt <= cutoff) return response;
+      if (body) return { ...body, timedOut: true };
+      throw new RequestError("Interaction wait timed out", 408);
+    }
+    body = response;
+    if (receivedAt >= deadline) return { ...body, timedOut: true };
+    backoff = 250;
   }
 }
 
@@ -1314,7 +1355,7 @@ export async function execute(argv, env = process.env, overrides = {}) {
     return { body, exitCode: interactionExitCode(body.interaction) };
   }
   if (group === "interaction" && action === "wait" && id) {
-    const timeout = parseDuration(options.timeout ?? "60s");
+    const timeout = durationSeconds(options.timeout ?? "60s");
     const body = await waitForInteraction(config, id, timeout, runtime);
     return {
       body,
@@ -1429,7 +1470,9 @@ export async function execute(argv, env = process.env, overrides = {}) {
       if (!prompt) throw new UsageError("notify ask requires a prompt");
       const liveActivity = options["live-activity"] || stdin.presentation === "live_activity";
       const waitTimeout =
-        options.wait && options.timeout !== undefined ? parseDuration(options.timeout) : undefined;
+        options.wait && options.timeout !== undefined
+          ? durationSeconds(options.timeout)
+          : undefined;
       let expiresInSeconds;
       if (options["expires-in"] !== undefined || stdin.expiresIn !== undefined) {
         // An explicit --expires-in flag or stdin.expiresIn always wins.
@@ -1439,7 +1482,10 @@ export async function execute(argv, env = process.env, overrides = {}) {
         // expiry from the wait timeout so the prompt stays answerable for as
         // long as the caller intends to wait. Clamp to the server range
         // (30 s through 24 h), or 8 h for an effective Live Activity.
-        expiresInSeconds = Math.min(Math.max(waitTimeout, 30), liveActivity ? 28_800 : 86_400);
+        expiresInSeconds = Math.min(
+          Math.max(Math.ceil(waitTimeout), 30),
+          liveActivity ? 28_800 : 86_400,
+        );
       } else {
         expiresInSeconds = parseDuration("15m");
       }

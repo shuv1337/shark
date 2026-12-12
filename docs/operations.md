@@ -112,12 +112,60 @@ and unexchanged authorization codes) but preserves account data. Re-admitting th
 MCP consent. Use the separate
 authenticated account-deletion flow only for permanent deletion.
 
+### iPhone sign-out and account deletion
+
+`POST /api/devices` returns an `unregisterSecret` once alongside the device. A successful
+registration, refresh or ownership transfer replaces the SHA-256 digest stored on the device.
+Existing rows get a digest when the phone next registers. Treat the proof as a credential. Keep
+it in SecureStore, out of logs, URLs, device listings and verification records.
+
+`POST /api/devices/unregister` accepts a JSON body with `deviceId` and `unregisterSecret`
+without a session. It returns the same success for a current, stale, wrong or already consumed
+well-formed proof. Only the exact current proof can delete a row. The body limit is 1 KiB.
+Each trusted client can make 30 requests per minute, with a global cap of 600 per minute.
+
+The iPhone records the Expo token in SecureStore before posting registration and clears that
+marker after saving the response. If the response was lost, the previous proof may be stale.
+At sign-out the app tries a valid proof first. While the original session is available it also
+calls `DELETE /api/devices` once per distinct confirmed or unconfirmed Expo token, even after a
+successful proof response. The server scopes each DELETE to the signing-out user. Both steps
+share a five-second budget, with at least half reserved for the authenticated request when
+both are possible. Malformed proofs are discarded with a fixed warning. Keychain read failures
+still leave local state intact so the user can retry.
+
+Only proof requests can retry on launch. SecureStore keeps up to four distinct pending
+registrations, dropping the oldest when full. Each gets at most three launch attempts, without
+a cookie. Success and 4xx responses other than 408 or 429 end retries. Offline cleanup remains
+best effort. In particular, if a rotation response was lost and the authenticated DELETE also
+fails, the previous proof cannot remove the rotated row. Pushes can continue until removal or
+transfer. Never replay the authenticated DELETE after sign-out.
+
+Deploy the server before distributing the updated iPhone app. A valid session aged 24 hours
+or more still receives `SESSION_EXPIRED` from Better Auth's ordinary deletion request. The
+updated app then requests a five-minute, single-use nonce at `POST /api/apple-auth/delete-challenge`.
+It prompts for Apple sign-in and submits the nonce and identity token to
+`POST /api/apple-auth/delete-account` under the same session. The server verifies the native
+audience, Apple signature, issuer, token age, expiry, nonce and linked subject before invoking
+Better Auth's deletion callback. Revoking the stored Apple grants remains mandatory. A session
+expiry or verification refusal prompts the user to sign in again. Transport failures and 5xx
+responses prompt a retry and leave local state intact. Never test deletion on a real operator
+account.
+
 ## Backup and restore
 
 Before every non-first deployment, the operator promotion helper stops the app, checkpoints the WAL,
 copies the main SQLite file, opens the copy read-only, requires `integrity_check = ok`, verifies the
-exact migration timestamp/count and required table set, then requires a verified encrypted Restic
-snapshot before starting the new image.
+entire sequence of timestamps and Drizzle SQL hashes in insertion order, then checks the schema.
+All tables introduced through that checkpoint must be present, and tables from later known
+migrations must be absent. The same rule applies to `device.unregister_secret_hash` from
+0032 and `live_activity_delivery.end_replay_claim` from 0033. The helper requires a verified
+encrypted Restic snapshot before starting the new image.
+
+The nightly helper runs the same validator from the current image. The deploy helper runs it
+from the incoming image, so an intact older prefix is valid before upgrade. Readiness requires
+the full current history, table set and both columns. On failure, check the logged stage
+(`open`, `copy` or `verify`) and SQLite code when present. Preserve the original database and
+investigate any mismatch before retrying. Keep previously applied migration SQL files byte-for-byte intact.
 
 The rsync.net repository suffix is `repos/shark-prod`. Nightly snapshots run at 02:00
 `America/Los_Angeles`; retention is 7 daily, 4 weekly, and 6 monthly. The Restic password exists
@@ -130,6 +178,10 @@ restored service with isolated credentials, verify readiness, then destroy the d
 Expired push tokens are expected; reopening each iPhone re-registers it.
 
 ## Deployment and rollback
+
+Land through a pull request with an up-to-date green `Verify source` check and resolved
+conversations. Squash or rebase to keep `main` linear. During handoff, prepare the
+[nonsecret ledger entry](./verification.md#deployment-handoff) and mark outstanding checks pending.
 
 The manual GitHub workflow on `main` verifies the monorepo, publishes
 `ghcr.io/shuv1337/shark:<full-sha>`, and attests the exact image digest. It has no VM credential and
@@ -155,7 +207,7 @@ been.
 
 ### Live Activity token registration and rollback
 
-Migration `0032_live_activity_recovery` adds a nullable replay claim to each delivery.
+Migration `0033_live_activity_recovery` adds a nullable replay claim to each delivery.
 It rebuilds `live_activity_delivery_attempt` with its original row IDs and inbox trigger.
 Removing a device still removes its deliveries and credentials. Attempts now keep the
 delivery ID until the owning activity or operation is deleted, so a sibling's late end
@@ -181,12 +233,11 @@ five attempts and runs again on a cold launch for activities still present. Retu
 foreground alone cannot recover an unbound activity after those attempts fail. Treat native
 foreground recovery as a rollout blocker.
 
-**Rollback across 0032 requires the pre-deploy database.** The migrated database has 33
-migrations. An image at 0031 expects exactly 32 and fails readiness with the newer database.
-Follow the [verified restore procedure](#rolling-back-across-migration-0031) below using the
-snapshot from immediately before **0032**, including the failed-probe path if necessary.
-Restoring that copy discards all intervening writes. Preserve a separate copy of the migrated
-database for reconciliation. A restore cannot recall pushes already sent.
+**Rollback across 0033 requires the pre-0033 database.** Readiness now requires 34 ordered
+records ending at `1797053290181`. To return to 0032, follow the
+[verified restore procedure](#rolling-back-across-a-pending-migration) using the copy with
+33 records captured before 0033. Preserve a separate copy of the migrated database for
+reconciliation. A restore cannot recall pushes already sent.
 
 ## Manual checks
 
@@ -267,7 +318,8 @@ alert break the request or worker that raised it. It receives:
   worker (escalations, undelivered-page retries, and a failed worker tick). The first error alerts
   at once, then at most one alert per 10 minutes, carrying the count of errors held back. An alert
   holds only the access-log-redacted method and path (or the job name) and a fixed error class;
-  messages and stack traces stay in the container log.
+  the corresponding server logs record the operation and fixed class without exception messages,
+  stacks or raw error objects.
 - Agent feedback from `POST /api/agent/feedback` (MCP `feedback_submit`, `sharkctl feedback`),
   filed under the `SHark ops` project with the account ID, a neutral sender label (`agent token
   tok_…` or `OAuth client tok_…`, never the token's display name), and the
@@ -277,19 +329,27 @@ alert break the request or worker that raised it. It receives:
 `compose.yaml` and `shark-materialize-secrets` do not pass `OPS_WEBHOOK_URL`. Enabling it in
 production is a separate reviewed change to both, with the URL stored in the application vault.
 
-#### Rolling back across migration 0031
+#### Rolling back across a pending migration
 
-This release adds migration `0031_agent_feedback`, so a migrated database has 32 migrations. An
-earlier image expects exactly 31 and answers `/api/health` with 503 against it, so starting the
-previous image alone is not a rollback, and a successful `compose up` is not proof of health.
-Rolling back across this release means restoring the pre-deploy database copy that
-`shark-deploy` captured before the upgrade. Every write after the upgrade, including feedback
-reports, is lost by that restore.
+The previous image expects its exact schema and reports 503 against a later migration.
+Restore the pre-deploy database that `shark-deploy` captured for the upgrade. Match the
+copy to the image being restored, especially when a single deployment applied several
+migrations. Deleting ledger rows leaves the schema ahead and breaks the next upgrade.
+
+| Migration being undone | Required pre-migration copy | Expected schema in the copy |
+| --- | --- | --- |
+| `0033_live_activity_recovery` | Before 0033, through 0032 with 33 records ending at `1797050703544` | `device.unregister_secret_hash` present, `live_activity_delivery.end_replay_claim` absent |
+| `0032_device_unregister` | Before 0032, through 0031 with 32 records ending at `1796507672171` | `feedback` present, both later columns absent |
+| `0031_agent_feedback` | Before 0031, through 0030 with 31 records ending at `1795055014388` | `feedback` and both later columns absent |
+
+Restoring discards every later write, including feedback reports, registrations, sign-outs
+and account deletions. Reconcile account and push access before resuming delivery. Reopen
+the app to refresh registrations.
 
 - **The deploy succeeded.** The Restic snapshot ID is the `backup_id` in
   `/home/exedev/shark/provenance/<release-sha>.json` (and in `/home/exedev/shark/current` while
   that release is recorded).
-- **0031 ran but the deploy failed its probes.** `shark-deploy` writes no provenance file for the
+- **Migrations ran but the deploy failed its probes.** `shark-deploy` writes no provenance file for the
   attempted SHA, `current` still names the previous deploy, and its rollback restarts the previous
   image, which then reports 503. The copy is still in the `repos/shark-prod` Restic repository as
   `hark.sqlite.pre-<attempted-sha>`, backed up from its staging directory
@@ -306,19 +366,22 @@ reports, is lost by that restore.
 
   `find` prints the snapshot ID and the full staging path to pass to `dump`.
 
-Before restoring either copy, run the same checkpoint validation `shark-deploy` runs (integrity
-check plus the known-migration-history contract) against a scratch copy, in the previous release's
-image:
+Before restoring either copy, run checkpoint validation against a scratch copy. Use a reviewed
+image that knows the migration being undone and verifies ordered timestamps, SQL hashes,
+tables and columns for the previous schema.
+Older images checked only the count and latest timestamp after the integrity check. The backup
+command runs no migrations.
 
 ```sh
 docker run --rm --volume <scratch-dir>:/restore \
   --env DATABASE_URL=/restore/hark.sqlite.pre-<sha> \
   --env BACKUP_DATABASE_URL=/restore/verified.sqlite \
-  <previous-image> node dist/operator/backup-database.js
+  <validator-image> node dist/operator/backup-database.js
 ```
 
-It prints `{"ok":true,...}` only for an intact database with a known migration history. Then stop
-the service and restore the validated copy as `/data/hark.sqlite` in the `shark-data` volume,
+Require `{"ok":true,...}` and confirm the checkpoint matches the intended rollback version.
+The validator also accepts intact older prefixes. Then stop the service and restore the validated
+copy as `/data/hark.sqlite` in the `shark-data` volume,
 removing any leftover `/data/hark.sqlite-wal` and `/data/hark.sqlite-shm` so a failed
 container's WAL is not replayed onto the restored file:
 

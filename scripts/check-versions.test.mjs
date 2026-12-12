@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -128,4 +129,44 @@ test("a drifted iOS app version fails", () => {
 
 test("the repository's declared versions agree", () => {
   assert.deepEqual(checkVersions().problems, []);
+});
+
+test("non-TTY version and brand checks leave stale modules in place", (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "shark-checks-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  copyFileSync(
+    new URL("../pnpm-workspace.yaml", import.meta.url),
+    join(cwd, "pnpm-workspace.yaml"),
+  );
+  const { packageManager, devDependencies } = JSON.parse(
+    readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+  );
+  // Stub only the payload. The failure occurs in pnpm before either script runs.
+  const scripts = { "brand:check": "echo brand-ok", "version:check": "echo version-ok" };
+  writeFileSync(
+    join(cwd, "package.json"),
+    JSON.stringify({ name: "checks", private: true, packageManager, devDependencies, scripts }),
+  );
+  mkdirSync(join(cwd, "node_modules"));
+  const metadata = join(cwd, "node_modules/.modules.yaml");
+  const stale = JSON.stringify({
+    layoutVersion: 5,
+    storeDir: join(cwd, "old-store"),
+    virtualStoreDir: ".pnpm",
+  });
+  writeFileSync(metadata, stale);
+  const env = { ...process.env, pnpm_config_offline: "true" };
+  delete env.CI;
+  delete env.pnpm_config_verify_deps_before_run;
+  for (const script of Object.keys(scripts)) {
+    const result = spawnSync("pnpm", [script], {
+      cwd,
+      env,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    assert.ok(result.stdout.includes(scripts[script].slice(5)));
+    assert.equal(readFileSync(metadata, "utf8"), stale);
+  }
 });

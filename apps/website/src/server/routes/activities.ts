@@ -54,6 +54,7 @@ import {
   sendLiveActivityPush,
 } from "../lib/apns";
 import { checkNotificationAllowance, getBilling, trackNotification } from "../lib/billing";
+import { errorClass } from "../lib/error-class";
 import { newId } from "../lib/id";
 import { createLiveActivityInteractionCredential } from "../lib/live-activity-interaction";
 import { createLiveActivityRegistrationToken } from "../lib/live-activity-registration";
@@ -64,7 +65,6 @@ import {
   type RateAdmission,
   type RateWindow,
 } from "../lib/rate-windows";
-import { errorClass } from "../lib/teams";
 import { decryptLiveActivityToken } from "../lib/token";
 import {
   type AgentEnv,

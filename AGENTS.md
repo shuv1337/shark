@@ -38,6 +38,10 @@ An installed copy of the skill identifies its release through its frontmatter `m
 
 ## Validation
 
+Run `pnpm install --frozen-lockfile` in a new worktree or after dependency changes.
+Script runs warn about stale modules and leave them intact, including non-interactive
+`pnpm version:check` and `pnpm brand:check`. The brand check needs the installed dependencies.
+
 Run the narrowest relevant check first, then broaden when practical:
 
 ```sh
@@ -56,6 +60,13 @@ For a single Node test name, invoke Node directly because the package test scrip
 ```sh
 node --test --test-name-pattern='pattern' packages/sharkctl/test/cli.test.mjs
 ```
+
+## Landing changes
+
+Use a pull request against `shuv1337/shark` for all changes, including verification ledger updates.
+Keep the branch up to date with `main`, require a green `Verify source` check and resolve review
+conversations. Squash or rebase when landing to preserve linear history. Never push directly to
+`main`. Prepare the [verification entry](docs/verification.md#deployment-handoff) at deploy handoff.
 
 ## Operational Notes
 

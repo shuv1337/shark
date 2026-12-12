@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "66550b34-9d15-4abc-946e-b52e6009a176",
+  "id": "195205a0-857c-4671-8af1-50657655c0fc",
   "prevId": "73c2fa03-f9f6-4dea-8902-a6b685496f4d",
   "tables": {
     "account": {
@@ -2193,6 +2193,13 @@
           "notNull": true,
           "autoincrement": false
         },
+        "unregister_secret_hash": {
+          "name": "unregister_secret_hash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
         "apns_token": {
           "name": "apns_token",
           "type": "text",
@@ -3798,13 +3805,6 @@
           "notNull": false,
           "autoincrement": false
         },
-        "end_replay_claim": {
-          "name": "end_replay_claim",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false,
-          "autoincrement": false
-        },
         "update_token_ciphertext": {
           "name": "update_token_ciphertext",
           "type": "text",
@@ -4062,6 +4062,19 @@
           "tableTo": "live_activity",
           "columnsFrom": [
             "activity_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "live_activity_delivery_attempt_delivery_id_live_activity_delivery_id_fk": {
+          "name": "live_activity_delivery_attempt_delivery_id_live_activity_delivery_id_fk",
+          "tableFrom": "live_activity_delivery_attempt",
+          "tableTo": "live_activity_delivery",
+          "columnsFrom": [
+            "delivery_id"
           ],
           "columnsTo": [
             "id"

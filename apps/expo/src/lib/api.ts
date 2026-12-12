@@ -1,12 +1,15 @@
 import type {
   AppDto,
   AppLaunchInput,
+  AppleDeleteAccountInput,
   AppPassResponse,
   AppShareInput,
   AppSharingInput,
   DeviceDto,
   DeviceRegisterInput,
+  DeviceRegisterResponse,
   DeviceUnregisterInput,
+  DeviceUnregisterProof,
   EventDto,
   InboxActivityKind,
   InboxActivityPageDto,
@@ -41,8 +44,7 @@ import { API_URL, getCookie } from "./auth";
 export type { NotificationDetailFailure } from "./api-error";
 export { ApiError, classifyNotificationDetailFailure } from "./api-error";
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const cookie = getCookie();
+async function request<T>(path: string, init?: RequestInit, cookie = getCookie()): Promise<T> {
   const response = await fetch(`${API_URL}${path}`, {
     ...init,
     // Keep the native session separate from the web view cookie jar.
@@ -63,13 +65,33 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 export const api = {
   listDevices: () => request<{ devices: DeviceDto[] }>("/api/devices"),
   registerDevice: (input: DeviceRegisterInput) =>
-    request<{ device: { id: string } }>("/api/devices", {
+    request<DeviceRegisterResponse>("/api/devices", {
       method: "POST",
       body: JSON.stringify(input),
     }),
-  unregisterDevice: (input: DeviceUnregisterInput) =>
-    request<{ ok: true }>("/api/devices", {
-      method: "DELETE",
+  unregisterDevice: (input: DeviceUnregisterInput, signOutCookie: string) =>
+    request<{ ok: true }>(
+      "/api/devices",
+      {
+        method: "DELETE",
+        body: JSON.stringify(input),
+      },
+      signOutCookie,
+    ),
+  unregisterWithProof: (proof: DeviceUnregisterProof) =>
+    request<{ ok: true }>(
+      "/api/devices/unregister",
+      {
+        method: "POST",
+        body: JSON.stringify(proof),
+      },
+      "",
+    ),
+  appleDeleteChallenge: () =>
+    request<{ nonce: string }>("/api/apple-auth/delete-challenge", { method: "POST" }),
+  deleteWithApple: (input: AppleDeleteAccountInput) =>
+    request<{ success: true }>("/api/apple-auth/delete-account", {
+      method: "POST",
       body: JSON.stringify(input),
     }),
   registerLiveActivityPushToStartToken: (input: LiveActivityPushToStartTokenInput) =>

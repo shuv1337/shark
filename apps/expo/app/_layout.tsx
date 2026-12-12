@@ -10,7 +10,7 @@ import * as SecureStore from "expo-secure-store";
 import * as SplashScreen from "expo-splash-screen";
 import { useEffect, useRef, useState } from "react";
 import { Alert, AppState, Platform, Settings, useColorScheme } from "react-native";
-import { runPendingLocalCleanup } from "../src/lib/account";
+import { retryPendingUnregister, runPendingLocalCleanup } from "../src/lib/account";
 import {
   flushDirectoryNotifications,
   getDirectoryGeneration,
@@ -135,6 +135,7 @@ export default function RootLayout() {
   useEffect(() => {
     if (isSimulatorPreview) return;
     let active = true;
+    void retryPendingUnregister().catch(() => {});
     void runPendingLocalCleanup()
       .catch(() => false)
       .finally(() => {

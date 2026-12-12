@@ -5,8 +5,8 @@ import {
   utf8ByteLength,
 } from "@hark/contracts";
 import { env } from "../env";
+import { errorClass } from "./error-class";
 import { postCallback } from "./outbound";
-import { errorClass } from "./teams";
 
 /** Inbox project the operator's alerts are filed under. */
 const OPS_PROJECT = "SHark ops";
@@ -95,7 +95,7 @@ export function resetOpsThrottle(): void {
  * then at most one alert per ten minutes that also counts the errors since
  * the last alert. `where` must already be safe to show (a redacted path or a
  * job name). Only a fixed error class is sent, because error messages can
- * carry credentials or query parameters; the details stay in the server log.
+ * carry credentials or query parameters. Logs use the same fixed class.
  */
 export function reportServerError(where: string, error: unknown): void {
   try {
@@ -112,7 +112,7 @@ export function reportServerError(where: string, error: unknown): void {
     const more = earlier > 0 ? `\n\nPlus ${earlier} more since the last alert.` : "";
     void notifyOps({
       title: "SHark server error",
-      body: `${where}\n${kind}${more}\n\nDetails are in the SHark container log.`,
+      body: `${where}\n${kind}${more}`,
       summary: `${where}: ${kind}`,
     });
   } catch {

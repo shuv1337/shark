@@ -5,7 +5,11 @@ import Database from "better-sqlite3";
 import { drizzle } from "drizzle-orm/better-sqlite3";
 import { migrate } from "drizzle-orm/better-sqlite3/migrator";
 import { afterEach, describe, expect, it } from "vitest";
-import { databaseContractIssue, EXPECTED_MIGRATION_COUNT } from "./contract";
+import {
+  databaseBackupContractIssue,
+  databaseContractIssue,
+  EXPECTED_MIGRATION_COUNT,
+} from "./contract";
 
 const migrationRoot = resolve(process.cwd(), "drizzle");
 const journal = JSON.parse(readFileSync(resolve(migrationRoot, "meta/_journal.json"), "utf8")) as {
@@ -15,6 +19,11 @@ const journal = JSON.parse(readFileSync(resolve(migrationRoot, "meta/_journal.js
 /** Journal entries up to and including 0030, wherever later migrations land. */
 const AT_0030 = journal.entries.findIndex((entry) => entry.tag === "0030_message_drafts") + 1;
 const FEEDBACK_INDEX = journal.entries.findIndex((entry) => entry.tag === "0031_agent_feedback");
+
+const DEVICE_INDEX = journal.entries.findIndex((entry) => entry.tag === "0032_device_unregister");
+const RECOVERY_INDEX = journal.entries.findIndex(
+  (entry) => entry.tag === "0033_live_activity_recovery",
+);
 
 const databases: Database.Database[] = [];
 const folders: string[] = [];
@@ -70,6 +79,32 @@ describe("0031_agent_feedback migration", () => {
     expect(databaseContractIssue(database)).toBeNull();
   });
 
+  it("rejects a real schema 32 checkpoint claiming only 31 migrations", () => {
+    const database = open();
+    const schema32 = migrationsUpTo(FEEDBACK_INDEX + 1);
+    runDrizzle(database, schema32);
+    expect(databaseBackupContractIssue(database)).toBeNull();
+    expect(tables(database)).toContain("feedback");
+    database.exec("delete from __drizzle_migrations where rowid = 32");
+    expect(databaseBackupContractIssue(database)).toMatch(/ahead/);
+    expect(() => runDrizzle(database, schema32)).toThrow(/CREATE TABLE `feedback`/);
+  });
+
+  it.each([2, DEVICE_INDEX + 1, RECOVERY_INDEX + 1])(
+    "rejects an altered hash at ledger row %i with an intact schema",
+    (row) => {
+      const database = open();
+      runDrizzle(database, migrationRoot);
+      expect(databaseContractIssue(database)).toBeNull();
+      expect(databaseBackupContractIssue(database)).toBeNull();
+      database
+        .prepare("update __drizzle_migrations set hash = ? where rowid = ?")
+        .run("a".repeat(64), row);
+      expect(databaseContractIssue(database)).toMatch(/hash/);
+      expect(databaseBackupContractIssue(database)).toMatch(/hash/);
+    },
+  );
+
   it("applies cleanly to a fresh database", () => {
     const database = open();
     runDrizzle(database, migrationRoot);
@@ -112,19 +147,40 @@ describe("0031_agent_feedback migration", () => {
   });
 });
 
-describe("Live Activity recovery migration", () => {
-  it("keeps attempt order and inbox events across the rebuild and device deletion", () => {
-    const index = journal.entries.findIndex((entry) => entry.tag === "0032_live_activity_recovery");
-    expect(index).toBeGreaterThan(FEEDBACK_INDEX);
+it("0032 preserves registered devices and requires a new registration before anonymous removal", () => {
+  const database = open();
+  runDrizzle(database, migrationsUpTo(FEEDBACK_INDEX + 1));
+  database.exec(`
+    INSERT INTO user (id, name, email, email_verified, created_at, updated_at)
+      VALUES ('owner', 'Owner', 'owner@example.test', 1, 1, 1);
+    INSERT INTO device (id, user_id, expo_push_token, created_at, last_seen_at)
+      VALUES ('dev', 'owner', 'synthetic-push-token', 1, 1);
+  `);
+  expect(DEVICE_INDEX).toBe(FEEDBACK_INDEX + 1);
+  runDrizzle(database, migrationsUpTo(DEVICE_INDEX + 1));
+  expect(databaseBackupContractIssue(database)).toBeNull();
+  expect(
+    database.prepare("SELECT id, user_id, active, unregister_secret_hash FROM device").get(),
+  ).toEqual({
+    id: "dev",
+    user_id: "owner",
+    active: 1,
+    unregister_secret_hash: null,
+  });
+});
+
+describe("0033_live_activity_recovery migration", () => {
+  it("upgrades a populated 0032 checkpoint and preserves attempt order and inbox events", () => {
+    expect(RECOVERY_INDEX).toBe(DEVICE_INDEX + 1);
     const database = open();
-    runDrizzle(database, migrationsUpTo(index));
+    runDrizzle(database, migrationsUpTo(DEVICE_INDEX + 1));
     database.exec(`
       INSERT INTO user (id, name, email, email_verified, created_at, updated_at)
         VALUES ('owner', 'Owner', 'owner@example.test', 1, 1, 1);
       INSERT INTO api_token (id, user_id, name, token_hash, prefix, scopes, created_at)
         VALUES ('tok', 'owner', 'Agent', 'synthetic-agent-hash', 'synthetic', '[]', 1);
-      INSERT INTO device (id, user_id, expo_push_token, created_at, last_seen_at)
-        VALUES ('dev', 'owner', 'synthetic-device', 1, 1);
+      INSERT INTO device (id, user_id, expo_push_token, unregister_secret_hash, created_at, last_seen_at)
+        VALUES ('dev', 'owner', 'synthetic-device', 'synthetic-unregister-hash', 1, 1);
       INSERT INTO live_activity (id, user_id, requester_token_id, schema_version, props, status,
         sequence, expires_at, created_at, updated_at)
         VALUES ('act', 'owner', 'tok', 1, '{"title":"Test"}', 'ended', 1, 3, 1, 1);
@@ -138,7 +194,18 @@ describe("Live Activity recovery migration", () => {
         VALUES (42, 'first', 'act', 'del', 'op', 'tok', 'end', 1, NULL, 2),
                (60, 'second', 'act', 'del', 'op', 'tok', 'end', 1, 200, 2);
     `);
-    runDrizzle(database, migrationRoot);
+    const count = database.prepare("SELECT count(*) FROM __drizzle_migrations").pluck();
+    expect(count.get()).toBe(33);
+    expect(databaseBackupContractIssue(database)).toBeNull();
+    expect(databaseContractIssue(database)).toMatch(/version/);
+
+    runDrizzle(database, migrationsUpTo(RECOVERY_INDEX + 1));
+    expect(count.get()).toBe(34);
+    expect(databaseBackupContractIssue(database)).toBeNull();
+    expect(databaseContractIssue(database)).toBeNull();
+    expect(
+      database.prepare("SELECT unregister_secret_hash FROM device WHERE id = 'dev'").pluck().get(),
+    ).toBe("synthetic-unregister-hash");
     expect(database.prepare("SELECT end_replay_claim FROM live_activity_delivery").get()).toEqual({
       end_replay_claim: null,
     });

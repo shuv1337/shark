@@ -414,6 +414,23 @@ export const deviceUnregisterSchema = z.object({
 });
 export type DeviceUnregisterInput = z.infer<typeof deviceUnregisterSchema>;
 
+export const deviceUnregisterProofSchema = z.strictObject({
+  deviceId: z.string().min(1).max(128),
+  unregisterSecret: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+});
+export type DeviceUnregisterProof = z.infer<typeof deviceUnregisterProofSchema>;
+
+export interface DeviceRegisterResponse {
+  device: DeviceDto;
+  unregisterSecret?: string;
+}
+
+export const appleDeleteAccountSchema = z.strictObject({
+  identityToken: z.string().min(1).max(8192),
+  nonce: z.string().regex(/^[a-f0-9]{64}$/),
+});
+export type AppleDeleteAccountInput = z.infer<typeof appleDeleteAccountSchema>;
+
 export const appleNativeTokenExchangeSchema = z.object({
   authorizationCode: z.string().min(1).max(4096),
   identityToken: z.string().min(1).max(8192),

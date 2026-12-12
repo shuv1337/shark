@@ -4,6 +4,9 @@ import { isSimulatorPreview } from "./inbox-preview";
 
 export const EXPO_TOKEN_KEY = "hark.device.expoPushToken";
 export const APNS_TOKEN_KEY = "hark.device.apnsToken";
+export const REGISTRATION_IN_FLIGHT_KEY = "hark.device.registrationInFlight";
+export const UNREGISTER_PROOF_KEY = "hark.device.unregisterProof";
+export const PENDING_UNREGISTER_KEY = "hark.device.pendingUnregister";
 
 /**
  * Reads a SecureStore value. Returns `null` on error ONLY in unsigned

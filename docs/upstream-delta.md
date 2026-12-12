@@ -23,6 +23,8 @@ changes.
   account content:
   - public signing keys (`/.well-known/jwks.json`) and the MCP OAuth endpoints, listed with what
     each one exposes in the MCP section below;
+  - `POST /api/devices/unregister` accepts a registration-specific proof without a session and
+    reveals no device or account state. Rate and body limits are in [operations](./operations.md);
   - the Apple app-site association (`/.well-known/apple-app-site-association`) and the static
     SSHuv handoff page (`/conversation/v1/:reference`), which never looks up, echoes, or logs the
     reference (`routes/sshuv-handoff.ts`);
@@ -390,7 +392,7 @@ Deferred on purpose:
   delivery. Only a signed registration can correct a stale pin on its own delivery. A session
   upload must name the server activity or match a unique pin. Explicit ends capture their live
   deliveries at admission and count the latest owned attempt per delivery. Migration
-  `0032_live_activity_recovery` keeps attempt history across device removal and stores replay
+  `0033_live_activity_recovery` keeps attempt history across device removal and stores replay
   claims. Startup reconciles interrupted starts and resumes pending ends. Expo token observers
   discard work from a stopped subscription, a prior scan or an earlier account generation.
 - `7f48a0b` — ops alerts and agent feedback, selectively ported (S3):
@@ -481,13 +483,16 @@ Deliberately left out of S2:
 - `hark-website-data` (web-data clearing remains stubbed in `src/lib/website-data.ts`) and
   `hark-menu-gate` (`expo-modules-core` 57.0.16 ships `SystemMenuTouchGate`).
 
-Tracked server follow-ups from S2:
+Server follow-ups from S2:
 
-- [#184](https://github.com/shuv1337/shark/issues/184) — Delete Account fails for sessions older
-  than 24h because `apps/website/src/server/auth.ts` uses Better Auth's default `freshAge`
-  (upstream paired `0450441` with server `07c28ed`).
-- [#185](https://github.com/shuv1337/shark/issues/185) — Device unregister needs a token-scoped
-  path that works without a session when sign-out happens offline.
+- [#184](https://github.com/shuv1337/shark/issues/184) — Keep Better Auth's 24-hour freshness
+  gate on session listing and account unlinking. Instead of upstream `07c28ed`'s global override,
+  the native app can finish deletion with a fresh, session-bound Apple challenge. The original
+  native authorization-code exchange supplies revocable grants only.
+- [#185](https://github.com/shuv1337/shark/issues/185) — Each registration rotates the unregister
+  proof. Sign-out also attempts owner-scoped removal with its original session in case the
+  registration response was lost. Deferred retries use only the exact registration proof,
+  even if another account has since claimed the same push token.
 
 ## Upstream review
 

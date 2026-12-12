@@ -2281,3 +2281,202 @@ test("feedback sends a report to the SHark operator", async () => {
     },
   );
 });
+
+function waitClock() {
+  let time = 0;
+  const delays = [];
+  return {
+    delays,
+    now: () => time,
+    sleep: async (ms) => {
+      delays.push(ms);
+      time += ms;
+    },
+  };
+}
+
+const waitEnv = { HARK_TOKEN: "hark_test", HARK_API_URL: "https://example.test" };
+
+test("interaction wait backs off on network and 5xx failures, then resets after a good poll", async (t) => {
+  const clock = waitClock();
+  const urls = [];
+  const interaction = { id: "int_x", status: "denied" };
+  t.mock.method(globalThis, "fetch", async (url) => {
+    urls.push(String(url));
+    switch (urls.length) {
+      case 1:
+        throw new TypeError("connection reset");
+      case 2:
+        return new Response("bad gateway", { status: 502 });
+      case 3:
+        return Response.json({ interaction: { id: "int_x", status: "pending" }, timedOut: true });
+      case 4:
+        return Response.json({ error: "busy" }, { status: 503 });
+      default:
+        return Response.json({ interaction, timedOut: false });
+    }
+  });
+  const result = await execute(
+    ["interaction", "wait", "int_x", "--timeout", "10s"],
+    waitEnv,
+    clock,
+  );
+  assert.deepEqual(clock.delays, [250, 500, 250]);
+  assert.match(urls.at(-1), /\/int_x\/wait\?timeout=9$/);
+  assert.deepEqual(result, { exitCode: 5, body: { interaction, timedOut: false } });
+});
+
+test("interaction wait stops at the original deadline and preserves the last pending body", async (t) => {
+  const clock = waitClock();
+  const interaction = { id: "int_x", status: "pending" };
+  const fetch = t.mock.method(globalThis, "fetch", async () => {
+    if (fetch.mock.callCount() === 0) return Response.json({ interaction });
+    throw new TypeError("network unavailable");
+  });
+  const result = await execute(["interaction", "wait", "int_x", "--timeout", "1s"], waitEnv, clock);
+  assert.deepEqual(result, { exitCode: 4, body: { interaction, timedOut: true } });
+  assert.deepEqual(clock.delays, [250, 500, 250]);
+  assert.equal(fetch.mock.callCount(), 4);
+});
+
+test("interaction wait preserves failures without a successful read and never retries 4xx", async (t) => {
+  for (const status of [0, 503, 401, 403, 404, 429]) {
+    const clock = waitClock();
+    const fetch = t.mock.method(globalThis, "fetch", async () => {
+      if (!status) throw new TypeError("network unavailable");
+      return Response.json({ error: "failed" }, { status });
+    });
+    await assert.rejects(
+      execute(["interaction", "wait", "int_x", "--timeout", "15s"], waitEnv, clock),
+      (error) => error instanceof RequestError && error.status === status,
+    );
+    assert.deepEqual(
+      clock.delays,
+      status === 0 || status === 503 ? [250, 500, 1000, 2000, 4000, 4000, 3250] : [],
+    );
+    assert.equal(fetch.mock.callCount(), clock.delays.length || 1);
+    fetch.mock.restore();
+  }
+});
+
+test("notify ask retries only the wait GET when a response stream breaks", async (t) => {
+  const clock = waitClock();
+  const methods = [];
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    methods.push(init.method ?? "GET");
+    if (methods.length === 1)
+      return Response.json({ accepted: 1, interaction: { id: "int_x", status: "pending" } });
+    if (methods.length === 2)
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.error(new TypeError("connection reset"));
+          },
+        }),
+      );
+    if (methods.length === 3) return Response.json(null, { status: 503 });
+    return Response.json({ interaction: { id: "int_x", status: "approved" } });
+  });
+  const result = await execute(
+    ["notify", "ask", "Proceed?", "--approval", "--wait"],
+    waitEnv,
+    clock,
+  );
+  assert.deepEqual(methods, ["POST", "GET", "GET", "GET"]);
+  assert.deepEqual(clock.delays, [250, 500]);
+  assert.deepEqual(result, {
+    exitCode: 0,
+    body: { accepted: 1, interaction: { id: "int_x", status: "approved" }, timedOut: false },
+  });
+});
+
+test("a late approval cannot win a one-second wait even if transport ignores abort", async (t) => {
+  const clock = waitClock();
+  const budgets = [];
+  t.mock.method(AbortSignal, "timeout", (ms) => {
+    budgets.push(ms);
+    return new AbortController().signal;
+  });
+  t.mock.method(globalThis, "fetch", async () => {
+    await clock.sleep(1500);
+    return Response.json({ interaction: { id: "int_x", status: "approved" }, timedOut: false });
+  });
+  const output = t.mock.method(console, "log", () => {});
+  t.mock.method(console, "error", () => {});
+  assert.equal(await run(["interaction", "wait", "int_x", "--timeout", "1s"], waitEnv, clock), 4);
+  assert.equal(output.mock.callCount(), 0);
+  assert.deepEqual(budgets, [1200]);
+});
+
+test("wait accepts an on-time response with omitted runtime hooks and caps zero-timeout transport", async (t) => {
+  const budgets = [];
+  t.mock.method(AbortSignal, "timeout", (ms) => {
+    budgets.push(ms);
+    return new AbortController().signal;
+  });
+  t.mock.method(globalThis, "fetch", async () =>
+    Response.json({ interaction: { id: "int_x", status: "approved" } }),
+  );
+  const result = await execute(["interaction", "wait", "int_x", "--timeout", "0"], waitEnv, {
+    now: undefined,
+    sleep: undefined,
+  });
+  assert.equal(result.exitCode, 0);
+  assert.deepEqual(budgets, [200]);
+});
+
+test("wait defaults to the normal sleep function when a runtime omits it", async (t) => {
+  const delays = [];
+  t.mock.method(globalThis, "setTimeout", (resolve, ms) => {
+    delays.push(ms);
+    queueMicrotask(resolve);
+  });
+  let first = true;
+  t.mock.method(globalThis, "fetch", async () => {
+    if (first) {
+      first = false;
+      throw new TypeError("offline");
+    }
+    return Response.json({ interaction: { id: "int_x", status: "approved" } });
+  });
+  const result = await execute(["interaction", "wait", "int_x"], waitEnv, {
+    now: () => 0,
+    sleep: undefined,
+  });
+  assert.equal(result.exitCode, 0);
+  assert.deepEqual(delays, [250]);
+});
+
+for (const args of [
+  ["interaction", "wait", "int_x"],
+  ["notify", "ask", "Proceed?", "--approval", "--wait"],
+]) {
+  for (const [timeout, elapsed, status, expected] of [
+    ["1.5s", 1400, "approved", 0],
+    ["1.5s", 1600, "approved", 4],
+    ["1.5s", 1850, "approved", 4],
+    ["0", 10, "approved", 0],
+    ["0", 10, "pending", 4],
+  ]) {
+    test(`${args[0]} --timeout ${timeout} returns ${expected} for ${status} at ${elapsed} ms`, async (t) => {
+      const clock = waitClock();
+      const output = t.mock.method(console, "log", () => {});
+      t.mock.method(console, "error", () => {});
+      let reads = 0;
+      t.mock.method(globalThis, "fetch", async (_url, init) => {
+        if (init.method === "POST") {
+          return Response.json({ accepted: 1, interaction: { id: "int_x", status: "pending" } });
+        }
+        reads++;
+        await clock.sleep(elapsed);
+        return Response.json({
+          interaction: { id: "int_x", status },
+          timedOut: status === "pending",
+        });
+      });
+      assert.equal(await run([...args, "--timeout", timeout], waitEnv, clock), expected);
+      assert.equal(reads, 1);
+      if (expected === 4 && status === "approved") assert.equal(output.mock.callCount(), 0);
+    });
+  }
+}
