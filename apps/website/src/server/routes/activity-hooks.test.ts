@@ -1142,6 +1142,32 @@ describe("Live Activity webhook late push results (#174)", () => {
       .find((operation) => operation.event === "start");
   }
 
+  it("settles an aborted webhook start on the same key without sending again", async () => {
+    const { sqlite } = await import("../db");
+    const request = () => start(TOKEN, "aborted-webhook-start");
+    sqlite.exec(`CREATE TEMP TRIGGER abort_webhook_start BEFORE INSERT ON live_activity_delivery_attempt
+      WHEN NEW.event = 'start' BEGIN SELECT RAISE(ABORT, 'synthetic interruption'); END;`);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect((await request()).status).toBe(500);
+    } finally {
+      error.mockRestore();
+      sqlite.exec("DROP TRIGGER abort_webhook_start");
+    }
+    const a = heldActivityId();
+    expect(await (await request()).json()).toMatchObject({
+      activityId: a,
+      idempotent: true,
+      status: "failed",
+      accepted: 0,
+      failed: 1,
+    });
+    expect(startOperation(a)).toMatchObject({ acceptedCount: 0, failedCount: 1 });
+    expect(deliveryRow(a)).toMatchObject({ status: "failed", lastApnsReason: "StartInterrupted" });
+    expect(apnsCalls).toHaveLength(1);
+    expect((await start(TOKEN, "next-webhook-start")).status).toBe(201);
+  });
+
   it("3: absorbs a replaced start's late result without reviving it or reclaiming its key", async () => {
     const held = holdPush("start");
     const pendingA = startKeyed("hook-race");

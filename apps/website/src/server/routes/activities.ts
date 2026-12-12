@@ -64,6 +64,7 @@ import {
   type RateAdmission,
   type RateWindow,
 } from "../lib/rate-windows";
+import { errorClass } from "../lib/teams";
 import { decryptLiveActivityToken } from "../lib/token";
 import {
   type AgentEnv,
@@ -582,12 +583,21 @@ async function sendDeliveries(
   eventName: LiveActivityApnsEvent,
   requester: ActivityRequester,
 ): Promise<PushResult[]> {
-  const recorded = await Promise.all(
-    deliveries.map((delivery) =>
-      sendAndRecordDelivery(row, delivery, operationId, eventName, requester),
-    ),
+  const sends = deliveries.map((delivery) =>
+    sendAndRecordDelivery(row, delivery, operationId, eventName, requester),
   );
-  return recorded.flatMap((attempt) => (attempt ? [attempt.result] : []));
+  try {
+    const recorded = await Promise.all(sends);
+    return recorded.flatMap((attempt) => (attempt ? [attempt.result] : []));
+  } catch (error) {
+    if (eventName === "start") {
+      // A failed attempt write says nothing about sibling pushes still in flight.
+      // Only the dispatch that owns this start can settle it while serving requests.
+      await Promise.allSettled(sends);
+      db.transaction((tx) => reconcileInterruptedStarts(tx, new Date(), row.id));
+    }
+    throw error;
+  }
 }
 
 function summarizeDeliveries(results: { accepted: boolean; reason: string | null }[]) {
@@ -869,7 +879,13 @@ async function replayPendingEnds(activityId?: string) {
     )
     .all();
   for (const row of pending) {
-    await replayLateTerminalDelivery(row.activityId, row.deliveryId);
+    try {
+      await replayLateTerminalDelivery(row.activityId, row.deliveryId);
+    } catch (error) {
+      if (activityId !== undefined) throw error;
+      // The failed claim is pending again. Keep unrelated startup replays moving.
+      console.error("[live-activity] End replay failed", errorClass(error));
+    }
   }
 }
 
@@ -883,53 +899,80 @@ export async function replayOperationResult(operation: typeof liveActivityOperat
     .get();
 }
 
-/**
- * Only at process startup, before accepting requests. An interrupted start cannot safely
- * be sent twice. Settle it from durable results and fail only still-pending targets.
- * A missed end can reuse its original timestamp and operation, including after a crash
- * between registration and dispatch or after a previous process took the claim.
- */
-export async function recoverLiveActivities() {
+/** Never resend an uncertain start. Resolve only pending targets from this dispatch. */
+function reconcileInterruptedStarts(tx: Executor, now: Date, activityId?: string) {
+  // A sibling PATCH can advance the activity before every start finishes.
+  const pendingTarget = tx
+    .select({ id: liveActivityDelivery.id })
+    .from(liveActivityDelivery)
+    .where(
+      and(
+        eq(liveActivityDelivery.activityId, liveActivity.id),
+        eq(liveActivityDelivery.status, "pending"),
+      ),
+    );
+  const interruptedStarts = tx
+    .select({ activity: liveActivity, operation: liveActivityOperation })
+    .from(liveActivity)
+    .innerJoin(liveActivityOperation, eq(liveActivityOperation.activityId, liveActivity.id))
+    .where(
+      and(
+        activityId !== undefined ? eq(liveActivity.id, activityId) : undefined,
+        eq(liveActivityOperation.event, "start"),
+        inArray(liveActivity.status, LIVE_ACTIVITY_STATES),
+        or(eq(liveActivity.status, "starting"), exists(pendingTarget)),
+      ),
+    )
+    .all();
+  for (const { activity, operation } of interruptedStarts) {
+    const interrupted = tx
+      .update(liveActivityDelivery)
+      .set({ status: "failed", lastApnsReason: "StartInterrupted", updatedAt: now })
+      .where(
+        and(
+          eq(liveActivityDelivery.activityId, activity.id),
+          eq(liveActivityDelivery.status, "pending"),
+        ),
+      )
+      .run();
+    const result = summarizeDeliveries(latestDeliveryOutcomes(tx, activity.id, operation.id));
+    result.failed += interrupted.changes;
+    tx.update(liveActivityOperation)
+      .set({ acceptedCount: result.accepted, failedCount: result.failed })
+      .where(eq(liveActivityOperation.id, operation.id))
+      .run();
+    if (activity.expiresAt <= now) {
+      tx.update(liveActivity)
+        .set({ status: "expired", endedAt: now, updatedAt: now })
+        .where(and(eq(liveActivity.id, activity.id), eq(liveActivity.status, activity.status)))
+        .run();
+    } else {
+      recordActivityDispatch(
+        { ...activity, sequence: operation.sequence },
+        "start",
+        [],
+        result,
+        now,
+      );
+    }
+  }
+}
+
+let recoveryInProgress: Promise<void> | undefined;
+
+/** Sharing the startup pass keeps a concurrent caller from reclaiming an in-flight end. */
+export function recoverLiveActivities(): Promise<void> {
+  recoveryInProgress ??= recoverAtStartup().finally(() => {
+    recoveryInProgress = undefined;
+  });
+  return recoveryInProgress;
+}
+
+/** Only at startup, before accepting requests. No start from the previous process is still running. */
+async function recoverAtStartup() {
   db.transaction((tx) => {
     const now = new Date();
-    const starting = tx
-      .select({ activity: liveActivity, operation: liveActivityOperation })
-      .from(liveActivity)
-      .innerJoin(liveActivityOperation, eq(liveActivityOperation.activityId, liveActivity.id))
-      .where(and(eq(liveActivity.status, "starting"), eq(liveActivityOperation.event, "start")))
-      .all();
-    for (const { activity, operation } of starting) {
-      const interrupted = tx
-        .update(liveActivityDelivery)
-        .set({ status: "failed", lastApnsReason: "StartInterrupted", updatedAt: now })
-        .where(
-          and(
-            eq(liveActivityDelivery.activityId, activity.id),
-            eq(liveActivityDelivery.status, "pending"),
-          ),
-        )
-        .run();
-      const result = summarizeDeliveries(latestDeliveryOutcomes(tx, activity.id, operation.id));
-      result.failed += interrupted.changes;
-      tx.update(liveActivityOperation)
-        .set({ acceptedCount: result.accepted, failedCount: result.failed })
-        .where(eq(liveActivityOperation.id, operation.id))
-        .run();
-      if (activity.expiresAt <= now) {
-        tx.update(liveActivity)
-          .set({ status: "expired", endedAt: now, updatedAt: now })
-          .where(and(eq(liveActivity.id, activity.id), eq(liveActivity.status, "starting")))
-          .run();
-      } else {
-        recordActivityDispatch(
-          { ...activity, sequence: operation.sequence },
-          "start",
-          [],
-          result,
-          now,
-        );
-      }
-    }
+    reconcileInterruptedStarts(tx, now);
     // Also recover registrations committed by older versions, before the claim column existed.
     const missed = tx
       .select({ id: liveActivityDelivery.id })
