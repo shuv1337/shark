@@ -336,6 +336,20 @@ describe("agent OpenAPI document", () => {
     }
   });
 
+  it("documents provisional and settled start replays with the same mutation schema", () => {
+    const schema = { $ref: "#/components/schemas/LiveActivityMutation" };
+    const content = { "application/json": { schema } };
+    expect(openApi.agentOpenApiDocument.paths["/activities"]).toMatchObject({
+      post: {
+        responses: {
+          "200": { content },
+          "201": { content },
+          "202": { content, description: expect.stringContaining("still processing") },
+        },
+      },
+    });
+  });
+
   it("documents feedback's 422 and 429 rate_limited responses", () => {
     const document = openApi.agentOpenApiDocument as unknown as {
       paths: Record<string, { post?: { responses: Record<string, { description: string }> } }>;
