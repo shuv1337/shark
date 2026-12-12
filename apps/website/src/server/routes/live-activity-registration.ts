@@ -50,6 +50,7 @@ export function registerDeliveryToken(tx: Executor, registration: Registration) 
       deliveryStatus: liveActivityDelivery.status,
       deviceId: liveActivityDelivery.deviceId,
       nativeActivityId: liveActivityDelivery.nativeActivityId,
+      updateTokenUpdatedAt: liveActivityDelivery.updateTokenUpdatedAt,
       activityId: liveActivity.id,
       activityStatus: liveActivity.status,
       expiresAt: liveActivity.expiresAt,
@@ -114,9 +115,7 @@ export function registerDeliveryToken(tx: Executor, registration: Registration) 
     // Roll back only the repair. The token and any pending END claim must survive
     // so replay or startup can use the registration even if a count write fails.
     try {
-      tx.transaction((savepoint) =>
-        reconcileRegisteredStart(savepoint, now, candidate.activityId, candidate.deliveryId),
-      );
+      tx.transaction((savepoint) => reconcileRegisteredStart(savepoint, now, candidate));
     } catch (error) {
       console.error("[live-activity] Registration count repair failed", errorClass(error));
     }

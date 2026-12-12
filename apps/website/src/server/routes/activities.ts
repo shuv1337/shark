@@ -1058,31 +1058,45 @@ function interruptedStartOutcome(tx: Executor, activityId: string, operationId: 
 export function reconcileRegisteredStart(
   tx: Executor,
   now: Date,
-  activityId: string,
-  deliveryId: string,
+  before: Pick<DeliveryRow, "activityId" | "nativeActivityId" | "updateTokenUpdatedAt"> & {
+    deliveryId: string;
+  },
 ) {
+  const { activityId, deliveryId } = before;
   // A live sender will either record its receipt or reconcile after all sends finish.
   if (startsInFlight.has(activityId)) return;
-  const receipt = tx
-    .select({ id: liveActivityDeliveryAttempt.id })
+  const evidence = tx
+    .selectDistinct({ event: liveActivityDeliveryAttempt.event })
     .from(liveActivityDeliveryAttempt)
     .where(
       and(
         eq(liveActivityDeliveryAttempt.activityId, activityId),
         eq(liveActivityDeliveryAttempt.deliveryId, deliveryId),
-        eq(liveActivityDeliveryAttempt.event, "start"),
+        or(
+          eq(liveActivityDeliveryAttempt.event, "start"),
+          isNotNull(liveActivityDeliveryAttempt.apnsStatus),
+        ),
       ),
     )
-    .get();
-  if (!receipt) reconcileInterruptedStarts(tx, now, { kind: "registration", activityId });
+    .all();
+  if (evidence.some(({ event }) => event === "start")) return;
+  const first =
+    before.nativeActivityId === null &&
+    before.updateTokenUpdatedAt === null &&
+    evidence.length === 0;
+  reconcileInterruptedStarts(tx, now, { kind: "registration", activityId, first });
 }
 
 /** Rebuild start totals independently of the current activity sequence and status. */
 function reconcileInterruptedStarts(
   tx: Executor,
   now: Date,
-  source: { kind: "startup" } | { kind: "dispatch" | "retry" | "registration"; activityId: string },
+  source:
+    | { kind: "startup" }
+    | { kind: "dispatch" | "retry"; activityId: string }
+    | { kind: "registration"; activityId: string; first: boolean },
 ) {
+  const firstRegistration = source.kind === "registration" && source.first;
   // A sibling PATCH can advance the activity before every start finishes.
   const pendingTarget = tx
     .select({ id: liveActivityDelivery.id })
@@ -1137,7 +1151,9 @@ function reconcileInterruptedStarts(
           sql`${liveActivityOperation.acceptedCount} + ${liveActivityOperation.failedCount} < ${targetCount}`,
           and(
             gt(liveActivityOperation.failedCount, 0),
-            sql`${liveActivityOperation.acceptedCount} < ${acceptedCount}`,
+            firstRegistration
+              ? undefined
+              : sql`${liveActivityOperation.acceptedCount} < ${acceptedCount}`,
           ),
         ),
       ),
@@ -1161,7 +1177,8 @@ function reconcileInterruptedStarts(
     // receipt. Preserve the settled totals for targets no longer in the union.
     const settled = operation.acceptedCount + operation.failedCount;
     if (result.accepted + result.failed < settled) {
-      result.accepted = Math.max(operation.acceptedCount, result.accepted);
+      const newlyAccepted = firstRegistration && operation.failedCount > 0 ? 1 : 0;
+      result.accepted = Math.max(operation.acceptedCount + newlyAccepted, result.accepted);
       result.failed = settled - result.accepted;
     }
     if (operation.acceptedCount !== result.accepted || operation.failedCount !== result.failed) {

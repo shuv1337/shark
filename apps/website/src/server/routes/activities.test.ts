@@ -2787,6 +2787,87 @@ describe("Live Activity late push results (#174)", () => {
     }
   });
 
+  it.each(["during END replay", "after a transport error"])(
+    "counts both receiptless starts when D1 unregisters %s",
+    async (timing) => {
+      const { sqlite } = await import("../db");
+      const { recoverLiveActivities, replayStart } = await import("./activities");
+      const a = await endBeforeStartRollback([D1, D2]);
+      const first = deliveryRow(a).id;
+      const replay = timing === "during END replay" ? holdPush("end") : null;
+      if (!replay) {
+        apnsState.duringPush = async () => {
+          throw new Error("SyntheticTransportError");
+        };
+      }
+      const registering = registerInBackground(first, "native-first", "ab".repeat(32));
+      let restore: (() => void) | undefined;
+      try {
+        if (replay) await replay.entered;
+        else await registering;
+        apnsState.duringPush = null;
+        expect(operation(a, "start")).toMatchObject({ acceptedCount: 1, failedCount: 1 });
+        restore = await unregisterFirstDevice();
+        replay?.release(OK);
+        expect(await (await registering).json()).toMatchObject({ replayedTerminal: !replay });
+        const ends = attempts(a, "end").filter((attempt) => attempt.deliveryId === first);
+        expect(ends.map((attempt) => attempt.apnsReason)).toEqual(
+          replay ? ["MissingUpdateToken"] : ["MissingUpdateToken", "SyntheticTransportError"],
+        );
+        expect(ends.every((attempt) => attempt.apnsStatus === null)).toBe(true);
+
+        await bind(a, "native-second", "cd".repeat(32), D2);
+        const terminal = activityRow(a);
+        expect(operation(a, "end")).toMatchObject({ acceptedCount: 1, failedCount: 1 });
+        expect(operation(a, "start")).toMatchObject({ acceptedCount: 2, failedCount: 0 });
+        const changes = sqlite.prepare("SELECT total_changes() AS n");
+        const settled = changes.get();
+        for (let pass = 0; pass < 4; pass++) {
+          await recoverLiveActivities();
+          expect(replayStart({ id: a }).counts).toEqual({ accepted: 2, failed: 0 });
+          expect(changes.get()).toEqual(settled);
+        }
+        expect(activityRow(a)).toEqual(terminal);
+        expect(attempts(a, "start")).toHaveLength(0);
+        expect(apnsCalls).toHaveLength(4);
+      } finally {
+        apnsState.duringPush = null;
+        replay?.release(OK);
+        await registering;
+        restore?.();
+      }
+    },
+  );
+
+  it("does not credit an unregistered sibling when a pending END registration repeats", async () => {
+    const { registerDeliveryToken } = await import("./live-activity-registration");
+    const a = await endBeforeStartRollback([D1, D2]);
+    const restore = await unregisterFirstDevice();
+    try {
+      const registered = db.transaction((tx) =>
+        registerDeliveryToken(tx, {
+          kind: "session",
+          userId: "activity_user_1",
+          input: {
+            activityId: a,
+            deviceId: D2,
+            updateToken: "cd".repeat(32),
+            environment: "sandbox",
+            schemaVersion: 1,
+          },
+        }),
+      );
+      expect(registered?.replayTerminal).toBe(true);
+      expect(operation(a, "start")).toMatchObject({ acceptedCount: 1, failedCount: 1 });
+      await bind(a, "native-second", "cd".repeat(32), D2);
+      expect(operation(a, "start")).toMatchObject({ acceptedCount: 1, failedCount: 1 });
+      expect(attempts(a, "start")).toHaveLength(0);
+      expect(apnsCalls).toHaveLength(3);
+    } finally {
+      restore();
+    }
+  });
+
   it("never drops a counted accept when unregister removes the only registration evidence", async () => {
     const { recoverLiveActivities, replayStart } = await import("./activities");
     const a = await abandonStart(
