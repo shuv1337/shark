@@ -72,6 +72,7 @@ function makeDatabase(options?: { migrationCount?: number; latest?: number }) {
     ${pinnedTables.map((name) => `create table "${name}" (id text primary key);`).join("\n")}
   `);
   const count = options?.migrationCount ?? EXPECTED_MIGRATION_COUNT;
+  if (count >= 33) database.exec("alter table device add column unregister_secret_hash text");
   const insert = database.prepare(
     'insert into "__drizzle_migrations" (hash, created_at) values (?, ?)',
   );
@@ -91,6 +92,12 @@ afterEach(() => {
 describe("databaseIsReady", () => {
   it("accepts the exact expected schema", () => {
     expect(databaseIsReady(makeDatabase())).toBe(true);
+  });
+
+  it("rejects a current ledger without the 0032 device column", () => {
+    const database = makeDatabase();
+    database.exec("alter table device drop column unregister_secret_hash");
+    expect(databaseIsReady(database)).toBe(false);
   });
 
   it("requires every pinned table despite a current ledger", () => {

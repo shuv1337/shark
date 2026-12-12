@@ -40,6 +40,14 @@ it("publishes only verified checkpoints and never logs an exception or its path"
     expect(valid.status).toBe(0);
     expect(JSON.parse(valid.stdout)).toEqual({ ok: true, file: "copy.sqlite" });
     expect(existsSync(destination)).toBe(true);
+    db.exec("alter table device drop column unregister_secret_hash");
+    const missingColumn = checkpoint();
+    expect(missingColumn.status).toBe(1);
+    expect(missingColumn.stderr.trim()).toBe(
+      "[backup] verify refused Database is missing required columns.",
+    );
+    expect(existsSync(destination)).toBe(false);
+    db.exec("alter table device add column unregister_secret_hash text");
     db.exec("drop table feedback");
     const invalid = checkpoint();
     expect(invalid.status).toBe(1);

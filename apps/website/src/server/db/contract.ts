@@ -1,8 +1,8 @@
 import type Database from "better-sqlite3";
 import { readMigrationFiles } from "drizzle-orm/migrator";
 
-export const EXPECTED_MIGRATION_COUNT = 32;
-export const EXPECTED_MIGRATION_CREATED_AT = 1796507672171;
+export const EXPECTED_MIGRATION_COUNT = 33;
+export const EXPECTED_MIGRATION_CREATED_AT = 1797050703544;
 export const KNOWN_MIGRATION_CREATED_AT = [
   1_784_838_061_460, 1_784_844_109_833, 1_784_844_695_392, 1_784_857_552_207, 1_784_858_550_283,
   1_784_860_224_866, 1_784_860_882_450, 1_784_861_885_633, 1_784_916_448_420, 1_784_919_690_458,
@@ -10,7 +10,7 @@ export const KNOWN_MIGRATION_CREATED_AT = [
   1_785_282_742_299, 1_785_399_448_816, 1_785_400_611_767, 1_786_473_121_959, 1_787_254_532_866,
   1_791_282_334_819, 1_791_283_183_762, 1_791_418_205_037, 1791450160427, 1791571932408,
   1791573278955, 1791602325119, 1791610113104, 1791939720000, 1792321200000, 1795055014388,
-  1796507672171,
+  1796507672171, 1797050703544,
 ] as const;
 
 // Keys are zero-based Drizzle journal indices. Each group becomes required
@@ -58,6 +58,11 @@ const tableIntroducedAt = new Map(
 );
 export const REQUIRED_TABLES = [...tableIntroducedAt.keys()];
 
+// Column-only migrations leave the table set unchanged. Use zero-based journal indices here too.
+const columnsIntroducedAt = [
+  { table: "device", column: "unregister_secret_hash", index: 32 },
+] as const;
+
 // The deployed migrations are immutable. Use Drizzle's own hashing of the
 // complete SQL file once per process, never per health probe.
 let migrationHashes: string[] | undefined;
@@ -99,6 +104,17 @@ function contractIssue(database: Database.Database, allowOlder: boolean): string
     if (index < history.length) {
       if (!tables.has(name)) return "Database is missing required tables.";
     } else if (tables.has(name)) {
+      return "Database schema is ahead of its migration history.";
+    }
+  }
+  const hasColumn = database.prepare(
+    "select 1 from pragma_table_info(?) where name = ? collate nocase",
+  );
+  for (const { table, column, index } of columnsIntroducedAt) {
+    const present = hasColumn.get(table, column);
+    if (index < history.length) {
+      if (!present) return "Database is missing required columns.";
+    } else if (present) {
       return "Database schema is ahead of its migration history.";
     }
   }

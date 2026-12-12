@@ -63,14 +63,18 @@ export async function generateAppleClientSecret(
 export async function verifyAppleIdentityToken(
   token: string,
   expectedAudience: string,
-  expectedSubject?: string,
+  { expectedSubject, deletionNonce }: { expectedSubject?: string; deletionNonce?: string } = {},
 ): Promise<string> {
   const { payload } = await jwtVerify(token, appleJwks, {
     algorithms: ["RS256"],
     issuer: APPLE_ISSUER,
     audience: expectedAudience,
-    maxTokenAge: "1h",
+    maxTokenAge: deletionNonce === undefined ? "1h" : "5m",
+    requiredClaims: deletionNonce === undefined ? [] : ["exp", "nonce"],
   });
+  if (deletionNonce !== undefined && payload.nonce !== deletionNonce) {
+    throw new AppleOAuthError("Apple identity token does not match the deletion request");
+  }
   if (payload.aud !== expectedAudience || typeof payload.sub !== "string" || !payload.sub) {
     throw new AppleOAuthError("Apple identity token has invalid claims");
   }
@@ -122,7 +126,7 @@ export async function exchangeAppleAuthorizationCode(
     }
     return { refreshToken: body.refresh_token, identityToken: body.id_token };
   }, APPLE_TIMEOUT_MS);
-  await verifyAppleIdentityToken(tokens.identityToken, clientId, expectedSubject);
+  await verifyAppleIdentityToken(tokens.identityToken, clientId, { expectedSubject });
   return tokens;
 }
 

@@ -112,19 +112,60 @@ and unexchanged authorization codes) but preserves account data. Re-admitting th
 MCP consent. Use the separate
 authenticated account-deletion flow only for permanent deletion.
 
+### iPhone sign-out and account deletion
+
+`POST /api/devices` returns an `unregisterSecret` once alongside the device. A successful
+registration, refresh or ownership transfer replaces the SHA-256 digest stored on the device.
+Existing rows get a digest when the phone next registers. Treat the proof as a credential. Keep
+it in SecureStore, out of logs, URLs, device listings and verification records.
+
+`POST /api/devices/unregister` accepts a JSON body with `deviceId` and `unregisterSecret`
+without a session. It returns the same success for a current, stale, wrong or already consumed
+well-formed proof. Only the exact current proof can delete a row. The body limit is 1 KiB.
+Each trusted client can make 30 requests per minute, with a global cap of 600 per minute.
+
+The iPhone records the Expo token in SecureStore before posting registration and clears that
+marker after saving the response. If the response was lost, the previous proof may be stale.
+At sign-out the app tries a valid proof first. While the original session is available it also
+calls `DELETE /api/devices` once per distinct confirmed or unconfirmed Expo token, even after a
+successful proof response. The server scopes each DELETE to the signing-out user. Both steps
+share a five-second budget, with at least half reserved for the authenticated request when
+both are possible. Malformed proofs are discarded with a fixed warning. Keychain read failures
+still leave local state intact so the user can retry.
+
+Only proof requests can retry on launch. SecureStore keeps up to four distinct pending
+registrations, dropping the oldest when full. Each gets at most three launch attempts, without
+a cookie. Success and 4xx responses other than 408 or 429 end retries. Offline cleanup remains
+best effort. In particular, if a rotation response was lost and the authenticated DELETE also
+fails, the previous proof cannot remove the rotated row. Pushes can continue until removal or
+transfer. Never replay the authenticated DELETE after sign-out.
+
+Deploy the server before distributing the updated iPhone app. A valid session aged 24 hours
+or more still receives `SESSION_EXPIRED` from Better Auth's ordinary deletion request. The
+updated app then requests a five-minute, single-use nonce at `POST /api/apple-auth/delete-challenge`.
+It prompts for Apple sign-in and submits the nonce and identity token to
+`POST /api/apple-auth/delete-account` under the same session. The server verifies the native
+audience, Apple signature, issuer, token age, expiry, nonce and linked subject before invoking
+Better Auth's deletion callback. Revoking the stored Apple grants remains mandatory. A session
+expiry or verification refusal prompts the user to sign in again. Transport failures and 5xx
+responses prompt a retry and leave local state intact. Never test deletion on a real operator
+account.
+
 ## Backup and restore
 
 Before every non-first deployment, the operator promotion helper stops the app, checkpoints the WAL,
 copies the main SQLite file, opens the copy read-only, requires `integrity_check = ok`, verifies the
-entire sequence of timestamps and Drizzle SQL hashes in insertion order, then checks the tables.
+entire sequence of timestamps and Drizzle SQL hashes in insertion order, then checks the schema.
 All tables introduced through that checkpoint must be present, and tables from later known
-migrations must be absent. The helper requires a verified encrypted Restic snapshot before
-starting the new image.
+migrations must be absent. The same rule applies to the `device.unregister_secret_hash` column
+introduced in 0032. The helper requires a verified encrypted Restic snapshot before starting the
+new image.
+
 The nightly helper runs the same validator from the current image. The deploy helper runs it
 from the incoming image, so an intact older prefix is valid before upgrade. Readiness requires
-the full current history and table set. On failure, check the logged stage (`open`, `copy` or
-`verify`) and SQLite code when present. Preserve the original database and investigate any
-mismatch before retrying. Keep previously applied migration SQL files byte-for-byte intact.
+the full current history, table set and unregister column. On failure, check the logged stage
+(`open`, `copy` or `verify`) and SQLite code when present. Preserve the original database and
+investigate any mismatch before retrying. Keep previously applied migration SQL files byte-for-byte intact.
 
 The rsync.net repository suffix is `repos/shark-prod`. Nightly snapshots run at 02:00
 `America/Los_Angeles`; retention is 7 daily, 4 weekly, and 6 monthly. The Restic password exists
@@ -253,6 +294,21 @@ alert break the request or worker that raised it. It receives:
 
 `compose.yaml` and `shark-materialize-secrets` do not pass `OPS_WEBHOOK_URL`. Enabling it in
 production is a separate reviewed change to both, with the URL stored in the application vault.
+
+#### Rolling back across migration 0032
+
+Migration `0032_device_unregister` adds nullable `device.unregister_secret_hash`. Readiness
+requires the column and all 33 ordered migration records through `created_at = 1797050703544`.
+The previous image expects 32 and reports 503 against the upgraded database. For rollback to
+0031, use a reviewed validator image that knows 0032 to check the pre-deploy snapshot as
+described below. Confirm exactly 32 records ending at `1796507672171` and no unregister column.
+Deleting only the last ledger row leaves the schema ahead and would break the next upgrade.
+
+If promotion failed after applying 0032, locate the snapshot by the attempted SHA, since no
+successful provenance record was written. Stop the service before restoring the verified copy,
+then start the previous 32-migration image and confirm `/api/health` returns 200.
+Restoring loses all later writes, including registrations, sign-outs and account deletions.
+Reconcile account and push access before resuming delivery. Reopen the app to refresh registrations.
 
 #### Rolling back across migration 0031
 

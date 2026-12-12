@@ -4,6 +4,8 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   databaseBackupContractIssue,
   databaseContractIssue,
+  EXPECTED_MIGRATION_COUNT,
+  EXPECTED_MIGRATION_CREATED_AT,
   KNOWN_MIGRATION_CREATED_AT,
 } from "./contract";
 
@@ -37,11 +39,17 @@ describe("databaseBackupContractIssue", () => {
     const database = makeDatabase([]);
     database.pragma("foreign_keys = OFF");
     const migrations = readMigrationFiles({ migrationsFolder: "drizzle" });
+    expect(migrations).toHaveLength(EXPECTED_MIGRATION_COUNT);
+    expect(migrations.at(-1)?.folderMillis).toBe(EXPECTED_MIGRATION_CREATED_AT);
     expect(migrations.map((migration) => migration.folderMillis)).toEqual(
       KNOWN_MIGRATION_CREATED_AT,
     );
     for (const [index, migration] of migrations.entries()) {
       for (const statement of migration.sql) database.exec(statement);
+      if (index === 32) {
+        // Replaying 0032 would try to add the same column a second time.
+        expect(databaseBackupContractIssue(database)).toMatch(/ahead/);
+      }
       database
         .prepare("insert into __drizzle_migrations (hash, created_at) values (?, ?)")
         .run(migration.hash, migration.folderMillis);

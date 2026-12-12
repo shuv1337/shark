@@ -1,0 +1,1 @@
+ALTER TABLE `device` ADD `unregister_secret_hash` text;
