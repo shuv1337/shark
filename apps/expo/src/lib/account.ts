@@ -119,10 +119,11 @@ async function tryUnregisterProof(
 }
 
 export async function retryPendingUnregister(): Promise<void> {
-  const proofs = await claimUnregisterRetries();
+  const claimed = await claimUnregisterRetries();
   await Promise.all(
-    proofs.map(async (proof) => {
-      if ((await tryUnregisterProof(proof)) === "done") await recordUnregisterResult(proof, "done");
+    claimed.map(async ({ proof, final }) => {
+      const outcome = await tryUnregisterProof(proof);
+      if (outcome === "done" || final) await recordUnregisterResult(proof, "done");
     }),
   );
 }
@@ -134,9 +135,15 @@ async function unregisterOnSignOut(
   timeoutMs: number,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
-  const proofBudget = tokens.length && cookie ? timeoutMs / 2 : timeoutMs;
-  const outcome = proof ? await tryUnregisterProof(proof, proofBudget) : null;
-  const requests = cookie
+  const canDelete = tokens.length > 0 && !!cookie;
+  const budget = canDelete ? timeoutMs / 2 : timeoutMs;
+  const [outcome] = await Promise.all([
+    proof ? tryUnregisterProof(proof, budget) : null,
+    canDelete && registration
+      ? withTimeout(registration.result, budget, "Registration timed out").catch(() => {})
+      : null,
+  ]);
+  const requests = canDelete
     ? tokens.map((expoPushToken) => api.unregisterDevice({ expoPushToken }, cookie))
     : [];
   const persist = proof && outcome ? recordUnregisterResult(proof, outcome) : undefined;
@@ -520,7 +527,7 @@ async function requestAccountDeletion(): Promise<boolean> {
     }
     if (
       isDeleteAccountSessionExpired(error) ||
-      (error instanceof ApiError && error.status === 403)
+      (error instanceof ApiError && (error.status === 401 || error.status === 403))
     ) {
       throw new Error(DELETE_ACCOUNT_REAUTH_MESSAGE);
     }

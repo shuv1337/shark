@@ -406,8 +406,8 @@ describe("account Delete Account ordering (upstream 0450441) and SESSION_EXPIRED
     warn.mockRestore();
   });
 
-  it("maps Better Auth SESSION_EXPIRED on deleteUser to re-authentication guidance without clearing local state", async () => {
-    state.challenge.mockRejectedValueOnce(new ApiError("Expired", 401, "SESSION_EXPIRED"));
+  it.each(["SESSION_EXPIRED", undefined])("requests sign-in on 401 (%s)", async (code) => {
+    state.challenge.mockRejectedValueOnce(new ApiError("Unauthorized", 401, code));
     state.secureStore.set(EXPO_TOKEN_KEY, "ExponentPushToken[keep-me]");
     state.deleteUserResult = {
       error: { code: "SESSION_EXPIRED", message: "Session expired" },
@@ -887,6 +887,36 @@ describe("registration-scoped sign-out", () => {
     expect(state.secureStore.size).toBe(0);
   });
 
+  it("waits for an in-flight registration to commit before DELETE even if its response is lost", async () => {
+    vi.useFakeTimers();
+    let active = false;
+    state.registerDeviceHandler = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      active = true;
+      throw new Error("response lost");
+    };
+    state.unregisterDeviceHandler = async () => {
+      active = false;
+      return { ok: true };
+    };
+    const registering = expect(registerThisDevice()).rejects.toThrow("response lost");
+    await vi.advanceTimersByTimeAsync(150);
+    const signingOut = signOut({
+      clearLocalDevice: async () => {
+        const result = await clearDevice();
+        await new Promise((resolve) => setTimeout(resolve, 250));
+        return result;
+      },
+    });
+    await vi.advanceTimersByTimeAsync(249);
+    await registering;
+    expect(state.calls).not.toContain("authClient.signOut");
+    expect(state.unregisterDeviceCalls).toEqual([{ expoPushToken: state.expoPushToken }]);
+    expect(active).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(signingOut).resolves.toBe(true);
+  });
+
   it("uses both distinct tokens at sign-out and never queues a failed authenticated DELETE", async () => {
     state.secureStore.set(EXPO_TOKEN_KEY, "confirmed");
     state.secureStore.set(REGISTRATION_IN_FLIGHT_KEY, "unconfirmed");
@@ -929,6 +959,7 @@ describe("registration-scoped sign-out", () => {
   });
 
   it("unregisters a late successful registration by its own proof without writing over the next account", async () => {
+    vi.useFakeTimers();
     let complete!: () => void;
     const response = new Promise<void>((resolve) => {
       complete = resolve;
@@ -944,7 +975,9 @@ describe("registration-scoped sign-out", () => {
     };
     const registering = registerThisDevice();
     await request;
-    await signOut();
+    const signingOut = signOut();
+    await vi.advanceTimersByTimeAsync(2500);
+    await signingOut;
     const newer = JSON.stringify({ ...proof, unregisterSecret: "b".repeat(43) });
     state.secureStore.set(UNREGISTER_PROOF_KEY, newer);
     state.proofUnregister.mockResolvedValue({ ok: true });
@@ -1026,6 +1059,23 @@ describe("registration-scoped sign-out", () => {
       expect(state.secureStore.has(PENDING_UNREGISTER_KEY)).toBe(false);
     },
   );
+
+  it("retains the last proof until the third retry settles", async () => {
+    state.secureStore.set(PENDING_UNREGISTER_KEY, JSON.stringify([{ proof, retries: 2 }]));
+    let stored: string | undefined;
+    state.proofUnregister.mockImplementationOnce(async () => {
+      stored = state.secureStore.get(PENDING_UNREGISTER_KEY);
+      throw new Error("offline");
+    });
+    await retryPendingUnregister();
+    expect(JSON.parse(stored ?? "[]")).toMatchObject([{ proof }]);
+    expect(state.secureStore.has(PENDING_UNREGISTER_KEY)).toBe(false);
+    // Restore the mid-send snapshot, as on relaunch after interruption.
+    state.secureStore.set(PENDING_UNREGISTER_KEY, stored ?? "[]");
+    await retryPendingUnregister();
+    expect(state.proofUnregister).toHaveBeenCalledTimes(2);
+    expect(state.secureStore.has(PENDING_UNREGISTER_KEY)).toBe(false);
+  });
 
   it.each([408, 429, 500, 503])("stops retrying %i after three launch attempts", async (status) => {
     state.secureStore.set(UNREGISTER_PROOF_KEY, JSON.stringify(proof));
@@ -1122,12 +1172,12 @@ describe("Apple deletion fallback", () => {
     expect(state.calls).not.toContain("clearLocalAuthSession");
   });
 
-  it("preserves local registration and the fallback guidance if verification fails", async () => {
+  it.each([401, 403])("keeps registration and requests sign-in on HTTP %i", async (status) => {
     state.secureStore.set(UNREGISTER_PROOF_KEY, JSON.stringify(proof));
     state.deleteUserResult = { error: { code: "SESSION_EXPIRED" } };
     state.challenge.mockResolvedValueOnce({ nonce });
     state.applePrompt.mockResolvedValueOnce({ identityToken });
-    state.appleDelete.mockRejectedValueOnce(new ApiError("Not verified", 403));
+    state.appleDelete.mockRejectedValueOnce(new ApiError("Not verified", status));
     await expect(deleteAccount()).resolves.toBe(false);
     expect(state.alertFailures[0]?.error).toEqual(new Error(DELETE_ACCOUNT_REAUTH_MESSAGE));
     expect(state.calls).not.toContain("clearLocalAuthSession");

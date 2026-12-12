@@ -18,7 +18,7 @@ function decodePending(raw: string | null): Pending[] {
     return entries.slice(-MAX_PENDING).flatMap((entry) => {
       const parsed = deviceUnregisterProofSchema.safeParse(entry?.proof);
       const retries = entry?.retries;
-      return parsed.success && Number.isInteger(retries) && retries >= 0 && retries < MAX_RETRIES
+      return parsed.success && Number.isInteger(retries) && retries >= 0 && retries <= MAX_RETRIES
         ? [{ proof: parsed.data, retries }]
         : [];
     });
@@ -39,7 +39,7 @@ function updatePending(change: (entries: Pending[]) => Pending[]): Promise<Pendi
     } else if (raw !== null) {
       await SecureStore.deleteItemAsync(PENDING_UNREGISTER_KEY);
     }
-    return entries;
+    return next;
   });
   pendingWrite = result.then(
     () => {},
@@ -63,10 +63,9 @@ export async function recordUnregisterResult(
 }
 
 export async function claimUnregisterRetries() {
+  // A final claim survives interruption until the caller records its outcome.
   const claimed = await updatePending((entries) =>
-    entries
-      .map(({ proof, retries }) => ({ proof, retries: retries + 1 }))
-      .filter((entry) => entry.retries < MAX_RETRIES),
+    entries.map(({ proof, retries }) => ({ proof, retries: Math.min(retries + 1, MAX_RETRIES) })),
   );
-  return claimed.map(({ proof }) => proof);
+  return claimed.map(({ proof, retries }) => ({ proof, final: retries === MAX_RETRIES }));
 }

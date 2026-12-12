@@ -1,4 +1,4 @@
-import { generateKeyPair, SignJWT } from "jose";
+import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 process.env.NODE_ENV = "test";
@@ -12,10 +12,16 @@ vi.mock("../lib/apple", async (load) => ({
 }));
 
 const keys = await generateKeyPair("RS256");
-vi.mock("jose", async (load) => ({
-  ...(await load<typeof import("jose")>()),
-  createRemoteJWKSet: () => async () => keys.publicKey,
-}));
+const jwk = await exportJWK(keys.publicKey);
+const fetchKeys = vi.fn(async () => Response.json({ keys: [jwk] }));
+vi.mock("jose", async (load) => {
+  const jose = await load<typeof import("jose")>();
+  return {
+    ...jose,
+    createRemoteJWKSet: (url: URL) =>
+      jose.createRemoteJWKSet(url, { [jose.customFetch]: fetchKeys, cacheMaxAge: 0 }),
+  };
+});
 
 let app: typeof import("../app")["app"];
 let auth: typeof import("../auth")["auth"];
@@ -159,6 +165,17 @@ describe("in-place Apple account deletion", () => {
     const other = await generateKeyPair("RS256");
     const token = await sign(nonce, {}, other.privateKey);
     expect((await remove(nonce, token)).status).toBe(403);
+    expect(revokeGrants).not.toHaveBeenCalled();
+    expect(await db.select().from(schema.user)).toHaveLength(1);
+  });
+
+  it.each(["network", "timeout", "503"])("reports a retryable JWKS %s failure", async (kind) => {
+    if (kind === "503") fetchKeys.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    else if (kind === "timeout")
+      fetchKeys.mockRejectedValueOnce(new DOMException("", "TimeoutError"));
+    else fetchKeys.mockRejectedValueOnce(new TypeError("fetch failed"));
+    const nonce = await challenge();
+    expect((await remove(nonce, await sign(nonce))).status).toBe(502);
     expect(revokeGrants).not.toHaveBeenCalled();
     expect(await db.select().from(schema.user)).toHaveLength(1);
   });

@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { appleDeleteAccountSchema, appleNativeTokenExchangeSchema } from "@hark/contracts";
 import { and, eq, gt } from "drizzle-orm";
 import { Hono } from "hono";
+import { errors } from "jose";
 import { auth } from "../auth";
 import { db } from "../db";
 import { account, appleNativeGrant, verification } from "../db/schema";
@@ -68,9 +69,28 @@ export const appleAuthRoute = new Hono<AuthedEnv>()
       .run();
     if (!claimed.changes) return c.json({ error: "Request a new deletion challenge" }, 403);
 
-    const subject = await verifyAppleIdentityToken(identityToken, env.APPLE_SIGN_IN_BUNDLE_ID, {
-      deletionNonce: nonce,
-    }).catch(() => null);
+    let subject: string | null;
+    try {
+      subject = await verifyAppleIdentityToken(identityToken, env.APPLE_SIGN_IN_BUNDLE_ID, {
+        deletionNonce: nonce,
+      });
+    } catch (error) {
+      const invalidProof =
+        error instanceof AppleOAuthError ||
+        error instanceof errors.JWTClaimValidationFailed ||
+        error instanceof errors.JWTExpired ||
+        error instanceof errors.JWTInvalid ||
+        error instanceof errors.JWSInvalid ||
+        error instanceof errors.JWSSignatureVerificationFailed ||
+        error instanceof errors.JOSEAlgNotAllowed ||
+        error instanceof errors.JOSENotSupported ||
+        error instanceof errors.JWKSNoMatchingKey ||
+        error instanceof errors.JWKSMultipleMatchingKeys;
+      if (!invalidProof) {
+        return c.json({ error: "Apple identity verification is temporarily unavailable" }, 502);
+      }
+      subject = null;
+    }
     if (!subject || !linkedAppleAccount(userId, subject)) {
       return c.json({ error: "Sign in with the Apple Account linked to SHark" }, 403);
     }
