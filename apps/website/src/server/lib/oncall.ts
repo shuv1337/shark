@@ -40,6 +40,7 @@ import {
 import { isEmailAllowed } from "./admission";
 import { checkAppUrl, toAppSummaryDto } from "./apps";
 import { checkNotificationAllowance, trackNotification } from "./billing";
+import { errorClass } from "./error-class";
 import { newId } from "./id";
 import {
   currentShift,
@@ -559,7 +560,7 @@ async function deliver(
         }
       }
     } catch (error) {
-      console.error("[oncall] Page push failed", error);
+      console.error("[oncall] Page push failed", errorClass(error));
       deliveryStatus = "failed";
     }
   }
@@ -580,7 +581,7 @@ async function deliver(
   if (accepted > 0) {
     const reached = tokens.filter((token) => !staleTokens.includes(token));
     await withdrawIfClosed(page.id, reached).catch((error: unknown) => {
-      console.error("[oncall] Could not withdraw a late page push", error);
+      console.error("[oncall] Could not withdraw a late page push", errorClass(error));
     });
   }
   return accepted;
@@ -1042,7 +1043,7 @@ export async function acknowledgePage(page: PageRow, userId: string): Promise<Pa
     return { ok: false, status: 409, error: `Page is already ${current.status}`, page: current };
   }
   void sendClaimed(updated, userId, await userName(userId)).catch((error: unknown) => {
-    console.error("[oncall] Could not send page.claimed", error);
+    console.error("[oncall] Could not send page.claimed", errorClass(error));
   });
   return { ok: true, page: updated };
 }
@@ -1072,7 +1073,7 @@ export async function resolvePage(
   // An unacknowledged page is still ringing on phones; clear it.
   if (page.status === "triggered") {
     void sendClaimed(updated, userId, await userName(userId)).catch((error: unknown) => {
-      console.error("[oncall] Could not send page.claimed", error);
+      console.error("[oncall] Could not send page.claimed", errorClass(error));
     });
   }
   return { ok: true, page: updated };
@@ -1264,7 +1265,7 @@ async function retryUndelivered(now: Date): Promise<void> {
         await trackNotification(page.createdByUserId, `${page.id}:retry:${userId}`);
       }
     } catch (error) {
-      console.error("[oncall] Page retry failed", error);
+      console.error("[oncall] Page retry failed", errorClass(error));
       reportServerError("On-call page retry", error);
     }
   }
@@ -1293,7 +1294,7 @@ export function processDueEscalations(now = new Date()): Promise<void> {
       try {
         await escalatePage(id, false);
       } catch (error) {
-        console.error("[oncall] Escalation failed", error);
+        console.error("[oncall] Escalation failed", errorClass(error));
         reportServerError("On-call escalation", error);
       }
     }
@@ -1314,7 +1315,7 @@ export function processOncallWork(): Promise<void> {
   if (tick) return tick;
   tick = processDueEscalations()
     .catch((error: unknown) => {
-      console.error("[oncall] Worker tick failed", error);
+      console.error("[oncall] Worker tick failed", errorClass(error));
       reportServerError("On-call worker", error);
     })
     .finally(() => {

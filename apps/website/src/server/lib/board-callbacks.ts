@@ -3,6 +3,7 @@ import { db } from "../db";
 import { boardAsk } from "../db/schema";
 import { appendAskEvent, resolvedEventFor } from "./board";
 import { attemptCallback, callbackProgress } from "./callback-delivery";
+import { errorClass } from "./error-class";
 
 /**
  * Delivers board ask resolutions to the asking agent's callback. Same retry
@@ -56,7 +57,7 @@ export function deliverBoardCallbacks(): Promise<void> {
     }
   })()
     .catch((error) => {
-      console.error("[callbacks] Board callback batch failed", error);
+      console.error("[callbacks] Board callback batch failed", errorClass(error));
     })
     .finally(() => {
       running = null;

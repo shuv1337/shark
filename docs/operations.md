@@ -155,8 +155,17 @@ account.
 
 Before every non-first deployment, the operator promotion helper stops the app, checkpoints the WAL,
 copies the main SQLite file, opens the copy read-only, requires `integrity_check = ok`, verifies the
-exact migration timestamp/count and required table set, then requires a verified encrypted Restic
-snapshot before starting the new image.
+entire sequence of timestamps and Drizzle SQL hashes in insertion order, then checks the schema.
+All tables introduced through that checkpoint must be present, and tables from later known
+migrations must be absent. The same rule applies to the `device.unregister_secret_hash` column
+introduced in 0032. The helper requires a verified encrypted Restic snapshot before starting the
+new image.
+
+The nightly helper runs the same validator from the current image. The deploy helper runs it
+from the incoming image, so an intact older prefix is valid before upgrade. Readiness requires
+the full current history, table set and unregister column. On failure, check the logged stage
+(`open`, `copy` or `verify`) and SQLite code when present. Preserve the original database and
+investigate any mismatch before retrying. Keep previously applied migration SQL files byte-for-byte intact.
 
 The rsync.net repository suffix is `repos/shark-prod`. Nightly snapshots run at 02:00
 `America/Los_Angeles`; retention is 7 daily, 4 weekly, and 6 monthly. The Restic password exists
@@ -169,6 +178,10 @@ restored service with isolated credentials, verify readiness, then destroy the d
 Expired push tokens are expected; reopening each iPhone re-registers it.
 
 ## Deployment and rollback
+
+Land through a pull request with an up-to-date green `Verify source` check and resolved
+conversations. Squash or rebase to keep `main` linear. During handoff, prepare the
+[nonsecret ledger entry](./verification.md#deployment-handoff) and mark outstanding checks pending.
 
 The manual GitHub workflow on `main` verifies the monorepo, publishes
 `ghcr.io/shuv1337/shark:<full-sha>`, and attests the exact image digest. It has no VM credential and
@@ -271,7 +284,8 @@ alert break the request or worker that raised it. It receives:
   worker (escalations, undelivered-page retries, and a failed worker tick). The first error alerts
   at once, then at most one alert per 10 minutes, carrying the count of errors held back. An alert
   holds only the access-log-redacted method and path (or the job name) and a fixed error class;
-  messages and stack traces stay in the container log.
+  the corresponding server logs record the operation and fixed class without exception messages,
+  stacks or raw error objects.
 - Agent feedback from `POST /api/agent/feedback` (MCP `feedback_submit`, `sharkctl feedback`),
   filed under the `SHark ops` project with the account ID, a neutral sender label (`agent token
   tok_…` or `OAuth client tok_…`, never the token's display name), and the
@@ -284,11 +298,15 @@ production is a separate reviewed change to both, with the URL stored in the app
 #### Rolling back across migration 0032
 
 Migration `0032_device_unregister` adds nullable `device.unregister_secret_hash`. Readiness
-requires exactly 33 migrations. The previous image expects 32 and reports 503 against the new
-database even though the column is additive. Stop the upgraded service and restore the verified
-pre-deploy snapshot for that upgrade using the procedure below. Substitute the attempted
-0032 release SHA and the previous 32-migration image. If promotion failed after applying 0032,
-locate the snapshot by the attempted SHA, since no successful provenance record was written.
+requires the column and all 33 ordered migration records through `created_at = 1797050703544`.
+The previous image expects 32 and reports 503 against the upgraded database. For rollback to
+0031, use a reviewed validator image that knows 0032 to check the pre-deploy snapshot as
+described below. Confirm exactly 32 records ending at `1796507672171` and no unregister column.
+Deleting only the last ledger row leaves the schema ahead and would break the next upgrade.
+
+If promotion failed after applying 0032, locate the snapshot by the attempted SHA, since no
+successful provenance record was written. Stop the service before restoring the verified copy,
+then start the previous 32-migration image and confirm `/api/health` returns 200.
 Restoring loses all later writes, including registrations, sign-outs and account deletions.
 Reconcile account and push access before resuming delivery. Reopen the app to refresh registrations.
 
@@ -321,19 +339,21 @@ reports, is lost by that restore.
 
   `find` prints the snapshot ID and the full staging path to pass to `dump`.
 
-Before restoring either copy, run the same checkpoint validation `shark-deploy` runs (integrity
-check plus the known-migration-history contract) against a scratch copy, in the previous release's
-image:
+Before restoring either copy, run checkpoint validation against a scratch copy. Use a reviewed
+image that includes ordered migration and table validation and recognizes the previous schema.
+Older images checked only the count and latest timestamp after the integrity check. The backup
+command runs no migrations.
 
 ```sh
 docker run --rm --volume <scratch-dir>:/restore \
   --env DATABASE_URL=/restore/hark.sqlite.pre-<sha> \
   --env BACKUP_DATABASE_URL=/restore/verified.sqlite \
-  <previous-image> node dist/operator/backup-database.js
+  <validator-image> node dist/operator/backup-database.js
 ```
 
-It prints `{"ok":true,...}` only for an intact database with a known migration history. Then stop
-the service and restore the validated copy as `/data/hark.sqlite` in the `shark-data` volume,
+Require `{"ok":true,...}` and confirm the checkpoint matches the intended rollback version.
+The validator also accepts intact older prefixes. Then stop the service and restore the validated
+copy as `/data/hark.sqlite` in the `shark-data` volume,
 removing any leftover `/data/hark.sqlite-wal` and `/data/hark.sqlite-shm` so a failed
 container's WAL is not replayed onto the restored file:
 

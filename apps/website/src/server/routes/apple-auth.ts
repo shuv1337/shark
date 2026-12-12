@@ -13,6 +13,7 @@ import {
   exchangeAppleAuthorizationCode,
   verifyAppleIdentityToken,
 } from "../lib/apple";
+import { errorClass } from "../lib/error-class";
 import { newId } from "../lib/id";
 import { encryptAppleRefreshToken, hashAppleAuthorizationCode } from "../lib/token";
 import { type AuthedEnv, requireAuth } from "../middleware";
@@ -169,7 +170,7 @@ export const appleAuthRoute = new Hono<AuthedEnv>()
       if (error instanceof AppleOAuthError && error.code === "invalid_grant") {
         return c.json({ error: "Apple authorization code is expired or already used" }, 409);
       }
-      console.error("[apple-auth] Native authorization-code exchange failed", error);
+      console.error("[apple-auth] Native authorization-code exchange failed", errorClass(error));
       return c.json({ error: "Could not secure the Apple authorization" }, 502);
     }
   });

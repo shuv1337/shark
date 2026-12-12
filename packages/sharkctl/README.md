@@ -127,7 +127,15 @@ Inside `notify`, a first positional of exactly `ask` selects the subcommand. Eve
 
 `interaction get <id>` prints the current state and maps terminal states to exit codes.
 `interaction wait <id> [--timeout <duration>]` long-polls until the interaction is answered,
-canceled, or expired, or the timeout passes (default `60s`).
+canceled, or expired, or the timeout passes (default `60s`). Wait reads retry network failures
+and HTTP 5xx responses with exponential backoff from 250 ms to 4 seconds within the original
+deadline. HTTP 4xx responses fail immediately. A successful poll resets the backoff. Transport
+gets up to 200 ms of grace to return a pending response. An answer received after a positive
+timeout cannot win. `--timeout 0` makes one immediate read with a 200 ms transport limit.
+At timeout the last pending interaction returns with `timedOut: true` and exit 4. A transport
+timeout or late answer with no pending response also exits 4. If every read failed with a
+network or API error the last error is preserved. The same policy applies to the read phase of `notify ask
+--wait` and `--poll`. The CLI never retries prompt creation.
 
 ## services
 
@@ -221,16 +229,32 @@ agent still cares, changing the title, body, options, or links bumps the revisio
 push (p0 and p1 only; `--priority p2` stays board-only, `--push none` always does). `--option` is
 repeatable (`Label`, `id=Label`, or `Label:primary|destructive`, up to six), `--allow-text` accepts a
 typed reply, `--kind todo` makes a single Done item, and `--link [kind=]https://…` attaches PR,
-issue, or doc links. Bodies come from `--body-file`; pushes carry only the agent and title. The
+issue, or doc links. Use either `--body <text>` or `--body-file <path>` to override the stdin body.
+The CLI omits blank bodies. Re-posting without a body keeps the stored text on the updated server.
+Older servers can clear it, so repeat the body until the server is upgraded. Inline text is visible
+in shell history and process arguments. Pushes carry only the agent and title. The
 agent gets the answer through `--wait`, `board wait --key`, `board get --key`, or `board answers
 --since <cursor>`, and optionally through a callback registered with `--callback-url-env VAR
 --callback-token-file <path>` (the token never appears on argv). Call `board ack --key` after
 applying an answer so the board shows it landed. `board cancel --key` withdraws a question.
 
-`board work --key <key> --title <title> --state <queued|in_flight|review|blocked>` upserts a work
-item and counts as its heartbeat; items past `--heartbeat-ttl` (default 6h) show as stale. `board
-done --key <key> [--verb merged|shipped|done|closed|reported]` moves it to Recently done, creating it
-if needed with `--title`. That call clears the in-flight status label; `--status` stores a final
+`board work --key <key> [--title <title>] --state <queued|in_flight|review|blocked>` requires a
+title for a new key. On updates, omit the title to preserve it or supply a new one to rename the
+item. Older servers require a title on every call. Items past `--heartbeat-ttl` (default 6h) show
+as stale.
+
+```sh
+sharkctl board work --key build --title "Build client" --state in_flight
+sharkctl board work --key build --state review --status "Tests passed"
+```
+
+For both work and done, the CLI screens the complete `--status` or stdin `statusLabel`, then
+truncates long labels to the server's 60-character limit (UTF-16 units) without splitting a
+surrogate pair. It warns on stderr and leaves JSON output unchanged. Use `--detail` for longer
+work updates.
+
+`board done --key <key> [--verb merged|shipped|done|closed|reported]` moves it to Recently done,
+creating it if needed with `--title`. That call clears the in-flight status label; `--status` stores a final
 label instead, and a later `board done` replaces it again. Piping `{"statusLabel":null}` also
 clears it. `board note --key <key> <text>` keeps a heads-up note; `--clear` removes it.
 

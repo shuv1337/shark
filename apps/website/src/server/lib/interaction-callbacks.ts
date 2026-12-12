@@ -2,6 +2,7 @@ import { and, eq, inArray, isNotNull, lte } from "drizzle-orm";
 import { db } from "../db";
 import { interaction } from "../db/schema";
 import { attemptCallback, callbackProgress } from "./callback-delivery";
+import { errorClass } from "./error-class";
 
 let running: Promise<void> | null = null;
 
@@ -47,7 +48,7 @@ export function deliverInteractionCallbacks(): Promise<void> {
     }
   })()
     .catch((error) => {
-      console.error("[callbacks] Interaction callback batch failed", error);
+      console.error("[callbacks] Interaction callback batch failed", errorClass(error));
     })
     .finally(() => {
       running = null;

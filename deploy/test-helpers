@@ -335,6 +335,7 @@ case "$1" in
       *" test -f /data/hark.sqlite"*) [[ "${FAKE_HAS_DATABASE:-0}" == "1" ]] ;;
       *" node dist/operator/backup-database.js "*)
         touch "$FAKE_STATE/volume-backup"
+        if [[ "${FAKE_INVALID_CHECKPOINT:-0}" == "1" ]]; then exit 42; fi
         hang backup
         ;;
       *" rm -f /data/backups/"*) rm -f "$FAKE_STATE/volume-backup" ;;
@@ -394,6 +395,7 @@ printf '#!/usr/bin/env bash\nprintf "fake\\n" >"$1"\n' >"$deploy_helpers/shark-m
 cat >"$deploy_helpers/shark-restic-backup" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+touch "$FAKE_STATE/restic-started"
 if [[ "${FAKE_HANG_AT:-}" == "restic" ]]; then
   touch "$FAKE_STATE/reached"
   sleep 30
@@ -506,6 +508,11 @@ assert_rolled_back "SIGINT while stopping the previous container"
 FAKE_STOP_FAIL=1 run_deploy stop-failure
 assert_status 41 "compose stop failing partway"
 assert_rolled_back "compose stop failing partway"
+
+FAKE_HAS_DATABASE=1 FAKE_INVALID_CHECKPOINT=1 run_deploy invalid-checkpoint
+assert_status 42 "checkpoint validation failed"
+assert_rolled_back "checkpoint validation failed"
+[[ ! -e "$FAKE_STATE/restic-started" ]] || fail_case "sent an invalid checkpoint to Restic."
 
 FAKE_HAS_DATABASE=1 FAKE_HANG_AT=backup run_deploy hup-during-checkpoint HUP
 assert_status 129 "SIGHUP during the SQLite checkpoint"

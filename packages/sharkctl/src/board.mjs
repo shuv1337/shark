@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { scopedRequest } from "./client.mjs";
+import { RequestError, scopedRequest } from "./client.mjs";
 
 /**
  * `sharkctl board …`: durable asks, work items, and notes for the captain's
@@ -46,6 +46,25 @@ function screen(values) {
         `Refusing to send board content that looks like a ${hit}; link to it instead`,
       );
     }
+  }
+}
+
+// Match the server's UTF-16 limit without splitting a surrogate pair. Screen
+// the original value first so a truncated credential never leaves the CLI.
+function prepareStatus(payload, runtime) {
+  const label = payload.statusLabel;
+  if (label == null) return;
+  if (typeof label !== "string") throw new BoardUsageError("--status must be text");
+  screen([label]);
+  const trimmed = label.trim();
+  if (trimmed.length > 60) {
+    payload.statusLabel = trimmed
+      .slice(0, 60)
+      .replace(/[\uD800-\uDBFF]$/, "")
+      .trimEnd();
+    runtime.stderr(
+      "Board status truncated to 60 characters. Use --detail for longer work updates.",
+    );
   }
 }
 
@@ -149,8 +168,12 @@ export async function boardCommand(action, positionals, options, context) {
     const key = options.key ?? stdin.key;
     const title = options.title ?? stdin.title;
     if (!key || !title) throw new BoardUsageError("board ask requires --key and --title");
+    if (options.body !== undefined && options["body-file"] !== undefined) {
+      throw new BoardUsageError("Use either --body or --body-file");
+    }
     const bodyText =
-      options["body-file"] !== undefined ? await fileText(options["body-file"]) : stdin.body;
+      (options["body-file"] !== undefined ? await fileText(options["body-file"]) : options.body) ??
+      stdin.body;
     const kind = options.kind ?? stdin.kind;
     if (kind !== undefined && !BOARD_KINDS.has(kind)) {
       throw new BoardUsageError(`--kind must be one of ${[...BOARD_KINDS].join(", ")}`);
@@ -179,7 +202,10 @@ export async function boardCommand(action, positionals, options, context) {
       ...stdin,
       key,
       title,
-      ...(bodyText ? { body: bodyText } : {}),
+      body:
+        bodyText == null || (typeof bodyText === "string" && !bodyText.trim())
+          ? undefined
+          : bodyText,
       ...(kind ? { kind } : {}),
       ...(options.option.length > 0 ? { options: parseOptions(options.option) } : {}),
       ...(options["allow-text"] ? { allowText: true } : {}),
@@ -267,8 +293,8 @@ export async function boardCommand(action, positionals, options, context) {
     const key = options.key ?? stdin.key;
     const title = options.title ?? stdin.title;
     const state = options.state ?? stdin.state;
-    if (!key || !title || !state) {
-      throw new BoardUsageError("board work requires --key, --title, and --state");
+    if (!key || !state) {
+      throw new BoardUsageError("board work requires --key and --state");
     }
     if (!WORK_STATES.has(state)) {
       throw new BoardUsageError(`--state must be one of ${[...WORK_STATES].join(", ")}`);
@@ -297,18 +323,30 @@ export async function boardCommand(action, positionals, options, context) {
         ? { heartbeatTtlSeconds: parseDuration(options["heartbeat-ttl"]) }
         : {}),
     };
-    screen([
-      payload.title,
-      payload.detail,
-      payload.statusLabel,
-      payload.host,
-      payload.agentDisplay,
-    ]);
-    const body = await scopedRequest(config, "/api/agent/board/work", {
-      method: "PUT",
-      body: JSON.stringify(payload),
-    });
-    return { body, exitCode: 0 };
+    screen([payload.title, payload.detail, payload.host, payload.agentDisplay]);
+    prepareStatus(payload, runtime);
+    try {
+      const body = await scopedRequest(config, "/api/agent/board/work", {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      });
+      return { body, exitCode: 0 };
+    } catch (error) {
+      if (!title && error instanceof RequestError) {
+        // Older servers require a title on every PUT and report a schema issue.
+        if (
+          error.status === 400 &&
+          Array.isArray(error.body?.issues) &&
+          error.body.issues.some((issue) => issue.path?.[0] === "title")
+        ) {
+          throw new BoardUsageError("This server requires --title for board work");
+        }
+        if (error.status === 422 && error.body?.error === "A new work item needs a title") {
+          throw new BoardUsageError("board work requires --title for a new key");
+        }
+      }
+      throw error;
+    }
   }
 
   if (action === "done") {
@@ -331,14 +369,8 @@ export async function boardCommand(action, positionals, options, context) {
       ...(options.status ? { statusLabel: options.status } : {}),
       ...(options.agent ? { agentDisplay: options.agent } : {}),
     };
-    if (
-      payload.statusLabel !== undefined &&
-      payload.statusLabel !== null &&
-      typeof payload.statusLabel !== "string"
-    ) {
-      throw new BoardUsageError("--status must be text");
-    }
-    screen([payload.title, payload.note, payload.statusLabel, payload.agentDisplay]);
+    screen([payload.title, payload.note, payload.agentDisplay]);
+    prepareStatus(payload, runtime);
     const body = await scopedRequest(
       config,
       `/api/agent/board/work/${encodeURIComponent(key)}/done`,
@@ -388,7 +420,7 @@ export async function boardCommand(action, positionals, options, context) {
   );
 }
 
-export const BOARD_HELP = `  sharkctl board ask --key <key> --title <title> [--body-file <path>] [--option <label|id=label[:style]>]...
+export const BOARD_HELP = `  sharkctl board ask --key <key> --title <title> [--body <text> | --body-file <path>] [--option <label|id=label[:style]>]...
                      [--allow-text] [--no-later] [--kind <decision|approval|merge|connect|todo>]
                      [--priority <p0|p1|p2>] [--task <id>] [--agent <name>] [--link <[kind=]url>]...
                      [--expires-in <duration>] [--push <auto|none>]
@@ -398,10 +430,11 @@ export const BOARD_HELP = `  sharkctl board ask --key <key> --title <title> [--b
   sharkctl board wait --key <key> [--timeout <duration>]
   sharkctl board answers [--since <cursor>] [--limit <n>]
   sharkctl board ack --key <key>
-  sharkctl board work --key <key> --title <title> --state <queued|in_flight|review|blocked>
+  sharkctl board work --key <key> [--title <title>] --state <queued|in_flight|review|blocked>
                       [--status <label>] [--detail <text>] [--progress <0..1>] [--host <name>]
                       [--link <[kind=]url>]... [--waiting-ask <key>] [--heartbeat-ttl <duration>]
                       [--agent <name>]
+                      Title required for new work. Work and done status labels truncate at 60 characters.
   sharkctl board work-get --key <key>
   sharkctl board done --key <key> [--title <title>] [--verb <merged|shipped|done|closed|reported>]
                       [--outcome <done|failed|cancelled>] [--status <label>] [--link <[kind=]url>]...
