@@ -325,36 +325,10 @@ export const activityHooksRoute = new Hono()
       now,
     );
     const firstBlocker = blockers[0];
-    if (firstBlocker && !parsed.data.replace) {
-      return c.json(
-        {
-          ok: false,
-          error: "A Live Activity is already active on a target device",
-          code: "ACTIVE_ACTIVITY_CONFLICT",
-          // A blocker from another service of the same account stays
-          // undisclosed; its id would leak activity of an unrelated
-          // integration.
-          ...(firstBlocker.activity.requesterServiceId === service.id
-            ? { activityId: firstBlocker.activity.id }
-            : {}),
-        },
-        409,
-      );
-    }
-    const keyed = parsed.data.key
-      ? await liveKeyedActivity({ requesterServiceId: service.id }, parsed.data.key)
-      : undefined;
-    if (keyed && !parsed.data.replace) {
-      return c.json(
-        {
-          ok: false,
-          error: "A Live Activity with this key is still active",
-          code: "ACTIVE_ACTIVITY_CONFLICT",
-          activityId: keyed.id,
-        },
-        409,
-      );
-    }
+    const keyed =
+      parsed.data.key && (!firstBlocker || parsed.data.replace)
+        ? await liveKeyedActivity({ requesterServiceId: service.id }, parsed.data.key)
+        : undefined;
     const replacement =
       parsed.data.replace && (firstBlocker || keyed) ? await planReplacement(blockers, keyed) : [];
 
@@ -379,6 +353,7 @@ export const activityHooksRoute = new Hono()
     };
     let created:
       | { existing: ActivityRow }
+      | { blocker: ActivityRow }
       | { refused: RateWindow }
       | { row: ActivityRow; deliveries: DeliveryRow[]; ended: ReplacedDelivery[] };
     try {
@@ -398,6 +373,10 @@ export const activityHooksRoute = new Hono()
             .get();
           if (existing) return { existing };
         }
+        // A twin may have taken the slot since the first lookup. Its scoped
+        // idempotency check above takes precedence over either occupancy conflict.
+        const blocker = firstBlocker?.activity ?? keyed;
+        if (blocker && !parsed.data.replace) return { blocker };
         const refused = webhookAdmission(service, billing.limits)(tx);
         if (refused) return { refused };
         const ended = endReplaced(tx, replacement, now);
@@ -524,6 +503,21 @@ export const activityHooksRoute = new Hono()
         );
       }
       return idempotentStartResponse(c, await expireLiveActivity(existing));
+    }
+    if ("blocker" in created) {
+      const { blocker } = created;
+      return c.json(
+        {
+          ok: false,
+          error: firstBlocker
+            ? "A Live Activity is already active on a target device"
+            : "A Live Activity with this key is still active",
+          code: "ACTIVE_ACTIVITY_CONFLICT",
+          // A different webhook service must not learn the occupying activity's ID.
+          ...(blocker.requesterServiceId === service.id ? { activityId: blocker.id } : {}),
+        },
+        409,
+      );
     }
     if ("refused" in created) {
       c.header("Retry-After", "60");

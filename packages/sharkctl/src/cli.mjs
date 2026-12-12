@@ -4,7 +4,13 @@ import { chmod, mkdir, open, readFile, rename, rm, stat } from "node:fs/promises
 import { homedir, platform } from "node:os";
 import { dirname, join } from "node:path";
 import { BOARD_HELP, BoardUsageError, boardCommand, findBoardSecret } from "./board.mjs";
-import { publicRequest, RequestError, request, scopedRequest } from "./client.mjs";
+import {
+  publicRequest,
+  RequestError,
+  request,
+  requestWithStatus,
+  scopedRequest,
+} from "./client.mjs";
 import { REQUIRED_PERMISSION_SCOPES, sharkEnvironment } from "./permissions/ask.mjs";
 import { main as permissionsMain } from "./permissions/cli.mjs";
 
@@ -1253,13 +1259,14 @@ export async function execute(argv, env = process.env, overrides = {}) {
         ? { staleAfterSeconds: parseDuration(options["stale-after"]) }
         : {}),
     };
-    const body = await request(config, "/api/agent/activities", {
+    const { body, status: httpStatus } = await requestWithStatus(config, "/api/agent/activities", {
       method: "POST",
       headers: options["idempotency-key"]
         ? { "Idempotency-Key": options["idempotency-key"] }
         : undefined,
       body: JSON.stringify(payload),
     });
+    if (httpStatus === 202) return { body, exitCode: 8 };
     return { body, exitCode: body.accepted === 0 ? 7 : 0 };
   }
   if (group === "activity" && action === "update") {

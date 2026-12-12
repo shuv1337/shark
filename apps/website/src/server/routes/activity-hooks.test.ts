@@ -1212,6 +1212,49 @@ describe("Live Activity webhook late push results (#174)", () => {
     expect(apnsCalls).toHaveLength(1);
   });
 
+  it.each(["device", "key"])(
+    "rechecks the webhook idempotency key when a concurrent start occupies the %s",
+    async (conflict) => {
+      const billing = await import("../lib/billing");
+      const request = () =>
+        activityRequest(
+          TOKEN,
+          "",
+          "POST",
+          { title: "Deploy", status: "Building", key: "deploy", deviceIds: [DEVICE] },
+          "webhook-twin",
+        );
+      let id: string | undefined;
+      const gate = vi
+        .spyOn(billing, "checkNotificationAllowance")
+        .mockImplementationOnce(async () => {
+          const winner = await request();
+          const { activityId } = await winner.json();
+          id = activityId;
+          if (conflict === "key") {
+            // Unregister can release the device while leaving the activity key occupied.
+            db.delete(schema.liveActivityDelivery)
+              .where(eq(schema.liveActivityDelivery.activityId, activityId))
+              .run();
+          }
+          return true;
+        });
+      try {
+        const twin = await request();
+        expect(twin.status).toBe(200);
+        expect(await twin.json()).toMatchObject({
+          ok: true,
+          idempotent: true,
+          activityId: id,
+          accepted: 1,
+        });
+      } finally {
+        gate.mockRestore();
+      }
+      expect(apnsCalls).toHaveLength(1);
+    },
+  );
+
   it("settles an aborted webhook start on the same key without sending again", async () => {
     const { sqlite } = await import("../db");
     const request = () => start(TOKEN, "aborted-webhook-start");

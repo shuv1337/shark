@@ -1576,6 +1576,38 @@ test("activity update and end exit 7 when every delivery was already failed", as
   }
 });
 
+test("activity start distinguishes HTTP 202 processing from settled counts", async (t) => {
+  const start = () =>
+    execute(
+      [
+        "activity",
+        "start",
+        "--title",
+        "Build",
+        "--status",
+        "Running",
+        "--idempotency-key",
+        "build",
+      ],
+      { HARK_TOKEN: "hark_test", HARK_API_URL: "https://example.test" },
+    );
+  const fetch = t.mock.method(globalThis, "fetch");
+  for (const [status, accepted, failed, exitCode] of [
+    [202, 0, 0, 8],
+    [202, 1, 0, 8],
+    [200, 0, 0, 7],
+    [200, 0, 1, 7],
+    [200, 1, 0, 0],
+    [201, 0, 0, 7],
+  ]) {
+    const body = { activity: { id: "act_build" }, accepted, failed, idempotent: status !== 201 };
+    fetch.mock.mockImplementation(() => Response.json(body, { status }));
+    const result = await start();
+    assert.equal(result.exitCode, exitCode);
+    assert.deepEqual(result.body, body);
+  }
+});
+
 test("activity CLI rejects invalid progress and preserves no-delivery exit behavior", async () => {
   await assert.rejects(
     execute(["activity", "start", "--title", "Task", "--status", "Run", "--progress", "2"], {
