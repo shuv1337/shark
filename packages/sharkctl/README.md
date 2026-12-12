@@ -283,9 +283,11 @@ silently end whatever occupies the device and take the slot (the response report
 If a retry of `activity start` exits `8` (HTTP 202), the original request is still processing.
 Both `accepted` and `failed` are provisional, even when both are zero. Retry the same payload
 with the same `--idempotency-key` to read the result without sending another start. On HTTP 200,
-counts are settled for pushed targets with receipts. A target without a receipt counts as failed
-until it registers or startup recovery runs. The command exits `0` if any target counts as
-accepted and `7` otherwise.
+counts are settled for pushed targets with receipts. A target without a receipt counts as failed.
+If it registers before it is marked failed, it counts as accepted from then on, and a retry
+returns the corrected counts. The original sender or startup recovery marks a still-pending target
+failed, and that is final. The command exits `0` if any target counts as accepted and `7`
+otherwise.
 
 An HTTP 500 on start can leave the activity for that `--key` terminal. Check `activity get <key>`
 or replay the same `--idempotency-key` first. If the activity is terminal and you still need a

@@ -114,8 +114,9 @@ curl -X POST 'https://shark.shuv.dev/hooks/whk_your_token/live-activities' \
 A new start returns `201`. If the original request is still processing, a retry returns `202`
 with `idempotent: true` and provisional `accepted` and `failed` counts. Retry the same payload
 with the same `Idempotency-Key` to get `200` without sending another push. Counts are settled for
-pushed targets with receipts. A target without a receipt counts as failed until it registers or
-startup recovery runs.
+pushed targets with receipts. A target without a receipt counts as failed. If it registers before
+it is marked failed, it counts as accepted from then on, and a retry returns the corrected counts.
+The original sender or startup recovery marks a still-pending target failed, and that is final.
 
 Use the returned `activityId` to update or end the activity.
 

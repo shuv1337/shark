@@ -301,7 +301,9 @@ Activity, even when the title and requester match.
 An `activity start` retry exits `8` (HTTP 202) while the original start is still processing.
 The counts are provisional. Retry the same payload with the same `--idempotency-key`. On HTTP
 200, counts are settled for pushed targets with receipts. A target without a receipt counts as
-failed until it registers or startup recovery runs.
+failed. If it registers before it is marked failed, it counts as accepted from then on, and a
+retry returns the corrected counts. The original sender or startup recovery marks a still-pending
+target failed, and that is final.
 
 An HTTP 500 on start can leave the activity for that `--key` terminal. Check `activity get <key>`
 or replay the original `--idempotency-key` first. If the activity is terminal and work still
@@ -315,9 +317,10 @@ The write still advances `.activity.sequence`, so a later update uses that seque
 `--if-sequence`. Replaying the same idempotency key returns this stored result, including
 `updateTokenPending`. A stored update is not pushed later by itself; the next update or end that
 has a token sends the stored props. A stored end is replayed when the token arrives. Leave the
-existing activity in place. Do not start a replacement to clear `MissingUpdateToken`. Exit `7`
-applies to settled results when `accepted` is `0` and `updateTokenPending` is absent, including
-`activity start` with no delivery and a real APNs rejection. Once APNs rejects a registered update token (for example
+existing activity in place. Do not start a replacement to clear `MissingUpdateToken`. An update
+or end exits `7` when `accepted` is `0` and `updateTokenPending` is absent. A start exits `7` when
+`accepted` is `0` and the response is not a provisional HTTP 202, including a start with no
+delivery and a real APNs rejection. Once APNs rejects a registered update token (for example
 `Unregistered` after the activity is dismissed on the phone), later updates and ends keep reporting
 that reason and, when no other device accepts, exit `7` until the phone registers a new token.
 When every delivery is already `failed` and has no update token, agent and webhook update and end

@@ -610,7 +610,7 @@ curl -X POST ${EXAMPLE_ENDPOINT}/events/evt_Cxns2IdbF4H0TJYq/cancel`,
           },
           {
             kind: "p",
-            text: "A start retry returns `202` while the original request is still processing. The `accepted` and `failed` counts are provisional, even when both are zero. Retry the same payload with the same `Idempotency-Key` to get `200` once the sender finishes. Counts are settled for pushed targets with receipts. A target without a receipt counts as failed until it registers or startup recovery runs. The activity state can reflect later updates. Retrying never sends another start push.",
+            text: "A start retry returns `202` while the original request is still processing. The `accepted` and `failed` counts are provisional, even when both are zero. Retry the same payload with the same `Idempotency-Key` to get `200` once the sender finishes. Counts are settled for pushed targets with receipts. A target without a receipt counts as failed. If it registers before it is marked failed, it counts as accepted from then on, and a retry returns the corrected counts. The original sender or startup recovery marks a still-pending target failed, and that is final. The activity state can reflect later updates. Retrying never sends another start push.",
           },
           {
             kind: "note",
@@ -1000,7 +1000,7 @@ sharkctl activity end deploy --status "Shipped" --progress 1 --dismiss-after 45s
             kind: "bullets",
             items: [
               "`--replace` takes the device slot and the key, ending whatever blocks them, so a fixed-key start works on every run.",
-              "If `activity start` exits `8`, the original request is still processing (HTTP 202). The counts are provisional. Retry with the same payload and the same `--idempotency-key`. On HTTP 200, counts are settled for pushed targets with receipts. A target without a receipt counts as failed until it registers or startup recovery runs.",
+              "If `activity start` exits `8`, the original request is still processing (HTTP 202). The counts are provisional. Retry with the same payload and the same `--idempotency-key`. On HTTP 200, counts are settled for pushed targets with receipts. A target without a receipt counts as failed. If it registers before it is marked failed, it counts as accepted from then on, and a retry returns the corrected counts. The original sender or startup recovery marks a still-pending target failed, and that is final.",
               "`--if-sequence` rejects stale writes: the update only applies if the activity is still at that sequence.",
               "`--style` selects `standard`, `ring`, `hero`, `terminal`, or `steps`, and can change mid-flight on `update`.",
               "`activity update` merges the fields you pass. `--status` alone is valid. An update with no field other than `--if-sequence` exits `2`.",
