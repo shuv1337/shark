@@ -129,9 +129,12 @@ Inside `notify`, a first positional of exactly `ask` selects the subcommand. Eve
 `interaction wait <id> [--timeout <duration>]` long-polls until the interaction is answered,
 canceled, or expired, or the timeout passes (default `60s`). Wait reads retry network failures
 and HTTP 5xx responses with exponential backoff from 250 ms to 4 seconds within the original
-deadline. HTTP 4xx responses fail immediately. A successful poll resets the backoff. At timeout
-the last pending interaction returns with `timedOut: true` and exit 4. If no read succeeded the
-last network or API error is preserved. The same policy applies to the read phase of `notify ask
+deadline. HTTP 4xx responses fail immediately. A successful poll resets the backoff. Transport
+gets up to 200 ms of grace to return a pending response. An answer received after a positive
+timeout cannot win. `--timeout 0` makes one immediate read with a 200 ms transport limit.
+At timeout the last pending interaction returns with `timedOut: true` and exit 4. A transport
+timeout or late answer with no pending response also exits 4. If every read failed with a
+network or API error the last error is preserved. The same policy applies to the read phase of `notify ask
 --wait` and `--poll`. The CLI never retries prompt creation.
 
 ## services
@@ -227,7 +230,9 @@ push (p0 and p1 only; `--priority p2` stays board-only, `--push none` always doe
 repeatable (`Label`, `id=Label`, or `Label:primary|destructive`, up to six), `--allow-text` accepts a
 typed reply, `--kind todo` makes a single Done item, and `--link [kind=]https://…` attaches PR,
 issue, or doc links. Use either `--body <text>` or `--body-file <path>` to override the stdin body.
-Inline text is visible in shell history and process arguments. Pushes carry only the agent and title. The
+The CLI omits blank bodies. Re-posting without a body keeps the stored text on the updated server.
+Older servers can clear it, so repeat the body until the server is upgraded. Inline text is visible
+in shell history and process arguments. Pushes carry only the agent and title. The
 agent gets the answer through `--wait`, `board wait --key`, `board get --key`, or `board answers
 --since <cursor>`, and optionally through a callback registered with `--callback-url-env VAR
 --callback-token-file <path>` (the token never appears on argv). Call `board ack --key` after

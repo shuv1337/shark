@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { readMigrationFiles } from "drizzle-orm/migrator";
 
 export const EXPECTED_MIGRATION_COUNT = 32;
 export const EXPECTED_MIGRATION_CREATED_AT = 1796507672171;
@@ -50,37 +51,58 @@ const tablesAdded: Record<number, string[]> = {
   31: ["feedback"],
 };
 
-function requiredTables(count: number) {
-  return Object.entries(tablesAdded).flatMap(([index, names]) =>
-    Number(index) < count ? names : [],
-  );
-}
+const tableIntroducedAt = new Map(
+  Object.entries(tablesAdded).flatMap(([index, names]) =>
+    names.map((name) => [name, Number(index)] as const),
+  ),
+);
+export const REQUIRED_TABLES = [...tableIntroducedAt.keys()];
 
-export const REQUIRED_TABLES = requiredTables(EXPECTED_MIGRATION_COUNT);
+// The deployed migrations are immutable. Use Drizzle's own hashing of the
+// complete SQL file once per process, never per health probe.
+let migrationHashes: string[] | undefined;
+function journalHashes() {
+  migrationHashes ??= readMigrationFiles({ migrationsFolder: "drizzle" }).map(
+    (migration) => migration.hash,
+  );
+  return migrationHashes;
+}
 
 function contractIssue(database: Database.Database, allowOlder: boolean): string | null {
   // Check insertion order, never sort by the timestamps we are validating.
   const history = database
-    .prepare('select created_at from "__drizzle_migrations" order by rowid limit ?')
-    .pluck()
-    .all(EXPECTED_MIGRATION_COUNT + 1);
+    .prepare('select created_at, hash from "__drizzle_migrations" order by rowid limit ?')
+    .all(EXPECTED_MIGRATION_COUNT + 1) as { created_at: number; hash: string }[];
   if (
     history.length === 0 ||
     (!allowOlder && history.length !== EXPECTED_MIGRATION_COUNT) ||
-    history.some((when, index) => when !== KNOWN_MIGRATION_CREATED_AT[index])
+    history.some((row, index) => row.created_at !== KNOWN_MIGRATION_CREATED_AT[index])
   ) {
     return "Database has an unexpected migration version.";
   }
 
-  const required = allowOlder ? requiredTables(history.length) : REQUIRED_TABLES;
-  const placeholders = required.map(() => "?").join(",");
-  const count = database
-    .prepare(
-      `select count(*) from sqlite_master where type = 'table' and name in (${placeholders})`,
-    )
-    .pluck()
-    .get(...required);
-  return count === required.length ? null : "Database is missing required tables.";
+  const hashes = journalHashes();
+  if (history.some((row, index) => row.hash !== hashes[index])) {
+    return "Database has an unexpected migration hash.";
+  }
+
+  const placeholders = REQUIRED_TABLES.map(() => "?").join(",");
+  const tables = new Set(
+    database
+      .prepare(
+        `select lower(name) from sqlite_master where type = 'table' and lower(name) in (${placeholders})`,
+      )
+      .pluck()
+      .all(...REQUIRED_TABLES),
+  );
+  for (const [name, index] of tableIntroducedAt) {
+    if (index < history.length) {
+      if (!tables.has(name)) return "Database is missing required tables.";
+    } else if (tables.has(name)) {
+      return "Database schema is ahead of its migration history.";
+    }
+  }
+  return null;
 }
 
 /** Readiness requires the current schema. */

@@ -5,7 +5,11 @@ import Database from "better-sqlite3";
 import { drizzle } from "drizzle-orm/better-sqlite3";
 import { migrate } from "drizzle-orm/better-sqlite3/migrator";
 import { afterEach, describe, expect, it } from "vitest";
-import { databaseContractIssue, EXPECTED_MIGRATION_COUNT } from "./contract";
+import {
+  databaseBackupContractIssue,
+  databaseContractIssue,
+  EXPECTED_MIGRATION_COUNT,
+} from "./contract";
 
 const migrationRoot = resolve(process.cwd(), "drizzle");
 const journal = JSON.parse(readFileSync(resolve(migrationRoot, "meta/_journal.json"), "utf8")) as {
@@ -68,6 +72,29 @@ describe("0031_agent_feedback migration", () => {
     const database = open();
     runDrizzle(database, migrationRoot);
     expect(databaseContractIssue(database)).toBeNull();
+  });
+
+  it("rejects a real schema 32 checkpoint claiming only 31 migrations", () => {
+    const database = open();
+    const schema32 = migrationsUpTo(FEEDBACK_INDEX + 1);
+    runDrizzle(database, schema32);
+    expect(databaseBackupContractIssue(database)).toBeNull();
+    expect(tables(database)).toContain("feedback");
+    database.exec("delete from __drizzle_migrations where rowid = 32");
+    expect(databaseBackupContractIssue(database)).toMatch(/ahead/);
+    expect(() => runDrizzle(database, schema32)).toThrow(/CREATE TABLE `feedback`/);
+  });
+
+  it("rejects an altered intermediate hash even when every timestamp and table matches", () => {
+    const database = open();
+    runDrizzle(database, migrationRoot);
+    expect(databaseContractIssue(database)).toBeNull();
+    expect(databaseBackupContractIssue(database)).toBeNull();
+    database
+      .prepare("update __drizzle_migrations set hash = ? where rowid = 2")
+      .run("a".repeat(64));
+    expect(databaseContractIssue(database)).toMatch(/hash/);
+    expect(databaseBackupContractIssue(database)).toMatch(/hash/);
   });
 
   it("applies cleanly to a fresh database", () => {

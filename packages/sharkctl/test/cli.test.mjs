@@ -2389,3 +2389,60 @@ test("notify ask retries only the wait GET when a response stream breaks", async
     body: { accepted: 1, interaction: { id: "int_x", status: "approved" }, timedOut: false },
   });
 });
+
+test("a late approval cannot win a one-second wait even if transport ignores abort", async (t) => {
+  const clock = waitClock();
+  const budgets = [];
+  t.mock.method(AbortSignal, "timeout", (ms) => {
+    budgets.push(ms);
+    return new AbortController().signal;
+  });
+  t.mock.method(globalThis, "fetch", async () => {
+    await clock.sleep(1500);
+    return Response.json({ interaction: { id: "int_x", status: "approved" }, timedOut: false });
+  });
+  const output = t.mock.method(console, "log", () => {});
+  t.mock.method(console, "error", () => {});
+  assert.equal(await run(["interaction", "wait", "int_x", "--timeout", "1s"], waitEnv, clock), 4);
+  assert.equal(output.mock.callCount(), 0);
+  assert.deepEqual(budgets, [1200]);
+});
+
+test("wait accepts an on-time response with omitted runtime hooks and caps zero-timeout transport", async (t) => {
+  const budgets = [];
+  t.mock.method(AbortSignal, "timeout", (ms) => {
+    budgets.push(ms);
+    return new AbortController().signal;
+  });
+  t.mock.method(globalThis, "fetch", async () =>
+    Response.json({ interaction: { id: "int_x", status: "approved" } }),
+  );
+  const result = await execute(["interaction", "wait", "int_x", "--timeout", "0"], waitEnv, {
+    now: undefined,
+    sleep: undefined,
+  });
+  assert.equal(result.exitCode, 0);
+  assert.deepEqual(budgets, [200]);
+});
+
+test("wait defaults to the normal sleep function when a runtime omits it", async (t) => {
+  const delays = [];
+  t.mock.method(globalThis, "setTimeout", (resolve, ms) => {
+    delays.push(ms);
+    queueMicrotask(resolve);
+  });
+  let first = true;
+  t.mock.method(globalThis, "fetch", async () => {
+    if (first) {
+      first = false;
+      throw new TypeError("offline");
+    }
+    return Response.json({ interaction: { id: "int_x", status: "approved" } });
+  });
+  const result = await execute(["interaction", "wait", "int_x"], waitEnv, {
+    now: () => 0,
+    sleep: undefined,
+  });
+  assert.equal(result.exitCode, 0);
+  assert.deepEqual(delays, [250]);
+});

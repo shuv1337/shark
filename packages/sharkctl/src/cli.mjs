@@ -492,38 +492,52 @@ function interactionExitCode(interaction) {
 /** `--poll` waits this long at most for an instant answer before returning. */
 const POLL_TIMEOUT_SECONDS = 20;
 
+// Allow the final pending response to travel back, including a single read
+// for --timeout 0. Never extend the retry or answer deadline by this amount.
+const WAIT_TRANSPORT_GRACE_MS = 200;
+
 async function waitForInteraction(config, id, timeoutSeconds, runtime) {
-  const { now, sleep } = runtime;
+  const now = runtime?.now ?? Date.now;
+  const pause = runtime?.sleep ?? sleep;
   const deadline = now() + timeoutSeconds * 1000;
   let backoff = 250;
   let body;
   while (true) {
     const remaining = Math.max(0, deadline - now());
     const timeout = Math.min(25, Math.round(remaining / 100) / 10);
+    const signal = AbortSignal.timeout(Math.min(25_000, remaining) + WAIT_TRANSPORT_GRACE_MS);
+    let response;
     try {
-      // Allow the last long poll to return its pending body, including --timeout 0.
-      body = await request(
+      response = await request(
         config,
         `/api/agent/interactions/${encodeURIComponent(id)}/wait?timeout=${timeout}`,
-        { signal: AbortSignal.timeout(timeout * 1000 + 1000) },
+        { signal },
       );
     } catch (error) {
       if (!(error instanceof RequestError)) throw error;
       const transient = error.status === 0 || (error.status >= 500 && error.status < 600);
       if (!transient) throw error;
       const delay = Math.min(backoff, deadline - now());
-      if (delay > 0) await sleep(delay);
+      if (delay > 0) await pause(delay);
       if (now() >= deadline) {
         // Without a successful read there is no interaction to return. Keep
         // the existing network/API failure instead of inventing a pending one.
-        if (!body) throw error;
-        return { ...body, timedOut: true };
+        if (body) return { ...body, timedOut: true };
+        if (signal.aborted) throw new RequestError("Interaction wait timed out", 408);
+        throw error;
       }
       backoff = Math.min(4000, backoff * 2);
       continue;
     }
-    if (TERMINAL.has(body.interaction.status)) return body;
-    if (now() >= deadline) return { ...body, timedOut: true };
+    const receivedAt = now();
+    if (TERMINAL.has(response.interaction.status)) {
+      const cutoff = timeoutSeconds === 0 ? deadline + WAIT_TRANSPORT_GRACE_MS : deadline;
+      if (receivedAt <= cutoff) return response;
+      if (body) return { ...body, timedOut: true };
+      throw new RequestError("Interaction wait timed out", 408);
+    }
+    body = response;
+    if (receivedAt >= deadline) return { ...body, timedOut: true };
     backoff = 250;
   }
 }

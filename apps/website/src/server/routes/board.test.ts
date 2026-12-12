@@ -303,6 +303,21 @@ describe("agent asks", () => {
     ]);
   });
 
+  it("keeps an omitted body on re-posts and later revisions", async () => {
+    const first = await createAsk();
+    const again = await createAsk({ body: undefined });
+    expect(again.body).toMatchObject({
+      changed: false,
+      pushed: false,
+      ask: { body: baseAsk.body, revision: 1, digest: first.body.ask.digest },
+    });
+    expect(sent).toHaveLength(1);
+    const revised = await createAsk({ body: undefined, title: "Different question" });
+    expect(revised.body.ask).toMatchObject({ body: baseAsk.body, revision: 2 });
+    const cleared = await createAsk({ body: "", title: "Different question" });
+    expect(cleared.body.ask).toMatchObject({ body: null, revision: 3 });
+  });
+
   it("keeps p2 asks and push:none off the phone", async () => {
     const quiet = await createAsk({ priority: "p2" });
     expect(quiet.body.pushed).toBe(false);

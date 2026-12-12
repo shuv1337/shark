@@ -116,12 +116,15 @@ authenticated account-deletion flow only for permanent deletion.
 
 Before every non-first deployment, the operator promotion helper stops the app, checkpoints the WAL,
 copies the main SQLite file, opens the copy read-only, requires `integrity_check = ok`, verifies the
-entire sequence of migration timestamps in insertion order and every table introduced through
-that checkpoint, then requires a verified encrypted Restic snapshot before starting the new image.
+entire sequence of timestamps and Drizzle SQL hashes in insertion order, then checks the tables.
+All tables introduced through that checkpoint must be present, and tables from later known
+migrations must be absent. The helper requires a verified encrypted Restic snapshot before
+starting the new image.
 The nightly helper runs the same validator from the current image. The deploy helper runs it
 from the incoming image, so an intact older prefix is valid before upgrade. Readiness requires
-the full current history and table set. Investigate an unexpected history or missing table
-before retrying, and preserve the original database.
+the full current history and table set. On failure, check the logged stage (`open`, `copy` or
+`verify`) and SQLite code when present. Preserve the original database and investigate any
+mismatch before retrying. Keep previously applied migration SQL files byte-for-byte intact.
 
 The rsync.net repository suffix is `repos/shark-prod`. Nightly snapshots run at 02:00
 `America/Los_Angeles`; retention is 7 daily, 4 weekly, and 6 monthly. The Restic password exists

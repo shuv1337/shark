@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { scopedRequest } from "./client.mjs";
+import { RequestError, scopedRequest } from "./client.mjs";
 
 /**
  * `sharkctl board …`: durable asks, work items, and notes for the captain's
@@ -172,9 +172,8 @@ export async function boardCommand(action, positionals, options, context) {
       throw new BoardUsageError("Use either --body or --body-file");
     }
     const bodyText =
-      options["body-file"] !== undefined
-        ? await fileText(options["body-file"])
-        : (options.body ?? stdin.body);
+      (options["body-file"] !== undefined ? await fileText(options["body-file"]) : options.body) ??
+      stdin.body;
     const kind = options.kind ?? stdin.kind;
     if (kind !== undefined && !BOARD_KINDS.has(kind)) {
       throw new BoardUsageError(`--kind must be one of ${[...BOARD_KINDS].join(", ")}`);
@@ -203,7 +202,10 @@ export async function boardCommand(action, positionals, options, context) {
       ...stdin,
       key,
       title,
-      ...(bodyText != null ? { body: bodyText } : {}),
+      body:
+        bodyText == null || (typeof bodyText === "string" && !bodyText.trim())
+          ? undefined
+          : bodyText,
       ...(kind ? { kind } : {}),
       ...(options.option.length > 0 ? { options: parseOptions(options.option) } : {}),
       ...(options["allow-text"] ? { allowText: true } : {}),
@@ -323,11 +325,28 @@ export async function boardCommand(action, positionals, options, context) {
     };
     screen([payload.title, payload.detail, payload.host, payload.agentDisplay]);
     prepareStatus(payload, runtime);
-    const body = await scopedRequest(config, "/api/agent/board/work", {
-      method: "PUT",
-      body: JSON.stringify(payload),
-    });
-    return { body, exitCode: 0 };
+    try {
+      const body = await scopedRequest(config, "/api/agent/board/work", {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      });
+      return { body, exitCode: 0 };
+    } catch (error) {
+      if (!title && error instanceof RequestError) {
+        // Older servers require a title on every PUT and report a schema issue.
+        if (
+          error.status === 400 &&
+          Array.isArray(error.body?.issues) &&
+          error.body.issues.some((issue) => issue.path?.[0] === "title")
+        ) {
+          throw new BoardUsageError("This server requires --title for board work");
+        }
+        if (error.status === 422 && error.body?.error === "A new work item needs a title") {
+          throw new BoardUsageError("board work requires --title for a new key");
+        }
+      }
+      throw error;
+    }
   }
 
   if (action === "done") {

@@ -4,6 +4,8 @@ import Database from "better-sqlite3";
 import { databaseBackupContractIssue } from "../src/server/db/contract";
 import { errorClass } from "../src/server/lib/error-class";
 
+let stage: "open" | "copy" | "verify" = "open";
+
 function backupDatabase() {
   const source = resolve(process.env.DATABASE_URL ?? "/data/hark.sqlite");
   const destination = resolve(
@@ -12,14 +14,16 @@ function backupDatabase() {
   );
   if (source === destination) return "Backup destination must differ from DATABASE_URL.";
 
-  mkdirSync(dirname(destination), { recursive: true });
   const live = new Database(source, { fileMustExist: true });
   try {
     live.pragma("wal_checkpoint(TRUNCATE)");
   } finally {
     live.close();
   }
+  stage = "copy";
+  mkdirSync(dirname(destination), { recursive: true });
   copyFileSync(source, destination);
+  stage = "verify";
 
   let verified = false;
   try {
@@ -45,10 +49,14 @@ function backupDatabase() {
 try {
   const issue = backupDatabase();
   if (issue) {
-    console.error("[backup] Checkpoint refused", issue);
+    console.error("[backup]", stage, "refused", issue);
     process.exitCode = 1;
   }
 } catch (error) {
-  console.error("[backup] Checkpoint failed", errorClass(error));
+  const code =
+    error instanceof Database.SqliteError && /^SQLITE_[A-Z0-9_]+$/.test(error.code)
+      ? error.code
+      : errorClass(error);
+  console.error("[backup]", stage, "failed", code);
   process.exitCode = 1;
 }

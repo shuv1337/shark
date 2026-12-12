@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -10,7 +10,7 @@ import {
   parseLinks,
   parseOptions,
 } from "../src/board.mjs";
-import { execute, parseArgs } from "../src/cli.mjs";
+import { execute, parseArgs, run } from "../src/cli.mjs";
 
 const env = { HARK_TOKEN: "hark_test", HARK_API_URL: "https://example.test" };
 
@@ -466,4 +466,44 @@ test("board work omits title on a heartbeat and screens the full status before t
   } finally {
     restore();
   }
+});
+
+test("work reports missing titles as usage on both server versions without masking other errors", async (t) => {
+  const errors = t.mock.method(console, "error", () => {});
+  const args = ["board", "work", "--key", "new", "--state", "queued"];
+  const replies = [
+    [400, { error: "Invalid work item", issues: [{ path: ["title"], code: "invalid_type" }] }],
+    [422, { error: "A new work item needs a title" }],
+    [400, { error: "Invalid work item", issues: [{ path: ["detail"] }] }],
+    [422, { error: "Board content rejected" }],
+    [409, { error: "Another agent owns this work key" }],
+  ];
+  t.mock.method(globalThis, "fetch", async () => {
+    const [status, body] = replies.shift();
+    return Response.json(body, { status });
+  });
+  for (const expected of [2, 2, 1, 1, 1]) {
+    assert.equal(await run(args, env), expected);
+    if (expected === 2) assert.match(errors.mock.calls.at(-1).arguments[0], /--title/);
+  }
+});
+
+test("re-posting an ask with an empty file or stdin omits the body", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "shark-empty-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "body");
+  await writeFile(file, "  \n");
+  const args = ["board", "ask", "--key", "k", "--title", "Proceed?", "--allow-text"];
+  const { calls, restore } = mockFetch(() => Response.json({ ask: { status: "open" } }));
+  t.after(restore);
+  await execute([...args, "--body", "Existing"], env);
+  await execute([...args, "--body-file", file], env);
+  await execute([...args, "--stdin"], env, { stdin: ['{"body":""}'] });
+  await execute([...args, "--stdin", "--body-file", file], env, {
+    stdin: ['{"body":"overridden"}'],
+  });
+  await execute([...args, "--stdin"], env, { stdin: ['{"body":null}'] });
+  await execute([...args, "--body-file", "-"], env);
+  assert.equal(calls[0].body.body, "Existing");
+  for (const call of calls.slice(1)) assert.equal(Object.hasOwn(call.body, "body"), false);
 });

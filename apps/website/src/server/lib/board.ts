@@ -391,7 +391,6 @@ export async function upsertAsk(
   const rejected = screenAsk(input);
   if (rejected) return rejected;
   const now = new Date();
-  const body = input.body?.length ? input.body : null;
   const expiresAt =
     input.expiresInSeconds === undefined || input.expiresInSeconds === null
       ? null
@@ -403,17 +402,6 @@ export async function upsertAsk(
         callbackStatus: null as string | null,
       }
     : {};
-  const content = {
-    title: input.title,
-    body,
-    kind: input.kind,
-    options: input.options,
-    allowText: input.allowText,
-    allowLater: input.allowLater,
-    priority: input.priority,
-    taskId: input.taskId ?? null,
-    links: input.links,
-  };
   const shouldPush = input.push === "auto" && input.priority !== "p2";
 
   // Synchronous transaction: the open-row read, the cap check, and the write
@@ -434,6 +422,19 @@ export async function upsertAsk(
           ),
         )
         .get();
+      // Reassertions without a body keep the stored text. An explicit empty
+      // string from an API client still clears it.
+      const content = {
+        title: input.title,
+        body: input.body === undefined ? (existing?.body ?? null) : input.body || null,
+        kind: input.kind,
+        options: input.options,
+        allowText: input.allowText,
+        allowLater: input.allowLater,
+        priority: input.priority,
+        taskId: input.taskId ?? null,
+        links: input.links,
+      };
       if (existing) {
         if (existing.requesterTokenId !== token.id) {
           return { ok: false, status: 409, error: "Another agent owns this ask key" };
