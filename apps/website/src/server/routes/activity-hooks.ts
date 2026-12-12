@@ -49,6 +49,7 @@ import {
   recordActivityDispatch,
   replayOperationResult,
   sendReplacementEnds,
+  startReplayCounts,
   terminalLiveActivityConflict,
   toLiveActivityDto,
   trackActivityOutcome,
@@ -57,7 +58,7 @@ import {
 type ServiceRow = typeof serviceTable.$inferSelect;
 type UserRow = typeof userTable.$inferSelect;
 type DeliveryRow = typeof liveActivityDelivery.$inferSelect;
-type DeliveryResult = { accepted: number; failed: number; errors: string[] };
+type DeliveryResult = { accepted: number; failed: number };
 
 function hash(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -179,6 +180,10 @@ function response(row: ActivityRow, result?: DeliveryResult, extras: Record<stri
   };
 }
 
+function idempotentStartResponse(row: ActivityRow) {
+  return response(row, startReplayCounts(row.id), { idempotent: true });
+}
+
 async function eligibleDevices(
   service: ServiceRow,
   owner: UserRow,
@@ -243,7 +248,6 @@ async function unadmitted(
           {
             accepted: raced.operation.acceptedCount,
             failed: raced.operation.failedCount,
-            errors: [],
           },
           { idempotent: true, ...idempotentAck(raced.operation) },
         ),
@@ -292,9 +296,7 @@ export const activityHooksRoute = new Hono()
             409,
           );
         }
-        return c.json(
-          response(await expireLiveActivity(existing), undefined, { idempotent: true }),
-        );
+        return c.json(idempotentStartResponse(await expireLiveActivity(existing)));
       }
     }
     const billing = await getBilling(owner, true);
@@ -463,7 +465,7 @@ export const activityHooksRoute = new Hono()
           )
           .limit(1);
         if (existing?.requestHash === requestHash) {
-          return c.json(response(existing, undefined, { idempotent: true }));
+          return c.json(idempotentStartResponse(existing));
         }
         if (existing) {
           return c.json(
@@ -520,7 +522,7 @@ export const activityHooksRoute = new Hono()
           409,
         );
       }
-      return c.json(response(await expireLiveActivity(existing), undefined, { idempotent: true }));
+      return c.json(idempotentStartResponse(await expireLiveActivity(existing)));
     }
     if ("refused" in created) {
       c.header("Retry-After", "60");
@@ -602,7 +604,6 @@ export const activityHooksRoute = new Hono()
           {
             accepted: replay.operation.acceptedCount,
             failed: replay.operation.failedCount,
-            errors: [],
           },
           { idempotent: true, ...idempotentAck(replay.operation) },
         ),
@@ -734,7 +735,6 @@ export const activityHooksRoute = new Hono()
           {
             accepted: replay.operation.acceptedCount,
             failed: replay.operation.failedCount,
-            errors: [],
           },
           { idempotent: true, ...idempotentAck(replay.operation) },
         ),

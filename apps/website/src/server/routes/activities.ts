@@ -640,6 +640,7 @@ function latestDeliveryOutcomes(tx: Executor, activityId: string, operationId: s
     .all();
   const latest = new Map(attempts.map((attempt) => [attempt.deliveryId, attempt]));
   return [...latest.values()].map((attempt) => ({
+    deliveryId: attempt.deliveryId,
     accepted: attempt.status === 200,
     reason: attempt.reason,
   }));
@@ -899,7 +900,55 @@ export async function replayOperationResult(operation: typeof liveActivityOperat
     .get();
 }
 
-/** Never resend an uncertain start. Resolve only pending targets from this dispatch. */
+/** The activity describes the latest state. The original start owns the replay totals. */
+export function startReplayCounts(activityId: string) {
+  const counts = db
+    .select({
+      accepted: liveActivityOperation.acceptedCount,
+      failed: liveActivityOperation.failedCount,
+    })
+    .from(liveActivityOperation)
+    .where(
+      and(
+        eq(liveActivityOperation.activityId, activityId),
+        eq(liveActivityOperation.event, "start"),
+      ),
+    )
+    .get();
+  if (!counts) throw new Error("Missing Live Activity start operation");
+  return counts;
+}
+
+function idempotentStartResponse(row: ActivityRow): LiveActivityMutationResponse {
+  return { activity: toLiveActivityDto(row), ...startReplayCounts(row.id), idempotent: true };
+}
+
+function interruptedStartOutcome(tx: Executor, activityId: string, operationId: string) {
+  const outcomes = latestDeliveryOutcomes(tx, activityId, operationId);
+  const attempted = new Set(outcomes.map((outcome) => outcome.deliveryId));
+  const deliveries = tx
+    .select({
+      id: liveActivityDelivery.id,
+      status: liveActivityDelivery.status,
+      reason: liveActivityDelivery.lastApnsReason,
+    })
+    .from(liveActivityDelivery)
+    .where(eq(liveActivityDelivery.activityId, activityId))
+    .all();
+  for (const { id, status, reason } of deliveries) {
+    if (attempted.has(id)) continue;
+    // Registration proves the start arrived even if the APNs receipt rolled back.
+    // Persist the outcome on the operation without fabricating an APNs response.
+    if (status === "active") {
+      outcomes.push({ deliveryId: id, accepted: true, reason: null });
+    } else if (status === "failed" && reason === "StartInterrupted") {
+      outcomes.push({ deliveryId: id, accepted: false, reason });
+    }
+  }
+  return summarizeDeliveries(outcomes);
+}
+
+/** Only the dispatch owner or startup may settle an uncertain start. Never resend it. */
 function reconcileInterruptedStarts(tx: Executor, now: Date, activityId?: string) {
   // A sibling PATCH can advance the activity before every start finishes.
   const pendingTarget = tx
@@ -911,6 +960,12 @@ function reconcileInterruptedStarts(tx: Executor, now: Date, activityId?: string
         eq(liveActivityDelivery.status, "pending"),
       ),
     );
+  // A registration can also leave no pending targets and a PATCH can move the
+  // activity out of "starting" before the start's outcome is committed.
+  const targetCount = tx
+    .select({ count: count() })
+    .from(liveActivityDelivery)
+    .where(eq(liveActivityDelivery.activityId, liveActivity.id));
   const interruptedStarts = tx
     .select({ activity: liveActivity, operation: liveActivityOperation })
     .from(liveActivity)
@@ -920,13 +975,16 @@ function reconcileInterruptedStarts(tx: Executor, now: Date, activityId?: string
         activityId !== undefined ? eq(liveActivity.id, activityId) : undefined,
         eq(liveActivityOperation.event, "start"),
         inArray(liveActivity.status, LIVE_ACTIVITY_STATES),
-        or(eq(liveActivity.status, "starting"), exists(pendingTarget)),
+        or(
+          eq(liveActivity.status, "starting"),
+          exists(pendingTarget),
+          sql`${liveActivityOperation.acceptedCount} + ${liveActivityOperation.failedCount} < ${targetCount}`,
+        ),
       ),
     )
     .all();
   for (const { activity, operation } of interruptedStarts) {
-    const interrupted = tx
-      .update(liveActivityDelivery)
+    tx.update(liveActivityDelivery)
       .set({ status: "failed", lastApnsReason: "StartInterrupted", updatedAt: now })
       .where(
         and(
@@ -935,8 +993,7 @@ function reconcileInterruptedStarts(tx: Executor, now: Date, activityId?: string
         ),
       )
       .run();
-    const result = summarizeDeliveries(latestDeliveryOutcomes(tx, activity.id, operation.id));
-    result.failed += interrupted.changes;
+    const result = interruptedStartOutcome(tx, activity.id, operation.id);
     tx.update(liveActivityOperation)
       .set({ acceptedCount: result.accepted, failedCount: result.failed })
       .where(eq(liveActivityOperation.id, operation.id))
@@ -1678,12 +1735,7 @@ export const activitiesAgentRoute = new Hono<AgentEnv>()
             409,
           );
         }
-        return c.json<LiveActivityMutationResponse>({
-          activity: toLiveActivityDto(await expireLiveActivity(existing)),
-          accepted: existing.acceptedCount,
-          failed: existing.failedCount,
-          idempotent: true,
-        });
+        return c.json(idempotentStartResponse(await expireLiveActivity(existing)));
       }
     }
 
@@ -1877,12 +1929,7 @@ export const activitiesAgentRoute = new Hono<AgentEnv>()
           )
           .limit(1);
         if (existing?.requestHash === requestHash) {
-          return c.json<LiveActivityMutationResponse>({
-            activity: toLiveActivityDto(existing),
-            accepted: existing.acceptedCount,
-            failed: existing.failedCount,
-            idempotent: true,
-          });
+          return c.json(idempotentStartResponse(existing));
         }
         if (existing) {
           return c.json(
@@ -1942,12 +1989,7 @@ export const activitiesAgentRoute = new Hono<AgentEnv>()
       if (existing.requestHash !== requestHash) {
         return c.json({ error: "Idempotency-Key was already used with a different payload" }, 409);
       }
-      return c.json<LiveActivityMutationResponse>({
-        activity: toLiveActivityDto(await expireLiveActivity(existing)),
-        accepted: existing.acceptedCount,
-        failed: existing.failedCount,
-        idempotent: true,
-      });
+      return c.json(idempotentStartResponse(await expireLiveActivity(existing)));
     }
     if ("refused" in created) {
       c.header("Retry-After", "60");

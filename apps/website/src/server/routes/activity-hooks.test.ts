@@ -1142,6 +1142,24 @@ describe("Live Activity webhook late push results (#174)", () => {
       .find((operation) => operation.event === "start");
   }
 
+  it("replays the webhook start totals alongside the latest PATCH state", async () => {
+    const request = () => start(TOKEN, "patched-webhook-start");
+    const { activityId } = await (await request()).json();
+    const patched = await activityRequest(TOKEN, `/${activityId}`, "PATCH", { status: "Patched" });
+    expect(await patched.json()).toMatchObject({ accepted: 0, failed: 1 });
+    const afterPatch = activityRow(activityId);
+    expect(await (await request()).json()).toMatchObject({
+      activityId,
+      idempotent: true,
+      accepted: 1,
+      failed: 0,
+      sequence: 1,
+      state: { status: "Patched" },
+    });
+    expect(activityRow(activityId)).toEqual(afterPatch);
+    expect(apnsCalls).toHaveLength(1);
+  });
+
   it("settles an aborted webhook start on the same key without sending again", async () => {
     const { sqlite } = await import("../db");
     const request = () => start(TOKEN, "aborted-webhook-start");
