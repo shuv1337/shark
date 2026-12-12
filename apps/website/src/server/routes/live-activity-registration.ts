@@ -69,7 +69,13 @@ export function registerDeliveryToken(tx: Executor, registration: Registration) 
   }
 
   const pin = nativeActivityId ?? candidate.nativeActivityId;
-  if (candidate.nativeActivityId !== null && candidate.nativeActivityId !== pin) return null;
+  // Only the delivery-bound signature can correct a stale pin from a legacy session upload.
+  if (
+    registration.kind === "session" &&
+    candidate.nativeActivityId !== null &&
+    candidate.nativeActivityId !== pin
+  )
+    return null;
   if (pin) {
     const other = tx
       .select({ id: liveActivityDelivery.id })
@@ -89,6 +95,7 @@ export function registerDeliveryToken(tx: Executor, registration: Registration) 
   tx.update(liveActivityDelivery)
     .set({
       nativeActivityId: pin,
+      endReplayClaim: replayTerminal ? "pending" : null,
       updateTokenCiphertext: encryptLiveActivityToken(updateToken.toLowerCase()),
       updateTokenUpdatedAt: now,
       ...(registration.kind === "session" ? { environment: registration.input.environment } : {}),

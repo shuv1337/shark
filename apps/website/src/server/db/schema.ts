@@ -802,6 +802,8 @@ export const liveActivityDelivery = sqliteTable(
     environment: text("environment").notNull(),
     schemaVersion: integer("schema_version").notNull(),
     nativeActivityId: text("native_activity_id"),
+    // NULL when idle, "pending" after registration, unique claim ID while sending.
+    endReplayClaim: text("end_replay_claim"),
     updateTokenCiphertext: text("update_token_ciphertext"),
     updateTokenUpdatedAt: integer("update_token_updated_at", { mode: "timestamp_ms" }),
     lastEvent: text("last_event"),
@@ -880,9 +882,8 @@ export const liveActivityDeliveryAttempt = sqliteTable(
     activityId: text("activity_id")
       .notNull()
       .references(() => liveActivity.id, { onDelete: "cascade" }),
-    deliveryId: text("delivery_id")
-      .notNull()
-      .references(() => liveActivityDelivery.id, { onDelete: "cascade" }),
+    // Historical identity survives device unregister. The activity and operation own the attempt.
+    deliveryId: text("delivery_id").notNull(),
     operationId: text("operation_id")
       .notNull()
       .references(() => liveActivityOperation.id, { onDelete: "cascade" }),

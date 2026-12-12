@@ -225,6 +225,13 @@
       "when": 1796507672171,
       "tag": "0031_agent_feedback",
       "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "6",
+      "when": 1797051857734,
+      "tag": "0032_live_activity_recovery",
+      "breakpoints": true
     }
   ]
 }

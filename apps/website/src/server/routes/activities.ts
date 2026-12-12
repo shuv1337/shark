@@ -46,6 +46,7 @@ import {
   user as userTable,
 } from "../db/schema";
 import { env } from "../env";
+import { isEmailAllowed } from "../lib/admission";
 import { type AnalyticsEventName, failureBucket, track } from "../lib/analytics";
 import {
   isInvalidApnsTokenReason,
@@ -135,7 +136,13 @@ export function registrableLiveActivityDelivery(now: Date) {
         inArray(liveActivity.status, LIVE_ACTIVITY_STATES),
         inArray(liveActivityDelivery.status, LIVE_DELIVERY_STATES),
       ),
-      and(unsentExplicitEnd(), isNull(liveActivityDelivery.updateTokenCiphertext)),
+      and(
+        unsentExplicitEnd(),
+        or(
+          isNull(liveActivityDelivery.updateTokenCiphertext),
+          eq(liveActivityDelivery.endReplayClaim, "pending"),
+        ),
+      ),
     ),
   );
 }
@@ -318,25 +325,25 @@ function storesCredential(
   }
 }
 
-async function recordDelivery(
-  operationId: string,
-  requester: ActivityRequester,
-  activityId: string,
+async function sendAndRecordDelivery(
+  row: ActivityRow,
   delivery: DeliveryRow,
+  operationId: string,
   eventName: LiveActivityApnsEvent,
-  sequence: number,
-  result: PushResult,
-  credential: SentCredential | null,
-): Promise<void> {
+  requester: ActivityRequester,
+) {
+  const { result, credential } = await sendDeliveryEvent(row, delivery, eventName);
+  const { id: activityId, sequence } = row;
   const now = new Date();
   // Status 0 is a result SHark produced without reaching APNs, so it must not clear a token.
   const rejected = result.status !== 0 && isInvalidApnsTokenReason(result.reason);
-  db.transaction((tx) => {
+  return db.transaction((tx) => {
     // The push was in flight outside this transaction: another request may have
     // ended, replaced, or rotated this delivery since. Decide from the current row.
     const current = tx
       .select({
         status: liveActivityDelivery.status,
+        endReplayClaim: liveActivityDelivery.endReplayClaim,
         lastEvent: liveActivityDelivery.lastEvent,
         lastSequence: liveActivityDelivery.lastSequence,
         endedAt: liveActivityDelivery.endedAt,
@@ -344,8 +351,13 @@ async function recordDelivery(
         updateTokenCiphertext: liveActivityDelivery.updateTokenCiphertext,
       })
       .from(liveActivityDelivery)
+      .innerJoin(device, eq(device.id, liveActivityDelivery.deviceId))
       .where(eq(liveActivityDelivery.id, delivery.id))
       .get();
+    // Unregister deletes the delivery. A superseded replay no longer owns a result.
+    if (!current || (eventName === "end" && current.endReplayClaim !== delivery.endReplayClaim)) {
+      return null;
+    }
     tx.insert(liveActivityDeliveryAttempt)
       .values({
         id: newId("laa"),
@@ -361,7 +373,6 @@ async function recordDelivery(
         createdAt: now,
       })
       .run();
-    if (!current) return;
 
     // APNs rejected the credential it was sent. Clear it only while it is still the stored
     // one: a token rotated (or re-registered elsewhere) during the push survives.
@@ -412,7 +423,14 @@ async function recordDelivery(
         live ||
         (current.status === "ended" &&
           (current.lastEvent !== "end" || current.lastSequence === sequence));
-      if (owns) set = { ...outcome, status: "ended", endedAt: current.endedAt ?? now };
+      if (owns) {
+        set = {
+          ...outcome,
+          status: "ended",
+          endReplayClaim: null,
+          endedAt: current.endedAt ?? now,
+        };
+      }
     } else if (eventName === "start" && !result.accepted && current.status === "active") {
       // The native activity registered its token, so it exists on the phone: a late start
       // failure leaves the delivery and any later event's outcome alone.
@@ -433,11 +451,18 @@ async function recordDelivery(
     if (clearUpdateToken) {
       set = { ...set, updateTokenCiphertext: null, updateTokenUpdatedAt: null };
     }
-    if (Object.keys(set).length === 0) return;
-    tx.update(liveActivityDelivery)
-      .set({ ...set, updatedAt: now })
-      .where(eq(liveActivityDelivery.id, delivery.id))
-      .run();
+    if (Object.keys(set).length !== 0) {
+      tx.update(liveActivityDelivery)
+        .set({ ...set, updatedAt: now })
+        .where(eq(liveActivityDelivery.id, delivery.id))
+        .run();
+    }
+    // A replay must commit the attempt, claim release and both sets of totals together.
+    const replay =
+      eventName === "end" && delivery.endReplayClaim
+        ? settleEnd(tx, row, operationId).result
+        : null;
+    return { result, replay };
   });
 }
 
@@ -557,22 +582,12 @@ async function sendDeliveries(
   eventName: LiveActivityApnsEvent,
   requester: ActivityRequester,
 ): Promise<PushResult[]> {
-  return Promise.all(
-    deliveries.map(async (delivery) => {
-      const { result, credential } = await sendDeliveryEvent(row, delivery, eventName);
-      await recordDelivery(
-        operationId,
-        requester,
-        row.id,
-        delivery,
-        eventName,
-        row.sequence,
-        result,
-        credential,
-      );
-      return result;
-    }),
+  const recorded = await Promise.all(
+    deliveries.map((delivery) =>
+      sendAndRecordDelivery(row, delivery, operationId, eventName, requester),
+    ),
   );
+  return recorded.flatMap((attempt) => (attempt ? [attempt.result] : []));
 }
 
 function summarizeDeliveries(results: { accepted: boolean; reason: string | null }[]) {
@@ -627,31 +642,33 @@ export async function dispatchLiveActivityEnd(
   requester: ActivityRequester,
 ) {
   await sendDeliveries(row, deliveries, operationId, "end", requester);
-  return db.transaction((tx) => {
-    const outcomes = latestDeliveryOutcomes(tx, row.id, operationId);
-    const result = {
-      ...summarizeDeliveries(outcomes),
-      updateTokenPending: isUpdateTokenPending(outcomes),
-    };
-    const counts = { acceptedCount: result.accepted, failedCount: result.failed };
-    tx.update(liveActivityOperation)
-      .set(counts)
-      .where(eq(liveActivityOperation.id, operationId))
-      .run();
-    const updated = tx
-      .update(liveActivity)
-      .set(counts)
-      .where(
-        and(
-          eq(liveActivity.id, row.id),
-          eq(liveActivity.sequence, row.sequence),
-          eq(liveActivity.status, "ended"),
-        ),
-      )
-      .returning()
-      .get();
-    return { updated: updated ?? row, result };
-  });
+  return db.transaction((tx) => settleEnd(tx, row, operationId));
+}
+
+function settleEnd(tx: Executor, row: ActivityRow, operationId: string) {
+  const outcomes = latestDeliveryOutcomes(tx, row.id, operationId);
+  const result = {
+    ...summarizeDeliveries(outcomes),
+    updateTokenPending: isUpdateTokenPending(outcomes),
+  };
+  const counts = { acceptedCount: result.accepted, failedCount: result.failed };
+  tx.update(liveActivityOperation)
+    .set(counts)
+    .where(eq(liveActivityOperation.id, operationId))
+    .run();
+  const updated = tx
+    .update(liveActivity)
+    .set(counts)
+    .where(
+      and(
+        eq(liveActivity.id, row.id),
+        eq(liveActivity.sequence, row.sequence),
+        eq(liveActivity.status, "ended"),
+      ),
+    )
+    .returning()
+    .get();
+  return { updated: updated ?? row, result };
 }
 
 /**
@@ -765,53 +782,172 @@ function idempotentMutationResponse(replay: {
 }
 
 /**
- * Replays an explicit terminal operation when iOS supplies the per-activity update token only
- * after the original end attempt found no usable one. The existing operation is reused
- * so retries do not create a second lifecycle event or consume another notification allowance.
+ * Claim exactly one registered token for an explicit missed end. SQLite serializes the
+ * eligibility check and claim. A fresh registration after token invalidation supersedes
+ * the claim, so a late completion can no longer publish an attempt or clear that token.
  */
-export async function replayLateTerminalDelivery(
-  activityId: string,
-  deliveryId: string,
-): Promise<{ accepted: number; failed: number } | null> {
-  const [candidate] = await db
-    .select({ activity: liveActivity, delivery: liveActivityDelivery })
-    .from(liveActivityDelivery)
-    .innerJoin(liveActivity, eq(liveActivity.id, liveActivityDelivery.activityId))
-    .where(
-      and(
-        eq(liveActivity.id, activityId),
-        eq(liveActivityDelivery.id, deliveryId),
-        unsentExplicitEnd(),
-        isNotNull(liveActivityDelivery.updateTokenCiphertext),
-      ),
-    )
-    .limit(1);
+export async function replayLateTerminalDelivery(activityId: string, deliveryId: string) {
+  const claim = newId("lar");
+  const candidate = db.transaction((tx) => {
+    const target = tx
+      .select({
+        activity: liveActivity,
+        operationId: liveActivityOperation.id,
+        email: userTable.email,
+      })
+      .from(liveActivityDelivery)
+      .innerJoin(liveActivity, eq(liveActivity.id, liveActivityDelivery.activityId))
+      .innerJoin(
+        liveActivityOperation,
+        and(
+          eq(liveActivityOperation.activityId, liveActivity.id),
+          eq(liveActivityOperation.sequence, liveActivity.sequence),
+          eq(liveActivityOperation.event, "end"),
+        ),
+      )
+      .innerJoin(device, eq(device.id, liveActivityDelivery.deviceId))
+      .innerJoin(userTable, eq(userTable.id, liveActivity.userId))
+      .where(
+        and(
+          eq(liveActivity.id, activityId),
+          eq(liveActivityDelivery.id, deliveryId),
+          eq(device.userId, liveActivity.userId),
+          eq(device.active, true),
+          gt(liveActivity.expiresAt, new Date()),
+          unsentExplicitEnd(),
+          isNotNull(liveActivityDelivery.updateTokenCiphertext),
+          eq(liveActivityDelivery.endReplayClaim, "pending"),
+        ),
+      )
+      .get();
+    if (!target || !isEmailAllowed(target.email)) return null;
+    const delivery = tx
+      .update(liveActivityDelivery)
+      .set({ endReplayClaim: claim })
+      .where(
+        and(
+          eq(liveActivityDelivery.id, deliveryId),
+          eq(liveActivityDelivery.endReplayClaim, "pending"),
+        ),
+      )
+      .returning()
+      .get();
+    return delivery ? { ...target, delivery } : null;
+  });
   if (!candidate) return null;
 
-  const [operation] = await db
-    .select()
-    .from(liveActivityOperation)
+  const { activity, operationId, delivery } = candidate;
+  const requester: ActivityRequester = activity.requesterTokenId
+    ? { requesterTokenId: activity.requesterTokenId }
+    : { requesterServiceId: activity.requesterServiceId as string };
+  try {
+    const recorded = await sendAndRecordDelivery(activity, delivery, operationId, "end", requester);
+    return recorded?.replay ?? null;
+  } catch (error) {
+    db.update(liveActivityDelivery)
+      .set({ endReplayClaim: "pending" })
+      .where(
+        and(
+          eq(liveActivityDelivery.id, deliveryId),
+          eq(liveActivityDelivery.endReplayClaim, claim),
+        ),
+      )
+      .run();
+    throw error;
+  }
+}
+
+async function replayPendingEnds(activityId?: string) {
+  const pending = db
+    .select({ activityId: liveActivityDelivery.activityId, deliveryId: liveActivityDelivery.id })
+    .from(liveActivityDelivery)
     .where(
       and(
-        eq(liveActivityOperation.activityId, activityId),
-        eq(liveActivityOperation.event, "end"),
-        eq(liveActivityOperation.sequence, candidate.activity.sequence),
+        eq(liveActivityDelivery.endReplayClaim, "pending"),
+        activityId ? eq(liveActivityDelivery.activityId, activityId) : undefined,
       ),
     )
-    .orderBy(desc(liveActivityOperation.createdAt))
-    .limit(1);
-  if (!operation) return null;
+    .all();
+  for (const row of pending) {
+    await replayLateTerminalDelivery(row.activityId, row.deliveryId);
+  }
+}
 
-  const requester: ActivityRequester = candidate.activity.requesterTokenId
-    ? { requesterTokenId: candidate.activity.requesterTokenId }
-    : { requesterServiceId: candidate.activity.requesterServiceId as string };
-  const { result } = await dispatchLiveActivityEnd(
-    candidate.activity,
-    [candidate.delivery],
-    operation.id,
-    requester,
-  );
-  return { accepted: result.accepted, failed: result.failed };
+export async function replayOperationResult(operation: typeof liveActivityOperation.$inferSelect) {
+  if (operation.event === "end") await replayPendingEnds(operation.activityId);
+  return db
+    .select({ operation: liveActivityOperation, row: liveActivity })
+    .from(liveActivityOperation)
+    .innerJoin(liveActivity, eq(liveActivity.id, liveActivityOperation.activityId))
+    .where(eq(liveActivityOperation.id, operation.id))
+    .get();
+}
+
+/**
+ * Only at process startup, before accepting requests. An interrupted start cannot safely
+ * be sent twice. Settle it from durable results and fail only still-pending targets.
+ * A missed end can reuse its original timestamp and operation, including after a crash
+ * between registration and dispatch or after a previous process took the claim.
+ */
+export async function recoverLiveActivities() {
+  db.transaction((tx) => {
+    const now = new Date();
+    const starting = tx
+      .select({ activity: liveActivity, operation: liveActivityOperation })
+      .from(liveActivity)
+      .innerJoin(liveActivityOperation, eq(liveActivityOperation.activityId, liveActivity.id))
+      .where(and(eq(liveActivity.status, "starting"), eq(liveActivityOperation.event, "start")))
+      .all();
+    for (const { activity, operation } of starting) {
+      const interrupted = tx
+        .update(liveActivityDelivery)
+        .set({ status: "failed", lastApnsReason: "StartInterrupted", updatedAt: now })
+        .where(
+          and(
+            eq(liveActivityDelivery.activityId, activity.id),
+            eq(liveActivityDelivery.status, "pending"),
+          ),
+        )
+        .run();
+      const result = summarizeDeliveries(latestDeliveryOutcomes(tx, activity.id, operation.id));
+      result.failed += interrupted.changes;
+      tx.update(liveActivityOperation)
+        .set({ acceptedCount: result.accepted, failedCount: result.failed })
+        .where(eq(liveActivityOperation.id, operation.id))
+        .run();
+      if (activity.expiresAt <= now) {
+        tx.update(liveActivity)
+          .set({ status: "expired", endedAt: now, updatedAt: now })
+          .where(and(eq(liveActivity.id, activity.id), eq(liveActivity.status, "starting")))
+          .run();
+      } else {
+        recordActivityDispatch(
+          { ...activity, sequence: operation.sequence },
+          "start",
+          [],
+          result,
+          now,
+        );
+      }
+    }
+    // Also recover registrations committed by older versions, before the claim column existed.
+    const missed = tx
+      .select({ id: liveActivityDelivery.id })
+      .from(liveActivityDelivery)
+      .innerJoin(liveActivity, eq(liveActivity.id, liveActivityDelivery.activityId))
+      .where(
+        and(
+          unsentExplicitEnd(),
+          gt(liveActivity.expiresAt, now),
+          isNotNull(liveActivityDelivery.updateTokenCiphertext),
+        ),
+      );
+    tx.update(liveActivityDelivery)
+      .set({ endReplayClaim: "pending" })
+      .where(inArray(liveActivityDelivery.id, missed))
+      .run();
+  });
+  await replayPendingEnds();
 }
 
 type InteractionRow = typeof interaction.$inferSelect;
@@ -1447,12 +1583,8 @@ async function operationReplay(
     .limit(1);
   if (!operation) return undefined;
   if (operation.requestHash !== requestHash) return { conflict: true };
-  const [row] = await db
-    .select()
-    .from(liveActivity)
-    .where(eq(liveActivity.id, operation.activityId))
-    .limit(1);
-  return row ? { conflict: false, operation, row } : undefined;
+  const replay = await replayOperationResult(operation);
+  return replay ? ({ conflict: false, ...replay } as const) : undefined;
 }
 
 export const activitiesAgentRoute = new Hono<AgentEnv>()

@@ -198,6 +198,12 @@ export const devicesRoute = new Hono<AuthedEnv>()
         400,
       );
     }
+    if (!parsed.data.activityId && !parsed.data.nativeActivityId) {
+      return c.json(
+        { error: "Live Activity registration requires activityId or nativeActivityId" },
+        400,
+      );
+    }
     const userId = c.get("user").id;
     const result = db.transaction((tx) => {
       const registeredDevice = tx

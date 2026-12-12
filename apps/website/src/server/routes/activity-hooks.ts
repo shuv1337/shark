@@ -47,6 +47,7 @@ import {
   type ReplacedDelivery,
   ReplacementConflictError,
   recordActivityDispatch,
+  replayOperationResult,
   sendReplacementEnds,
   terminalLiveActivityConflict,
   toLiveActivityDto,
@@ -118,12 +119,8 @@ async function operationReplay(serviceId: string, key: string | undefined, reque
     .limit(1);
   if (!operation) return undefined;
   if (operation.requestHash !== requestHash) return { conflict: true } as const;
-  const [row] = await db
-    .select()
-    .from(liveActivity)
-    .where(eq(liveActivity.id, operation.activityId))
-    .limit(1);
-  return row ? ({ conflict: false, operation, row } as const) : undefined;
+  const replay = await replayOperationResult(operation);
+  return replay ? ({ conflict: false, ...replay } as const) : undefined;
 }
 
 /**

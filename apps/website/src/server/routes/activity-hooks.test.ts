@@ -452,6 +452,36 @@ describe("Live Activity webhook routes", () => {
     });
   });
 
+  it("resumes a committed signed registration only on a matching idempotent webhook end", async () => {
+    const { activityId } = (await (await start()).json()) as { activityId: string };
+    const startCall = apnsCalls[0];
+    if (!startCall) throw new Error("Expected a Live Activity start call");
+    const { attributes } = startCall.input as {
+      attributes: { deliveryId: string; tokenRegistrationToken: string };
+    };
+    const end = (status = "Complete") =>
+      activityRequest(TOKEN, `/${activityId}/end`, "POST", { status }, "resume-webhook");
+    expect(await (await end()).json()).toMatchObject({ failed: 1, updateTokenPending: true });
+    const { registerDeliveryToken } = await import("./live-activity-registration");
+    const registered = db.transaction((tx) =>
+      registerDeliveryToken(tx, {
+        kind: "signed",
+        input: {
+          deliveryId: attributes.deliveryId,
+          registrationToken: attributes.tokenRegistrationToken,
+          nativeActivityId: "hook-native",
+          updateToken: "ab".repeat(32),
+        },
+      }),
+    );
+    expect(registered?.replayTerminal).toBe(true);
+    expect((await end("Different")).status).toBe(409);
+    expect(apnsCalls).toHaveLength(1);
+    expect(await (await end()).json()).toMatchObject({ idempotent: true, accepted: 1, failed: 0 });
+    expect(await (await end()).json()).toMatchObject({ idempotent: true, accepted: 1, failed: 0 });
+    expect(apnsCalls).toHaveLength(2);
+  });
+
   it("keeps a webhook end replayable when cleanup releases its target just after admission", async () => {
     const { findBlockingDeliveries } = await import("./activities");
     const { activityId } = await (await start()).json();

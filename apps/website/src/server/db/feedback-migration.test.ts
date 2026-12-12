@@ -111,3 +111,58 @@ describe("0031_agent_feedback migration", () => {
     expect(database.prepare("select count(*) as n from feedback").get()).toEqual({ n: 0 });
   });
 });
+
+describe("Live Activity recovery migration", () => {
+  it("keeps attempt order and inbox events across the rebuild and device deletion", () => {
+    const index = journal.entries.findIndex((entry) => entry.tag === "0032_live_activity_recovery");
+    expect(index).toBeGreaterThan(FEEDBACK_INDEX);
+    const database = open();
+    runDrizzle(database, migrationsUpTo(index));
+    database.exec(`
+      INSERT INTO user (id, name, email, email_verified, created_at, updated_at)
+        VALUES ('owner', 'Owner', 'owner@example.test', 1, 1, 1);
+      INSERT INTO api_token (id, user_id, name, token_hash, prefix, scopes, created_at)
+        VALUES ('tok', 'owner', 'Agent', 'synthetic-agent-hash', 'synthetic', '[]', 1);
+      INSERT INTO device (id, user_id, expo_push_token, created_at, last_seen_at)
+        VALUES ('dev', 'owner', 'synthetic-device', 1, 1);
+      INSERT INTO live_activity (id, user_id, requester_token_id, schema_version, props, status,
+        sequence, expires_at, created_at, updated_at)
+        VALUES ('act', 'owner', 'tok', 1, '{"title":"Test"}', 'ended', 1, 3, 1, 1);
+      INSERT INTO live_activity_delivery (id, activity_id, device_id, status, environment,
+        schema_version, created_at, updated_at)
+        VALUES ('del', 'act', 'dev', 'ended', 'sandbox', 1, 1, 1);
+      INSERT INTO live_activity_operation (id, activity_id, requester_token_id, event, sequence, created_at)
+        VALUES ('op', 'act', 'tok', 'end', 1, 1);
+      INSERT INTO live_activity_delivery_attempt (rowid, id, activity_id, delivery_id, operation_id,
+        requester_token_id, event, sequence, apns_status, created_at)
+        VALUES (42, 'first', 'act', 'del', 'op', 'tok', 'end', 1, NULL, 2),
+               (60, 'second', 'act', 'del', 'op', 'tok', 'end', 1, 200, 2);
+    `);
+    runDrizzle(database, migrationRoot);
+    expect(database.prepare("SELECT end_replay_claim FROM live_activity_delivery").get()).toEqual({
+      end_replay_claim: null,
+    });
+    database.exec(`
+      INSERT INTO live_activity_delivery_attempt (id, activity_id, delivery_id, operation_id,
+        requester_token_id, event, sequence, apns_status, created_at)
+        VALUES ('third', 'act', 'del', 'op', 'tok', 'end', 1, 200, 2);
+      DELETE FROM device WHERE id = 'dev';
+    `);
+    expect(database.prepare("SELECT id FROM live_activity_delivery").all()).toEqual([]);
+    expect(
+      database.prepare("SELECT rowid, id FROM live_activity_delivery_attempt ORDER BY rowid").all(),
+    ).toEqual([
+      { rowid: 42, id: "first" },
+      { rowid: 60, id: "second" },
+      { rowid: 61, id: "third" },
+    ]);
+    expect(
+      database
+        .prepare("SELECT count(*) AS n FROM inbox_item_event WHERE kind = 'delivery_attempt'")
+        .get(),
+    ).toEqual({ n: 3 });
+    expect(database.pragma("foreign_key_check")).toEqual([]);
+    database.exec("DELETE FROM live_activity WHERE id = 'act'");
+    expect(database.prepare("SELECT id FROM live_activity_delivery_attempt").all()).toEqual([]);
+  });
+});

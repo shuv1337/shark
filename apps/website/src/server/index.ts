@@ -11,11 +11,13 @@ import { startBoardCallbackWorker } from "./lib/board-callbacks";
 import { startInteractionCallbackWorker } from "./lib/interaction-callbacks";
 import { startOAuthSweeper } from "./lib/oauth";
 import { startOncallEscalationWorker } from "./lib/oncall";
+import { recoverLiveActivities } from "./routes/activities";
 import { mountPrivateStaticRoutes } from "./static";
 
 assertRuntimeEnv();
 runMigrations();
 clearDuplicateLiveActivityPins();
+void recoverLiveActivities().catch(() => console.error("[live-activity] Startup recovery failed"));
 // Bounds the analytics log at startup; long-running processes prune opportunistically.
 pruneAnalytics();
 startInteractionCallbackWorker();

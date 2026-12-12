@@ -387,9 +387,12 @@ Deferred on purpose:
   replay only resends an end attempted on that delivery.
   [#175](https://github.com/shuv1337/shark/issues/175) adds device-scoped native ID checks,
   rejects expired registrations and removes the foreground fallback that guessed an unbound
-  delivery. A signed registration can bind its own delivery. A session upload must name the
-  server activity or match a unique pin. Explicit ends capture their live deliveries at admission
-  and count the latest attempt per delivery, including replays.
+  delivery. Only a signed registration can correct a stale pin on its own delivery. A session
+  upload must name the server activity or match a unique pin. Explicit ends capture their live
+  deliveries at admission and count the latest owned attempt per delivery. Migration
+  `0032_live_activity_recovery` keeps attempt history across device removal and stores replay
+  claims. Startup reconciles interrupted starts and resumes pending ends. Expo token observers
+  discard work from a stopped subscription, a prior scan or an earlier account generation.
 - `7f48a0b` — ops alerts and agent feedback, selectively ported (S3):
   - `lib/ops.ts` posts to the optional `OPS_WEBHOOK_URL` (https only; unset, empty, or under
     tests it sends nothing). Unlike upstream's bare `fetch`, it goes through the pinned

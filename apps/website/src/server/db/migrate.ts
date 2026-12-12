@@ -28,11 +28,11 @@ export function runMigrations(): void {
 }
 
 export function clearDuplicateLiveActivityPins(): void {
-  sqlite
+  const { changes } = sqlite
     .prepare(`
     UPDATE live_activity_delivery
     SET native_activity_id = NULL, update_token_ciphertext = NULL,
-        update_token_updated_at = NULL, updated_at = ?
+        update_token_updated_at = NULL, end_replay_claim = NULL, updated_at = ?
     WHERE (device_id, native_activity_id) IN (
       SELECT device_id, native_activity_id FROM live_activity_delivery
       WHERE native_activity_id IS NOT NULL
@@ -40,4 +40,5 @@ export function clearDuplicateLiveActivityPins(): void {
     )
   `)
     .run(Date.now());
+  console.info("[live-activity] Cleared duplicate pins", { count: changes });
 }

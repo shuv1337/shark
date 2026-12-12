@@ -155,17 +155,38 @@ been.
 
 ### Live Activity token registration and rollback
 
-At server startup a single SQLite update clears the native ID, encrypted update token and
-token timestamp on **every** delivery that shares a native ID with another delivery on the
-same device. The server cannot tell which binding was correct. Unique bindings, other devices,
-delivery outcomes and attempt history stay intact. This repair is safe to repeat and makes
-no schema change. Rolling back the image leaves the cleared credentials unset.
+Migration `0032_live_activity_recovery` adds a nullable replay claim to each delivery.
+It rebuilds `live_activity_delivery_attempt` with its original row IDs and inbox trigger.
+Removing a device still removes its deliveries and credentials. Attempts now keep the
+delivery ID until the owning activity or operation is deleted, so a sibling's late end
+does not lose the removed device's outcome. Previously deleted attempts cannot be restored.
 
-After repair, a server-started activity needs a fresh signed registration from its own iOS
-registrar. Foreground session uploads with only a native ID can rotate an existing binding.
-They receive 404 for an unknown or ambiguous ID. The current iOS registrar makes five attempts
-and runs again on a cold launch for activities still present. Returning to the foreground
-alone cannot recover an unbound activity after those attempts fail.
+At startup the server clears the native ID, encrypted update token, token timestamp and claim
+on **every** delivery sharing a native ID with another delivery on the same device. The boot log
+contains only the affected row count. This repair is safe to repeat. A signed registration can
+correct a unique stale pin on its own delivery. A session upload cannot change a pin. Neither
+route can claim a pin held by a different delivery on the device.
+
+Start a single server process against the database. Before serving requests it reconciles
+interrupted starts from stored results and fails still-pending targets without sending another
+start. It requeues eligible interrupted end replays and sends them in the background. A
+registration retry or matching idempotent end can also pick up a pending replay. A crash after
+APNs accepts an end and before SQLite records the result can repeat that end with the same
+timestamp and operation. Only the current claim can update the outcome.
+
+After duplicate repair, a server-started activity needs a fresh signed registration from its
+own iOS registrar. Foreground session uploads with only a native ID can rotate an existing
+binding. They receive 404 for an unknown or ambiguous ID. The current iOS registrar makes
+five attempts and runs again on a cold launch for activities still present. Returning to the
+foreground alone cannot recover an unbound activity after those attempts fail. Treat native
+foreground recovery as a rollout blocker.
+
+**Rollback across 0032 requires the pre-deploy database.** The migrated database has 33
+migrations. An image at 0031 expects exactly 32 and fails readiness with the newer database.
+Follow the [verified restore procedure](#rolling-back-across-migration-0031) below using the
+snapshot from immediately before **0032**, including the failed-probe path if necessary.
+Restoring that copy discards all intervening writes. Preserve a separate copy of the migrated
+database for reconciliation. A restore cannot recall pushes already sent.
 
 ## Manual checks
 

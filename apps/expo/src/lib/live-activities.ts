@@ -5,11 +5,15 @@ import { addPushToStartTokenListener, type LiveActivity } from "expo-widgets";
 import { AppState, Platform } from "react-native";
 import HarkAgentActivity from "../widgets/HarkAgentActivity";
 import { api } from "./api";
+import { getDirectoryGeneration } from "./app-directory";
 import { DEVICE_ID_KEY } from "./interactions";
 
 type Subscription = { remove(): void };
 
 let consumers = 0;
+// Foreground scans replace instance listeners without replacing the push-to-start listener.
+let scanVersion = 0;
+let pushVersion = 0;
 let pushToStartSubscription: Subscription | null = null;
 let instanceSubscriptions: Subscription[] = [];
 let appStateSubscription: Subscription | null = null;
@@ -35,9 +39,11 @@ async function uploadUpdateToken(
   updateToken: string,
   knownDeviceId: string,
   nativeActivityId: string,
+  current: () => boolean,
 ): Promise<void> {
-  if (!nativeActivityId) return;
+  if (!nativeActivityId || !current()) return;
   const tokenEnvironment = await environment();
+  if (!current()) return;
   await api
     .registerLiveActivityUpdateToken({
       deviceId: knownDeviceId,
@@ -70,15 +76,21 @@ export function nativeActivityId(instance: LiveActivity): string | null {
   return typeof id === "string" && id.length > 0 ? id : null;
 }
 
-async function observeInstance(instance: LiveActivity, knownDeviceId: string): Promise<void> {
+async function observeInstance(
+  instance: LiveActivity,
+  knownDeviceId: string,
+  current: () => boolean,
+): Promise<void> {
   const activityId = nativeActivityId(instance);
   if (activityId) {
     const token = await instance.getPushToken().catch(() => null);
-    if (token) await uploadUpdateToken(token, knownDeviceId, activityId);
+    if (!current()) return;
+    if (token) await uploadUpdateToken(token, knownDeviceId, activityId, current);
   }
+  if (!current()) return;
   instanceSubscriptions.push(
     instance.addPushTokenListener((event) => {
-      void uploadUpdateToken(event.pushToken, knownDeviceId, event.activityId);
+      void uploadUpdateToken(event.pushToken, knownDeviceId, event.activityId, current);
     }),
   );
 }
@@ -89,13 +101,18 @@ function resetInstanceSubscriptions(): void {
 }
 
 function observePushToStart(knownDeviceId?: string): void {
+  const generation = getDirectoryGeneration();
+  const version = ++pushVersion;
+  const current = () => version === pushVersion && generation === getDirectoryGeneration();
   pushToStartSubscription?.remove();
   try {
     pushToStartSubscription = addPushToStartTokenListener((event) => {
+      if (!current()) return;
       void (async () => {
         const id = await deviceId(knownDeviceId);
-        if (!id) return;
+        if (!id || !current()) return;
         const tokenEnvironment = await environment();
+        if (!current()) return;
         await api
           .registerLiveActivityPushToStartToken({
             deviceId: id,
@@ -113,30 +130,43 @@ function observePushToStart(knownDeviceId?: string): void {
 
 export async function syncLiveActivityTokens(knownDeviceId?: string): Promise<void> {
   if (Platform.OS !== "ios") return;
-  const id = await deviceId(knownDeviceId);
-  if (!id) return;
+  const generation = getDirectoryGeneration();
+  const version = ++scanVersion;
+  const current = () => version === scanVersion && generation === getDirectoryGeneration();
   resetInstanceSubscriptions();
+  const id = await deviceId(knownDeviceId);
+  if (!id || !current()) return;
   let instances: ReturnType<typeof HarkAgentActivity.getInstances>;
   try {
     instances = HarkAgentActivity.getInstances();
   } catch {
     return;
   }
-  await Promise.all(instances.map((instance) => observeInstance(instance, id)));
+  await Promise.all(instances.map((instance) => observeInstance(instance, id, current)));
 }
 
 export function startLiveActivityTokenSync(): () => void {
   consumers += 1;
   if (Platform.OS === "ios" && !pushToStartSubscription) observePushToStart();
   if (Platform.OS === "ios" && !appStateSubscription) {
-    appStateSubscription = AppState.addEventListener("change", (state) => {
-      if (state === "active") void syncLiveActivityTokens();
+    const generation = getDirectoryGeneration();
+    const subscription = AppState.addEventListener("change", (state) => {
+      if (
+        state === "active" &&
+        appStateSubscription === subscription &&
+        generation === getDirectoryGeneration()
+      ) {
+        void syncLiveActivityTokens();
+      }
     });
+    appStateSubscription = subscription;
   }
   void syncLiveActivityTokens();
   return () => {
     consumers = Math.max(0, consumers - 1);
     if (consumers > 0) return;
+    scanVersion++;
+    pushVersion++;
     pushToStartSubscription?.remove();
     pushToStartSubscription = null;
     appStateSubscription?.remove();
