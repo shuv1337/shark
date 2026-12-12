@@ -26,3 +26,18 @@ export function runMigrations(): void {
     throw new Error(`Database migration left ${violations.length} foreign-key violation(s)`);
   }
 }
+
+export function clearDuplicateLiveActivityPins(): void {
+  sqlite
+    .prepare(`
+    UPDATE live_activity_delivery
+    SET native_activity_id = NULL, update_token_ciphertext = NULL,
+        update_token_updated_at = NULL, updated_at = ?
+    WHERE (device_id, native_activity_id) IN (
+      SELECT device_id, native_activity_id FROM live_activity_delivery
+      WHERE native_activity_id IS NOT NULL
+      GROUP BY device_id, native_activity_id HAVING count(*) > 1
+    )
+  `)
+    .run(Date.now());
+}

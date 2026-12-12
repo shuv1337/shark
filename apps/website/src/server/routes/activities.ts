@@ -24,6 +24,7 @@ import {
   desc,
   eq,
   exists,
+  gt,
   inArray,
   isNotNull,
   isNull,
@@ -88,7 +89,7 @@ const INVALID_UPDATE_TOKEN_REASONS = ["BadDeviceToken", "DeviceTokenNotForTopic"
  * token had registered yet, or APNs had rejected the previous one and sendDeliveryEvent kept
  * that reason without reaching APNs again, which leaves the attempt without an APNs status.
  */
-export function unsentTerminalDelivery() {
+function unsentTerminalDelivery() {
   return or(
     eq(liveActivityDelivery.lastApnsReason, MISSING_UPDATE_TOKEN),
     and(
@@ -122,6 +123,19 @@ function unsentExplicitEnd() {
             eq(liveActivityDeliveryAttempt.sequence, liveActivity.sequence),
           ),
         ),
+    ),
+  );
+}
+
+export function registrableLiveActivityDelivery(now: Date) {
+  return and(
+    gt(liveActivity.expiresAt, now),
+    or(
+      and(
+        inArray(liveActivity.status, LIVE_ACTIVITY_STATES),
+        inArray(liveActivityDelivery.status, LIVE_DELIVERY_STATES),
+      ),
+      and(unsentExplicitEnd(), isNull(liveActivityDelivery.updateTokenCiphertext)),
     ),
   );
 }
@@ -536,14 +550,14 @@ async function sendDeliveryEvent(
   }
 }
 
-export async function dispatchLiveActivity(
+async function sendDeliveries(
   row: ActivityRow,
   deliveries: DeliveryRow[],
   operationId: string,
   eventName: LiveActivityApnsEvent,
   requester: ActivityRequester,
-): Promise<{ accepted: number; failed: number; errors: string[]; updateTokenPending: boolean }> {
-  const results = await Promise.all(
+): Promise<PushResult[]> {
+  return Promise.all(
     deliveries.map(async (delivery) => {
       const { result, credential } = await sendDeliveryEvent(row, delivery, eventName);
       await recordDelivery(
@@ -559,16 +573,85 @@ export async function dispatchLiveActivity(
       return result;
     }),
   );
+}
+
+function summarizeDeliveries(results: { accepted: boolean; reason: string | null }[]) {
   return {
     accepted: results.filter((result) => result.accepted).length,
     failed: results.filter((result) => !result.accepted).length,
     errors: [...new Set(results.flatMap((result) => (result.reason ? [result.reason] : [])))],
-    // The fresh response and a later idempotent replay both read these attempt rows.
-    updateTokenPending: await operationUpdateTokenPending({
-      id: operationId,
-      event: eventName,
-    }),
   };
+}
+
+export async function dispatchLiveActivity(
+  row: ActivityRow,
+  deliveries: DeliveryRow[],
+  operationId: string,
+  eventName: "start" | "update",
+  requester: ActivityRequester,
+) {
+  const results = await sendDeliveries(row, deliveries, operationId, eventName, requester);
+  return {
+    ...summarizeDeliveries(results),
+    updateTokenPending: eventName === "update" && isUpdateTokenPending(results),
+  };
+}
+
+function latestDeliveryOutcomes(tx: Executor, activityId: string, operationId: string) {
+  const attempts = tx
+    .select({
+      deliveryId: liveActivityDeliveryAttempt.deliveryId,
+      status: liveActivityDeliveryAttempt.apnsStatus,
+      reason: liveActivityDeliveryAttempt.apnsReason,
+    })
+    .from(liveActivityDeliveryAttempt)
+    .where(
+      and(
+        eq(liveActivityDeliveryAttempt.activityId, activityId),
+        eq(liveActivityDeliveryAttempt.operationId, operationId),
+      ),
+    )
+    .orderBy(sql`rowid`)
+    .all();
+  const latest = new Map(attempts.map((attempt) => [attempt.deliveryId, attempt]));
+  return [...latest.values()].map((attempt) => ({
+    accepted: attempt.status === 200,
+    reason: attempt.reason,
+  }));
+}
+
+export async function dispatchLiveActivityEnd(
+  row: ActivityRow,
+  deliveries: DeliveryRow[],
+  operationId: string,
+  requester: ActivityRequester,
+) {
+  await sendDeliveries(row, deliveries, operationId, "end", requester);
+  return db.transaction((tx) => {
+    const outcomes = latestDeliveryOutcomes(tx, row.id, operationId);
+    const result = {
+      ...summarizeDeliveries(outcomes),
+      updateTokenPending: isUpdateTokenPending(outcomes),
+    };
+    const counts = { acceptedCount: result.accepted, failedCount: result.failed };
+    tx.update(liveActivityOperation)
+      .set(counts)
+      .where(eq(liveActivityOperation.id, operationId))
+      .run();
+    const updated = tx
+      .update(liveActivity)
+      .set(counts)
+      .where(
+        and(
+          eq(liveActivity.id, row.id),
+          eq(liveActivity.sequence, row.sequence),
+          eq(liveActivity.status, "ended"),
+        ),
+      )
+      .returning()
+      .get();
+    return { updated: updated ?? row, result };
+  });
 }
 
 /**
@@ -580,7 +663,7 @@ export async function dispatchLiveActivity(
  */
 export function recordActivityDispatch(
   row: ActivityRow,
-  eventName: LiveActivityApnsEvent,
+  eventName: "start" | "update",
   deliveries: readonly DeliveryRow[],
   result: { accepted: number; failed: number },
   updatedAt?: Date,
@@ -606,11 +689,6 @@ export function recordActivityDispatch(
         )
         .returning()
         .get() ?? current;
-    if (eventName === "end") {
-      return current.status === "ended" && current.sequence === row.sequence
-        ? write(counts)
-        : current;
-    }
     if (!LIVE_ACTIVITY_STATES.includes(current.status)) return current;
     if (eventName === "update") {
       if (current.sequence !== row.sequence) return current;
@@ -663,31 +741,20 @@ export function isUpdateTokenPending(
   );
 }
 
-export async function operationUpdateTokenPending(operation: {
+export function operationUpdateTokenPending(operation: {
   id: string;
+  activityId: string;
   event: string;
-}): Promise<boolean> {
+}): boolean {
   if (operation.event !== "update" && operation.event !== "end") return false;
-  const attempts = await db
-    .select({
-      status: liveActivityDeliveryAttempt.apnsStatus,
-      reason: liveActivityDeliveryAttempt.apnsReason,
-    })
-    .from(liveActivityDeliveryAttempt)
-    .where(eq(liveActivityDeliveryAttempt.operationId, operation.id));
-  return isUpdateTokenPending(
-    attempts.map((attempt) => ({
-      accepted: attempt.status === 200,
-      reason: attempt.reason,
-    })),
-  );
+  return isUpdateTokenPending(latestDeliveryOutcomes(db, operation.activityId, operation.id));
 }
 
-async function idempotentMutationResponse(replay: {
+function idempotentMutationResponse(replay: {
   operation: typeof liveActivityOperation.$inferSelect;
   row: ActivityRow;
-}): Promise<LiveActivityMutationResponse> {
-  const updateTokenPending = await operationUpdateTokenPending(replay.operation);
+}): LiveActivityMutationResponse {
+  const updateTokenPending = operationUpdateTokenPending(replay.operation);
   return {
     activity: toLiveActivityDto(replay.row),
     accepted: replay.operation.acceptedCount,
@@ -738,35 +805,12 @@ export async function replayLateTerminalDelivery(
   const requester: ActivityRequester = candidate.activity.requesterTokenId
     ? { requesterTokenId: candidate.activity.requesterTokenId }
     : { requesterServiceId: candidate.activity.requesterServiceId as string };
-  const result = await dispatchLiveActivity(
+  const { result } = await dispatchLiveActivityEnd(
     candidate.activity,
     [candidate.delivery],
     operation.id,
-    "end",
     requester,
   );
-  await Promise.all([
-    db
-      .update(liveActivityOperation)
-      .set({
-        acceptedCount: sql`${liveActivityOperation.acceptedCount} + ${result.accepted}`,
-        failedCount: sql`max(0, ${liveActivityOperation.failedCount} - 1 + ${result.failed})`,
-      })
-      .where(eq(liveActivityOperation.id, operation.id)),
-    db
-      .update(liveActivity)
-      .set({
-        acceptedCount: sql`${liveActivity.acceptedCount} + ${result.accepted}`,
-        failedCount: sql`max(0, ${liveActivity.failedCount} - 1 + ${result.failed})`,
-      })
-      .where(
-        and(
-          eq(liveActivity.id, activityId),
-          eq(liveActivity.sequence, candidate.activity.sequence),
-          eq(liveActivity.status, "ended"),
-        ),
-      ),
-  ]);
   return { accepted: result.accepted, failed: result.failed };
 }
 
@@ -926,7 +970,7 @@ export async function resolveInteractionLiveActivity(
     interaction: { ...currentProps.interaction, state: interactionRow.status },
   });
   const operationId = newId("lao");
-  const updated = db.transaction((tx) => {
+  const admitted = db.transaction((tx) => {
     const row = tx
       .update(liveActivity)
       .set({
@@ -960,27 +1004,15 @@ export async function resolveInteractionLiveActivity(
         createdAt: now,
       })
       .run();
-    return row;
+    return { row, deliveries: liveDeliveries(tx, row.id) };
   });
-  if (!updated) return;
+  if (!admitted) return;
 
-  const deliveries = await db
-    .select()
-    .from(liveActivityDelivery)
-    .where(
-      and(
-        eq(liveActivityDelivery.activityId, updated.id),
-        inArray(liveActivityDelivery.status, ["pending", "accepted", "active"]),
-      ),
-    );
-  const requester: ActivityRequester = updated.requesterTokenId
-    ? { requesterTokenId: updated.requesterTokenId }
-    : { requesterServiceId: updated.requesterServiceId as string };
-  const result = await dispatchLiveActivity(updated, deliveries, operationId, "end", requester);
-  await db
-    .update(liveActivityOperation)
-    .set({ acceptedCount: result.accepted, failedCount: result.failed })
-    .where(eq(liveActivityOperation.id, operationId));
+  const { row, deliveries } = admitted;
+  const requester: ActivityRequester = row.requesterTokenId
+    ? { requesterTokenId: row.requesterTokenId }
+    : { requesterServiceId: row.requesterServiceId as string };
+  await dispatchLiveActivityEnd(row, deliveries, operationId, requester);
 }
 
 export type BlockingDelivery = { activity: ActivityRow; delivery: DeliveryRow };
@@ -1309,12 +1341,26 @@ export function trackActivityOutcome(
   });
 }
 
+function liveDeliveries(tx: Executor, activityId: string): DeliveryRow[] {
+  return tx
+    .select()
+    .from(liveActivityDelivery)
+    .where(
+      and(
+        eq(liveActivityDelivery.activityId, activityId),
+        inArray(liveActivityDelivery.status, LIVE_DELIVERY_STATES),
+      ),
+    )
+    .all();
+}
+
 export type AdmittedMutation =
   /** A twin holding the same Idempotency-Key got there first, or the insert raced it. */
   | { raced: unknown }
   | { refused: RateWindow }
   /** Undefined when the sequence compare-and-swap lost. */
-  | { row: ActivityRow | undefined };
+  | { row: undefined }
+  | { row: ActivityRow; deliveries: DeliveryRow[] };
 
 /**
  * Applies an update or end in one synchronous transaction: a raced twin with
@@ -1372,7 +1418,7 @@ export function admitLiveActivityMutation(input: {
       tx.insert(liveActivityOperation)
         .values({ ...operation, ...requester, activityId: row.id, sequence: row.sequence })
         .run();
-      return { row };
+      return { row, deliveries: liveDeliveries(tx, row.id) };
     });
   } catch (error) {
     return { raced: error };
@@ -1789,7 +1835,7 @@ export const activitiesAgentRoute = new Hono<AgentEnv>()
       return c.json({ error: "Idempotency-Key was already used with a different payload" }, 409);
     }
     if (replay && !replay.conflict) {
-      return c.json<LiveActivityMutationResponse>(await idempotentMutationResponse(replay));
+      return c.json<LiveActivityMutationResponse>(idempotentMutationResponse(replay));
     }
     const current = await ownedActivity(token.id, c.req.param("identifier"));
     if (!current) return c.json({ error: "Live Activity not found" }, 404);
@@ -1865,8 +1911,7 @@ export const activitiesAgentRoute = new Hono<AgentEnv>()
       if (raced?.conflict) {
         return c.json({ error: "Idempotency-Key was already used with a different payload" }, 409);
       }
-      if (raced)
-        return c.json<LiveActivityMutationResponse>(await idempotentMutationResponse(raced));
+      if (raced) return c.json<LiveActivityMutationResponse>(idempotentMutationResponse(raced));
       if (mutation.raced) throw mutation.raced;
       return c.json({ error: "Sequence conflict" }, 409);
     }
@@ -1876,17 +1921,7 @@ export const activitiesAgentRoute = new Hono<AgentEnv>()
     }
     const { row } = mutation;
     if (!row) return c.json({ error: "Sequence conflict" }, 409);
-    // A failed sibling is not part of the live fanout. Retrying it would keep a
-    // partial activity partial after every later update the remaining devices accept.
-    const deliveries = await db
-      .select()
-      .from(liveActivityDelivery)
-      .where(
-        and(
-          eq(liveActivityDelivery.activityId, row.id),
-          inArray(liveActivityDelivery.status, ["pending", "accepted", "active"]),
-        ),
-      );
+    const deliveries = mutation.deliveries;
     const result = await dispatchLiveActivity(row, deliveries, operationId, "update", {
       requesterTokenId: token.id,
     });
@@ -1928,7 +1963,7 @@ export const activitiesAgentRoute = new Hono<AgentEnv>()
       return c.json({ error: "Idempotency-Key was already used with a different payload" }, 409);
     }
     if (replay && !replay.conflict) {
-      return c.json<LiveActivityMutationResponse>(await idempotentMutationResponse(replay));
+      return c.json<LiveActivityMutationResponse>(idempotentMutationResponse(replay));
     }
     const current = await ownedActivity(token.id, c.req.param("identifier"));
     if (!current) return c.json({ error: "Live Activity not found" }, 404);
@@ -1998,8 +2033,7 @@ export const activitiesAgentRoute = new Hono<AgentEnv>()
       if (raced?.conflict) {
         return c.json({ error: "Idempotency-Key was already used with a different payload" }, 409);
       }
-      if (raced)
-        return c.json<LiveActivityMutationResponse>(await idempotentMutationResponse(raced));
+      if (raced) return c.json<LiveActivityMutationResponse>(idempotentMutationResponse(raced));
       if (mutation.raced) throw mutation.raced;
       return c.json({ error: "Sequence conflict" }, 409);
     }
@@ -2009,25 +2043,11 @@ export const activitiesAgentRoute = new Hono<AgentEnv>()
     }
     const { row } = mutation;
     if (!row) return c.json({ error: "Sequence conflict" }, 409);
-    // Same live fanout as update. A failed delivery has no token coming and keeps its reason.
-    const deliveries = await db
-      .select()
-      .from(liveActivityDelivery)
-      .where(
-        and(
-          eq(liveActivityDelivery.activityId, row.id),
-          inArray(liveActivityDelivery.status, ["pending", "accepted", "active"]),
-        ),
-      );
-    const result = await dispatchLiveActivity(row, deliveries, operationId, "end", {
+    const deliveries = mutation.deliveries;
+    const { updated, result } = await dispatchLiveActivityEnd(row, deliveries, operationId, {
       requesterTokenId: token.id,
     });
     trackActivityOutcome("live_activity_ended", token.userId, deliveries.length, result);
-    const updated = recordActivityDispatch(row, "end", deliveries, result);
-    await db
-      .update(liveActivityOperation)
-      .set({ acceptedCount: result.accepted, failedCount: result.failed })
-      .where(eq(liveActivityOperation.id, operationId));
     if (result.accepted > 0) await trackNotification(token.userId, operationId);
     return c.json<LiveActivityMutationResponse>({
       activity: toLiveActivityDto(updated),

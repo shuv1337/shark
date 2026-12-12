@@ -36,6 +36,7 @@ import {
   type AdmittedMutation,
   admitLiveActivityMutation,
   dispatchLiveActivity,
+  dispatchLiveActivityEnd,
   endReplaced,
   expireLiveActivity,
   findBlockingDeliveries,
@@ -146,13 +147,8 @@ function pendingTokenAck(result: { updateTokenPending: boolean }) {
     : {};
 }
 
-async function idempotentAck(operation: {
-  id: string;
-  event: string;
-  acceptedCount: number;
-  failedCount: number;
-}) {
-  return (await operationUpdateTokenPending(operation))
+function idempotentAck(operation: typeof liveActivityOperation.$inferSelect) {
+  return operationUpdateTokenPending(operation)
     ? { updateTokenPending: true as const, message: "MissingUpdateToken" }
     : {};
 }
@@ -252,25 +248,13 @@ async function unadmitted(
             failed: raced.operation.failedCount,
             errors: [],
           },
-          { idempotent: true, ...(await idempotentAck(raced.operation)) },
+          { idempotent: true, ...idempotentAck(raced.operation) },
         ),
       );
     }
     if (mutation.raced) throw mutation.raced;
   }
   return c.json({ ok: false, error: "Sequence conflict" }, 409);
-}
-
-async function deliveriesFor(activityId: string): Promise<DeliveryRow[]> {
-  return db
-    .select()
-    .from(liveActivityDelivery)
-    .where(
-      and(
-        eq(liveActivityDelivery.activityId, activityId),
-        inArray(liveActivityDelivery.status, ["pending", "accepted", "active"]),
-      ),
-    );
 }
 
 export const activityHooksRoute = new Hono()
@@ -623,7 +607,7 @@ export const activityHooksRoute = new Hono()
             failed: replay.operation.failedCount,
             errors: [],
           },
-          { idempotent: true, ...(await idempotentAck(replay.operation)) },
+          { idempotent: true, ...idempotentAck(replay.operation) },
         ),
       );
     }
@@ -697,8 +681,7 @@ export const activityHooksRoute = new Hono()
     if ("raced" in mutation || "refused" in mutation || !mutation.row) {
       return unadmitted(c, mutation, service.id, key, requestHash);
     }
-    const row = mutation.row;
-    const deliveries = await deliveriesFor(row.id);
+    const { row, deliveries } = mutation;
     const result = await dispatchLiveActivity(row, deliveries, operationId, "update", {
       requesterServiceId: service.id,
     });
@@ -756,7 +739,7 @@ export const activityHooksRoute = new Hono()
             failed: replay.operation.failedCount,
             errors: [],
           },
-          { idempotent: true, ...(await idempotentAck(replay.operation)) },
+          { idempotent: true, ...idempotentAck(replay.operation) },
         ),
       );
     }
@@ -818,9 +801,8 @@ export const activityHooksRoute = new Hono()
     if ("raced" in mutation || "refused" in mutation || !mutation.row) {
       return unadmitted(c, mutation, service.id, key, requestHash);
     }
-    const row = mutation.row;
-    const deliveries = await deliveriesFor(row.id);
-    const result = await dispatchLiveActivity(row, deliveries, operationId, "end", {
+    const { row, deliveries } = mutation;
+    const { updated, result } = await dispatchLiveActivityEnd(row, deliveries, operationId, {
       requesterServiceId: service.id,
     });
     trackActivityOutcome(
@@ -830,11 +812,6 @@ export const activityHooksRoute = new Hono()
       result,
       service.id,
     );
-    const updated = recordActivityDispatch(row, "end", deliveries, result);
-    await db
-      .update(liveActivityOperation)
-      .set({ acceptedCount: result.accepted, failedCount: result.failed })
-      .where(eq(liveActivityOperation.id, operationId));
     if (result.accepted > 0) await trackNotification(service.userId, operationId);
     return c.json(response(updated, result, pendingTokenAck(result)));
   });

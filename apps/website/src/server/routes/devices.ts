@@ -2,16 +2,14 @@ import {
   type DeviceDto,
   deviceRegisterSchema,
   deviceUnregisterSchema,
-  LIVE_ACTIVITY_SCHEMA_VERSION,
   liveActivityPushToStartTokenSchema,
   liveActivityUpdateTokenSchema,
 } from "@hark/contracts";
-import { and, count, desc, eq, inArray, isNull, or } from "drizzle-orm";
+import { and, count, desc, eq, inArray, isNull } from "drizzle-orm";
 import { Hono } from "hono";
 import { db } from "../db";
 import {
   device,
-  liveActivity,
   liveActivityDelivery,
   macosDevice,
   user as userTable,
@@ -30,7 +28,8 @@ import {
   requireAuth,
   requireScopes,
 } from "../middleware";
-import { replayLateTerminalDelivery, unsentTerminalDelivery } from "./activities";
+import { replayLateTerminalDelivery } from "./activities";
+import { registerDeliveryToken } from "./live-activity-registration";
 
 /**
  * Whether a registration may move a device row off another account. A push
@@ -214,98 +213,13 @@ export const devicesRoute = new Hono<AuthedEnv>()
         .get();
       if (!registeredDevice) return { kind: "device-not-found" } as const;
 
-      const activeCandidate = inArray(liveActivity.status, ["starting", "active", "partial"]);
-      const lateTerminalCandidate = and(
-        eq(liveActivity.status, "ended"),
-        eq(liveActivityDelivery.status, "ended"),
-        eq(liveActivityDelivery.lastEvent, "end"),
-        unsentTerminalDelivery(),
-        isNull(liveActivityDelivery.updateTokenCiphertext),
-      );
-      const candidateWhere = [
-        eq(liveActivityDelivery.deviceId, registeredDevice.id),
-        eq(liveActivity.userId, userId),
-        eq(liveActivity.schemaVersion, parsed.data.schemaVersion),
-        eq(liveActivityDelivery.schemaVersion, parsed.data.schemaVersion),
-        or(activeCandidate, lateTerminalCandidate),
-      ];
-      if (parsed.data.activityId) candidateWhere.push(eq(liveActivity.id, parsed.data.activityId));
-      let candidates: Array<{ id: string; activityId: string; activityStatus: string }> = [];
-      if (parsed.data.nativeActivityId) {
-        const exact = tx
-          .select({
-            id: liveActivityDelivery.id,
-            activityId: liveActivityDelivery.activityId,
-            activityStatus: liveActivity.status,
-          })
-          .from(liveActivityDelivery)
-          .innerJoin(liveActivity, eq(liveActivity.id, liveActivityDelivery.activityId))
-          .where(
-            and(
-              ...candidateWhere,
-              eq(liveActivityDelivery.nativeActivityId, parsed.data.nativeActivityId),
-            ),
-          )
-          .get();
-        if (exact) candidates = [exact];
-      }
-      if (candidates.length === 0) {
-        candidates = tx
-          .select({
-            id: liveActivityDelivery.id,
-            activityId: liveActivityDelivery.activityId,
-            activityStatus: liveActivity.status,
-          })
-          .from(liveActivityDelivery)
-          .innerJoin(liveActivity, eq(liveActivity.id, liveActivityDelivery.activityId))
-          .where(
-            and(
-              ...candidateWhere,
-              parsed.data.nativeActivityId
-                ? isNull(liveActivityDelivery.nativeActivityId)
-                : isNull(liveActivityDelivery.updateTokenCiphertext),
-            ),
-          )
-          .limit(2)
-          .all();
-      }
-      if (candidates.length === 0) return { kind: "delivery-not-found" } as const;
-      if (candidates.length > 1) return { kind: "ambiguous" } as const;
-      const candidate = candidates[0];
-      if (!candidate) return { kind: "delivery-not-found" } as const;
-      const now = new Date();
-      tx.update(liveActivityDelivery)
-        .set({
-          nativeActivityId: parsed.data.nativeActivityId ?? null,
-          updateTokenCiphertext: encryptLiveActivityToken(parsed.data.updateToken.toLowerCase()),
-          updateTokenUpdatedAt: now,
-          environment: parsed.data.environment,
-          schemaVersion: LIVE_ACTIVITY_SCHEMA_VERSION,
-          status: candidate.activityStatus === "ended" ? "ended" : "active",
-          updatedAt: now,
-        })
-        .where(eq(liveActivityDelivery.id, candidate.id))
-        .run();
-      return {
-        kind: "registered",
-        activityId: candidate.activityId,
-        deviceId: registeredDevice.id,
-        deliveryId: candidate.id,
-        replayTerminal: candidate.activityStatus === "ended",
-      } as const;
+      const registered = registerDeliveryToken(tx, { kind: "session", userId, input: parsed.data });
+      if (!registered) return { kind: "delivery-not-found" } as const;
+      return { kind: "registered", deviceId: registeredDevice.id, ...registered } as const;
     });
     if (result.kind === "device-not-found") return c.json({ error: "Device not found" }, 404);
     if (result.kind === "delivery-not-found") {
       return c.json({ error: "Live Activity delivery not found" }, 404);
-    }
-    if (result.kind === "ambiguous") {
-      return c.json(
-        {
-          error:
-            "Activity token association is ambiguous; reopen SHark after other pending starts resolve.",
-        },
-        409,
-      );
     }
     const replay = result.replayTerminal
       ? await replayLateTerminalDelivery(result.activityId, result.deliveryId)

@@ -452,6 +452,45 @@ describe("Live Activity webhook routes", () => {
     });
   });
 
+  it("keeps a webhook end replayable when cleanup releases its target just after admission", async () => {
+    const { findBlockingDeliveries } = await import("./activities");
+    const { activityId } = await (await start()).json();
+    const transaction = db.transaction.bind(db);
+    let cleanup: ReturnType<typeof findBlockingDeliveries> | undefined;
+    const hook = vi.spyOn(db, "transaction").mockImplementationOnce((run, config) => {
+      const value = transaction(run, config);
+      cleanup = findBlockingDeliveries(["hook_activity_device"], new Date());
+      return value;
+    });
+    const end = () => activityRequest(TOKEN, `/${activityId}/end`, "POST", {}, "cleanup-end");
+    try {
+      const ended = await end();
+      expect(await cleanup).toEqual([]);
+      expect(await ended.json()).toMatchObject({
+        accepted: 0,
+        failed: 1,
+        updateTokenPending: true,
+      });
+    } finally {
+      hook.mockRestore();
+    }
+    const registered = await app.request("/api/devices/live-activity/update-token", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        deviceId: "hook_activity_device",
+        activityId,
+        nativeActivityId: "native-webhook-end",
+        updateToken: "bc".repeat(32),
+        environment: "sandbox",
+        schemaVersion: 1,
+      }),
+    });
+    expect(await registered.json()).toMatchObject({ replayedTerminal: true });
+    expect(await (await end()).json()).toMatchObject({ accepted: 1, failed: 0, idempotent: true });
+    expect(apnsCalls).toHaveLength(2);
+  });
+
   it("is idempotent and enforces one active activity per device", async () => {
     const first = await start(TOKEN, "deploy-start");
     const firstBody = (await first.json()) as { activityId: string };

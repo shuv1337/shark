@@ -37,6 +37,7 @@ vi.mock("./api", () => ({
   },
 }));
 
+import { api } from "./api";
 import {
   nativeActivityId,
   startLiveActivityTokenSync,
@@ -92,6 +93,12 @@ describe("Live Activity token sync", () => {
     ]);
   });
 
+  it("skips unidentifiable uploads even for a single instance", async () => {
+    state.instances = [instance(undefined, "ac".repeat(32))];
+    await syncLiveActivityTokens("dev_1");
+    expect(state.uploads).toEqual([]);
+  });
+
   it("fails closed instead of guessing among multiple instances", async () => {
     const unavailable = instance(undefined, "cc".repeat(32));
     state.instances = [unavailable, instance("native-known", "dd".repeat(32))];
@@ -100,6 +107,41 @@ describe("Live Activity token sync", () => {
       expect.objectContaining({ nativeActivityId: "native-known", updateToken: "dd".repeat(32) }),
     ]);
     expect(nativeActivityId(unavailable as never)).toBeNull();
+  });
+
+  it("retries the same native ID on foreground after a refused session upload", async () => {
+    const upload = vi
+      .spyOn(api, "registerLiveActivityUpdateToken")
+      .mockRejectedValueOnce(new Error("Delivery not registered yet"));
+    const updateToken = "cd".repeat(32);
+    const observe = () =>
+      new Promise<void>((resolve) => {
+        state.instances = [
+          {
+            ...instance("native-retry", updateToken, true),
+            addPushTokenListener: () => {
+              resolve();
+              return { remove: vi.fn() };
+            },
+          },
+        ];
+      });
+    const initial = observe();
+    const stop = startLiveActivityTokenSync();
+    try {
+      await initial;
+      const foreground = observe();
+      state.appStateListener?.("active");
+      await foreground;
+      expect(upload).toHaveBeenCalledTimes(2);
+      expect(upload.mock.calls[1]).toEqual(upload.mock.calls[0]);
+      expect(state.uploads).toEqual([
+        expect.objectContaining({ nativeActivityId: "native-retry", updateToken }),
+      ]);
+    } finally {
+      stop();
+      upload.mockRestore();
+    }
   });
 
   it("resyncs remote starts on foreground and removes the AppState listener", async () => {

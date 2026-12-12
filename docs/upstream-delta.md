@@ -384,8 +384,12 @@ Deferred on purpose:
   keeps its outcome on a cleanup-released delivery, a replacement end marker carries no earlier
   outcome, post-dispatch activity writes re-read the activity instead of reviving or overwriting
   it, a rejected token is cleared only while it is still the stored credential, and a late end
-  replay only resends an end attempted on that delivery. Update-token registration routing is
-  unchanged; its race fixes are tracked in [#175](https://github.com/shuv1337/shark/issues/175).
+  replay only resends an end attempted on that delivery.
+  [#175](https://github.com/shuv1337/shark/issues/175) adds device-scoped native ID checks,
+  rejects expired registrations and removes the foreground fallback that guessed an unbound
+  delivery. A signed registration can bind its own delivery. A session upload must name the
+  server activity or match a unique pin. Explicit ends capture their live deliveries at admission
+  and count the latest attempt per delivery, including replays.
 - `7f48a0b` — ops alerts and agent feedback, selectively ported (S3):
   - `lib/ops.ts` posts to the optional `OPS_WEBHOOK_URL` (https only; unset, empty, or under
     tests it sends nothing). Unlike upstream's bare `fetch`, it goes through the pinned

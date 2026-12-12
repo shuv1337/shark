@@ -153,6 +153,20 @@ test notification. Rollback stays a manual operator step; the schema-compatible 
 on 2026-10-10 (`docs/verification.md`), and a rollback that needs the database restore has not
 been.
 
+### Live Activity token registration and rollback
+
+At server startup a single SQLite update clears the native ID, encrypted update token and
+token timestamp on **every** delivery that shares a native ID with another delivery on the
+same device. The server cannot tell which binding was correct. Unique bindings, other devices,
+delivery outcomes and attempt history stay intact. This repair is safe to repeat and makes
+no schema change. Rolling back the image leaves the cleared credentials unset.
+
+After repair, a server-started activity needs a fresh signed registration from its own iOS
+registrar. Foreground session uploads with only a native ID can rotate an existing binding.
+They receive 404 for an unknown or ambiguous ID. The current iOS registrar makes five attempts
+and runs again on a cold launch for activities still present. Returning to the foreground
+alone cannot recover an unbound activity after those attempts fail.
+
 ## Manual checks
 
 SHark has no proactive monitoring beyond the optional ops webhook below. Check these manually

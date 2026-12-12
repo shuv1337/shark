@@ -33,17 +33,16 @@ async function deviceId(known?: string): Promise<string | null> {
 
 async function uploadUpdateToken(
   updateToken: string,
-  knownDeviceId?: string,
-  nativeActivityId?: string,
+  knownDeviceId: string,
+  nativeActivityId: string,
 ): Promise<void> {
-  const id = await deviceId(knownDeviceId);
-  if (!id) return;
+  if (!nativeActivityId) return;
   const tokenEnvironment = await environment();
   await api
     .registerLiveActivityUpdateToken({
-      deviceId: id,
+      deviceId: knownDeviceId,
       updateToken,
-      ...(nativeActivityId ? { nativeActivityId } : {}),
+      nativeActivityId,
       environment: tokenEnvironment,
       schemaVersion: LIVE_ACTIVITY_SCHEMA_VERSION,
     })
@@ -71,15 +70,11 @@ export function nativeActivityId(instance: LiveActivity): string | null {
   return typeof id === "string" && id.length > 0 ? id : null;
 }
 
-async function observeInstance(
-  instance: LiveActivity,
-  knownDeviceId: string,
-  allowUnassociatedUpload: boolean,
-): Promise<void> {
+async function observeInstance(instance: LiveActivity, knownDeviceId: string): Promise<void> {
   const activityId = nativeActivityId(instance);
-  const token = await instance.getPushToken().catch(() => null);
-  if (token && (activityId || allowUnassociatedUpload)) {
-    await uploadUpdateToken(token, knownDeviceId, activityId ?? undefined);
+  if (activityId) {
+    const token = await instance.getPushToken().catch(() => null);
+    if (token) await uploadUpdateToken(token, knownDeviceId, activityId);
   }
   instanceSubscriptions.push(
     instance.addPushTokenListener((event) => {
@@ -127,10 +122,7 @@ export async function syncLiveActivityTokens(knownDeviceId?: string): Promise<vo
   } catch {
     return;
   }
-  const allowUnassociatedUpload = instances.length === 1;
-  await Promise.all(
-    instances.map((instance) => observeInstance(instance, id, allowUnassociatedUpload)),
-  );
+  await Promise.all(instances.map((instance) => observeInstance(instance, id)));
 }
 
 export function startLiveActivityTokenSync(): () => void {

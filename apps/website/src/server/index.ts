@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { serve } from "@hono/node-server";
 import { app } from "./app";
 import { sqlite } from "./db";
-import { runMigrations } from "./db/migrate";
+import { clearDuplicateLiveActivityPins, runMigrations } from "./db/migrate";
 import { assertRuntimeEnv, env } from "./env";
 import { pruneAnalytics } from "./lib/analytics";
 import { startBoardSweeper } from "./lib/board";
@@ -15,6 +15,7 @@ import { mountPrivateStaticRoutes } from "./static";
 
 assertRuntimeEnv();
 runMigrations();
+clearDuplicateLiveActivityPins();
 // Bounds the analytics log at startup; long-running processes prune opportunistically.
 pruneAnalytics();
 startInteractionCallbackWorker();
