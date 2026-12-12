@@ -298,6 +298,9 @@ agent cleanup. Give the end request its own stable `--idempotency-key` so cleanu
 A separate `notify` call is an independent inbox item; it does not correlate with or end a Live
 Activity, even when the title and requester match.
 
+An `activity start` retry exits `8` (HTTP 202) while the original start is still processing.
+The counts are provisional. Retry the same payload with the same `--idempotency-key`.
+
 `activity start` does not return an update token, and none can be passed on update or end. iOS
 creates it after start and the app registers it with the server. An update or end before that
 registration stores the requested state and exits `0`. The response sets `updateTokenPending` to
@@ -307,8 +310,8 @@ The write still advances `.activity.sequence`, so a later update uses that seque
 `updateTokenPending`. A stored update is not pushed later by itself; the next update or end that
 has a token sends the stored props. A stored end is replayed when the token arrives. Leave the
 existing activity in place. Do not start a replacement to clear `MissingUpdateToken`. Exit `7`
-remains when `accepted` is `0` and `updateTokenPending` is absent, including `activity start` with
-no delivery and a real APNs rejection. Once APNs rejects a registered update token (for example
+applies to settled results when `accepted` is `0` and `updateTokenPending` is absent, including
+`activity start` with no delivery and a real APNs rejection. Once APNs rejects a registered update token (for example
 `Unregistered` after the activity is dismissed on the phone), later updates and ends keep reporting
 that reason and, when no other device accepts, exit `7` until the phone registers a new token.
 When every delivery is already `failed` and has no update token, agent and webhook update and end
@@ -603,6 +606,7 @@ lost, reveal or rotate it in the SHark dashboard rather than trying to recover i
 | `5` | Denied or no |
 | `6` | Network error |
 | `7` | No device accepted the push |
+| `8` | Live Activity start still processing |
 
 When reporting completion, describe what was configured and where. Do not include tokens, webhook
 URLs, or secret values.

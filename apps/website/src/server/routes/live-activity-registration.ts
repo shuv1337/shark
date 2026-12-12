@@ -10,7 +10,11 @@ import { liveActivity, liveActivityDelivery, user } from "../db/schema";
 import { isEmailAllowed } from "../lib/admission";
 import { verifyLiveActivityRegistrationToken } from "../lib/live-activity-registration";
 import { encryptLiveActivityToken } from "../lib/token";
-import { registrableLiveActivityDelivery, replayLateTerminalDelivery } from "./activities";
+import {
+  reconcileRegisteredStart,
+  registrableLiveActivityDelivery,
+  replayLateTerminalDelivery,
+} from "./activities";
 
 type Registration =
   | { kind: "signed"; input: LiveActivityBackgroundTokenInput }
@@ -42,6 +46,7 @@ export function registerDeliveryToken(tx: Executor, registration: Registration) 
   const candidate = tx
     .select({
       deliveryId: liveActivityDelivery.id,
+      deliveryStatus: liveActivityDelivery.status,
       deviceId: liveActivityDelivery.deviceId,
       nativeActivityId: liveActivityDelivery.nativeActivityId,
       activityId: liveActivity.id,
@@ -104,6 +109,9 @@ export function registerDeliveryToken(tx: Executor, registration: Registration) 
     })
     .where(eq(liveActivityDelivery.id, candidate.deliveryId))
     .run();
+  if (replayTerminal || candidate.deliveryStatus === "pending") {
+    reconcileRegisteredStart(tx, now, candidate.activityId, candidate.deliveryId);
+  }
   return {
     activityId: candidate.activityId,
     deliveryId: candidate.deliveryId,

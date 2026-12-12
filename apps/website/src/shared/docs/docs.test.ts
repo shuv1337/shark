@@ -113,6 +113,15 @@ describe("docsMarkdown", () => {
     expect(markdown).toContain("| Limit | Self-hosted |");
   });
 
+  it("documents provisional and settled webhook start retries", () => {
+    const start = markdown.split("### Start an activity")[1]?.split("\n### ")[0];
+    expect(start).toContain("POST /hooks/:token/live-activities");
+    expect(start).toMatch(/202.*processing/i);
+    expect(start).toMatch(/provisional/i);
+    expect(start).toMatch(/same payload.*same `Idempotency-Key`/i);
+    expect(start).toMatch(/200.*settled|settled.*200/i);
+  });
+
   it("keeps table cells on one line", () => {
     for (const line of markdown.split("\n")) {
       if (!line.startsWith("|")) continue;

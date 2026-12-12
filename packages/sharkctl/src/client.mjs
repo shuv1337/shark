@@ -92,6 +92,10 @@ export async function loadFileConfig(path, env = process.env) {
 }
 
 export async function request(config, path, init = {}) {
+  return (await requestWithStatus(config, path, init)).body;
+}
+
+export async function requestWithStatus(config, path, init = {}) {
   let response;
   try {
     response = await fetch(`${String(config.apiUrl).replace(/\/$/, "")}${path}`, {
@@ -114,7 +118,7 @@ export async function request(config, path, init = {}) {
     return { error: `Request failed (${response.status})` };
   });
   if (!response.ok) throw new RequestError(requestErrorMessage(body), response.status, body);
-  return body;
+  return { status: response.status, body };
 }
 
 export async function publicRequest(apiUrl, path, init = {}) {

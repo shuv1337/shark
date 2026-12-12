@@ -280,6 +280,11 @@ silently end whatever occupies the device and take the slot (the response report
 `replaced`). A `--key` becomes reusable once its activity ends, so `activity start --key deploy
 --replace` works as a fixed-key restart. `activity get` shows whether an activity is still live.
 
+If a retry of `activity start` exits `8` (HTTP 202), the original request is still processing.
+Both `accepted` and `failed` are provisional, even when both are zero. Retry the same payload
+with the same `--idempotency-key` to get the settled result without sending another start.
+A settled start exits `0` if any device accepted the push and `7` otherwise.
+
 `activity start` does not return an update token, and update/end have no token flag. The phone
 creates the token after start and registers it with the server. An update or end before that
 registration returns `accepted: 0`, `failed: 1`, `message: "MissingUpdateToken"`, and
@@ -372,7 +377,8 @@ accepted on the command line or printed to stdout. All successful command output
 object; diagnostics use stderr.
 
 Exit codes: `0` success/approved/yes/replied, `1` API error, `2` usage error, `3` authentication or
-scope error, `4` timeout/canceled/expired, `5` denied/no, `6` network error, `7` no push accepted.
+scope error, `4` timeout/canceled/expired, `5` denied/no, `6` network error, `7` no push accepted,
+`8` Live Activity start still processing.
 
 ## Project inbox and account commands
 
