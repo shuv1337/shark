@@ -2,6 +2,10 @@ packages:
   - apps/*
   - packages/*
 
+# A script invocation must not reinstall or purge an existing node_modules
+# (pnpm 11 defaults to install and aborts the purge without a TTY).
+verifyDepsBeforeRun: warn
+
 allowBuilds:
   better-sqlite3: true
   esbuild: true

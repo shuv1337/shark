@@ -21,7 +21,7 @@ function terminalLiveActivityStatus(body) {
 }
 
 function requestErrorMessage(body) {
-  const message = body.error ?? "Request failed";
+  const message = body?.error ?? "Request failed";
   const status = terminalLiveActivityStatus(body);
   return status ? `${message} (${status})` : message;
 }
@@ -105,9 +105,14 @@ export async function request(config, path, init = {}) {
   } catch (error) {
     throw new RequestError(error instanceof Error ? error.message : "Network request failed", 0);
   }
-  const body = await response
-    .json()
-    .catch(() => ({ error: `Request failed (${response.status})` }));
+  const body = await response.json().catch((error) => {
+    // fetch can resolve after headers and still lose the connection mid-body.
+    // Preserve non-2xx status codes even if their diagnostic body is unreadable.
+    if (response.ok && (error instanceof TypeError || init.signal?.aborted)) {
+      throw new RequestError("Network request failed", 0);
+    }
+    return { error: `Request failed (${response.status})` };
+  });
   if (!response.ok) throw new RequestError(requestErrorMessage(body), response.status, body);
   return body;
 }

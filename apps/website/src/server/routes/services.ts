@@ -12,6 +12,7 @@ import { Hono } from "hono";
 import { db } from "../db";
 import { service } from "../db/schema";
 import { env } from "../env";
+import { errorClass } from "../lib/error-class";
 import { newId } from "../lib/id";
 import { syncInboxForUser } from "../lib/inbox";
 import {
@@ -34,7 +35,7 @@ export function serviceToDto(row: typeof service.$inferSelect): ServiceDto {
     try {
       webhookUrl = webhookUrlFor(decryptWebhookToken(row.tokenCiphertext));
     } catch (error) {
-      console.error(`[services] Could not decrypt token for ${row.id}`, error);
+      console.error("[services] Could not decrypt token", errorClass(error));
     }
   }
   return {

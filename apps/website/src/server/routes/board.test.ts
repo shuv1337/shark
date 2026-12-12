@@ -830,6 +830,18 @@ describe("work re-posts", () => {
     return ((await response.json()) as { work: Work }).work;
   };
 
+  it("requires a title at creation and preserves the latest title on an owner's heartbeat", async () => {
+    const key = "fm:retitle";
+    const heartbeat = { key, state: "review" };
+    const request = { method: "PUT", body: JSON.stringify(heartbeat) };
+    expect((await agent("/work", FM, request)).status).toBe(422);
+    expect((await agent(`/work/${key}`, FM)).status).toBe(404);
+    await put({ key, title: "Original", state: "queued" });
+    await put({ key, title: "Renamed", state: "in_flight" });
+    expect((await agent("/work", BRO, request)).status).toBe(409);
+    expect(await put(heartbeat)).toMatchObject({ title: "Renamed", state: "review" });
+  });
+
   it("keeps omitted fields on a heartbeat and clears only what is sent as null or []", async () => {
     const { body: asked } = await createAsk({ key: "fm:keep:ask" });
     const base = { key: "fm:keep", title: "Keep fields" };

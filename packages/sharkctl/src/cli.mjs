@@ -224,7 +224,9 @@ export function parseArgs(argv) {
       positionals.push(argument);
       continue;
     }
-    const [rawName, inline] = argument.slice(2).split("=", 2);
+    const equals = argument.indexOf("=");
+    const rawName = equals < 0 ? argument.slice(2) : argument.slice(2, equals);
+    const inline = equals < 0 ? undefined : argument.slice(equals + 1);
     if (valueFlags.has(rawName)) {
       const value = inline ?? argv[++index];
       if (!value || value.startsWith("--")) throw new UsageError(`--${rawName} requires a value`);
@@ -491,17 +493,38 @@ function interactionExitCode(interaction) {
 const POLL_TIMEOUT_SECONDS = 20;
 
 async function waitForInteraction(config, id, timeoutSeconds, runtime) {
-  const now = runtime?.now ?? (() => Date.now());
+  const { now, sleep } = runtime;
   const deadline = now() + timeoutSeconds * 1000;
+  let backoff = 250;
   let body;
   while (true) {
-    const remaining = Math.max(0, (deadline - now()) / 1000);
-    body = await request(
-      config,
-      `/api/agent/interactions/${encodeURIComponent(id)}/wait?timeout=${Math.min(25, Math.round(remaining * 10) / 10)}`,
-    );
+    const remaining = Math.max(0, deadline - now());
+    const timeout = Math.min(25, Math.round(remaining / 100) / 10);
+    try {
+      // Allow the last long poll to return its pending body, including --timeout 0.
+      body = await request(
+        config,
+        `/api/agent/interactions/${encodeURIComponent(id)}/wait?timeout=${timeout}`,
+        { signal: AbortSignal.timeout(timeout * 1000 + 1000) },
+      );
+    } catch (error) {
+      if (!(error instanceof RequestError)) throw error;
+      const transient = error.status === 0 || (error.status >= 500 && error.status < 600);
+      if (!transient) throw error;
+      const delay = Math.min(backoff, deadline - now());
+      if (delay > 0) await sleep(delay);
+      if (now() >= deadline) {
+        // Without a successful read there is no interaction to return. Keep
+        // the existing network/API failure instead of inventing a pending one.
+        if (!body) throw error;
+        return { ...body, timedOut: true };
+      }
+      backoff = Math.min(4000, backoff * 2);
+      continue;
+    }
     if (TERMINAL.has(body.interaction.status)) return body;
     if (now() >= deadline) return { ...body, timedOut: true };
+    backoff = 250;
   }
 }
 

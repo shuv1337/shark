@@ -411,3 +411,59 @@ test("a board 403 names the scope the route requires", async () => {
     restore();
   }
 });
+
+test("board ask sends inline text, rejects conflicting sources, and screens it locally", async () => {
+  const { calls, restore } = mockFetch(() => Response.json({ ask: { status: "open" } }));
+  const ask = ["board", "ask", "--key", "fm:x", "--title", "Review?"];
+  try {
+    await execute([...ask, "--body", "Inline text", "--stdin"], env, {
+      stdin: [JSON.stringify({ body: "From stdin" })],
+    });
+    assert.equal(calls[0].body.body, "Inline text");
+    await execute([...ask, "--body=Result a=b"], env);
+    assert.equal(calls[1].body.body, "Result a=b");
+    await assert.rejects(
+      execute([...ask, "--body", "Text", "--body-file", "missing"], env),
+      /either --body or --body-file/,
+    );
+    await assert.rejects(execute([...ask, "--body", `hark_${"x".repeat(43)}`], env), /Refusing/);
+    assert.equal(calls.length, 2);
+  } finally {
+    restore();
+  }
+});
+
+test("board work omits title on a heartbeat and screens the full status before truncating", async () => {
+  const { calls, restore } = mockFetch(() =>
+    Response.json({ work: { title: "Stored" }, created: false }),
+  );
+  const work = ["board", "work", "--key", "fm:x", "--state", "review"];
+  const warnings = [];
+  const runtime = { stderr: (message) => warnings.push(message) };
+  try {
+    const result = await execute([...work, "--status", "x".repeat(60)], env, runtime);
+    assert.deepEqual(result, { exitCode: 0, body: { work: { title: "Stored" }, created: false } });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].method, "PUT");
+    assert.deepEqual(calls[0].body, { key: "fm:x", state: "review", statusLabel: "x".repeat(60) });
+    assert.equal(warnings.length, 0);
+    await execute([...work, "--status", `${"x".repeat(59)}🚀`], env, runtime);
+    assert.equal(calls[1].body.statusLabel, "x".repeat(59));
+    await execute(["board", "done", "--key", "fm:x", "--stdin"], env, {
+      ...runtime,
+      stdin: [JSON.stringify({ statusLabel: "x".repeat(61) })],
+    });
+    assert.equal(calls[2].body.statusLabel, "x".repeat(60));
+    assert.equal(warnings.length, 2);
+    await execute([...work, "--stdin"], env, { stdin: ['{"statusLabel":null}'] });
+    assert.equal(calls[3].body.statusLabel, null);
+    await assert.rejects(
+      execute([...work, "--status", `${"a".repeat(55)} hark_${"s".repeat(43)}`], env, runtime),
+      /Refusing/,
+    );
+    assert.equal(calls.length, 4);
+    await assert.rejects(execute(["board", "work", "--key", "k"], env), /--state/);
+  } finally {
+    restore();
+  }
+});

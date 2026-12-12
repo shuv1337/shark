@@ -12,92 +12,83 @@ export const KNOWN_MIGRATION_CREATED_AT = [
   1796507672171,
 ] as const;
 
-export const REQUIRED_TABLES = [
-  "user",
-  "session",
-  "account",
-  "service",
-  "device",
-  "web_push_subscription",
-  "macos_device",
-  "event",
-  "api_token",
-  "interaction",
-  "message_draft",
-  "live_activity",
-  "live_activity_delivery",
-  "inbox_item",
-  "inbox_item_event",
-  "app",
-  "app_signing_key",
-  "app_pass_use",
-  "board_ask",
-  "board_ask_event",
-  "board_work_item",
-  "board_note",
-  "project",
-  "team",
-  "team_member",
-  "team_invite",
-  "app_member_state",
-  "oncall_group",
-  "oncall_override",
-  "oncall_page",
-  "oncall_page_recipient",
-  "oauth_client",
-  "oauth_access_token",
-  "oauth_refresh_token",
-  "oauth_consent",
-  "agent_notification_retry",
-  "feedback",
-] as const;
+// Keys are zero-based Drizzle journal indices. Each group becomes required
+// as soon as that migration has run. Rebuilt tables keep their original index.
+const tablesAdded: Record<number, string[]> = {
+  0: ["account", "device", "event", "service", "session", "user", "verification"],
+  4: ["api_token", "interaction"],
+  5: ["device_authorization_request"],
+  6: [
+    "live_activity",
+    "live_activity_delivery",
+    "live_activity_delivery_attempt",
+    "live_activity_operation",
+  ],
+  9: ["analytics_daily", "analytics_event", "analytics_user_day"],
+  13: ["agent_notification"],
+  14: ["apple_native_grant"],
+  16: ["inbox_item", "inbox_item_event"],
+  18: ["web_push_subscription"],
+  19: ["macos_device"],
+  20: ["app", "app_signing_key"],
+  21: ["board_ask", "board_ask_event", "board_note", "board_work_item"],
+  22: ["app_pass_use"],
+  23: ["project"],
+  24: [
+    "app_member_state",
+    "oncall_group",
+    "oncall_override",
+    "oncall_page",
+    "oncall_page_recipient",
+    "team",
+    "team_invite",
+    "team_member",
+  ],
+  25: ["oauth_access_token", "oauth_client", "oauth_consent", "oauth_refresh_token"],
+  26: ["agent_notification_retry"],
+  30: ["message_draft"],
+  31: ["feedback"],
+};
 
-/**
- * Returns a private operator-facing failure reason, or null when the database
- * matches the exact schema contract expected by this build.
- */
-export function databaseContractIssue(database: Database.Database): string | null {
-  const probe = database.prepare("select 1 as ok").get() as { ok?: number } | undefined;
-  if (probe?.ok !== 1) return "Database probe failed.";
+function requiredTables(count: number) {
+  return Object.entries(tablesAdded).flatMap(([index, names]) =>
+    Number(index) < count ? names : [],
+  );
+}
 
-  const migrations = database
-    .prepare('select count(*) as count, max(created_at) as latest from "__drizzle_migrations"')
-    .get() as { count: number; latest: number | null };
+export const REQUIRED_TABLES = requiredTables(EXPECTED_MIGRATION_COUNT);
+
+function contractIssue(database: Database.Database, allowOlder: boolean): string | null {
+  // Check insertion order, never sort by the timestamps we are validating.
+  const history = database
+    .prepare('select created_at from "__drizzle_migrations" order by rowid limit ?')
+    .pluck()
+    .all(EXPECTED_MIGRATION_COUNT + 1);
   if (
-    migrations.count !== EXPECTED_MIGRATION_COUNT ||
-    migrations.latest !== EXPECTED_MIGRATION_CREATED_AT
+    history.length === 0 ||
+    (!allowOlder && history.length !== EXPECTED_MIGRATION_COUNT) ||
+    history.some((when, index) => when !== KNOWN_MIGRATION_CREATED_AT[index])
   ) {
     return "Database has an unexpected migration version.";
   }
 
-  const placeholders = REQUIRED_TABLES.map(() => "?").join(",");
-  const tables = database
+  const required = allowOlder ? requiredTables(history.length) : REQUIRED_TABLES;
+  const placeholders = required.map(() => "?").join(",");
+  const count = database
     .prepare(
-      `select count(*) as count from sqlite_master where type = 'table' and name in (${placeholders})`,
+      `select count(*) from sqlite_master where type = 'table' and name in (${placeholders})`,
     )
-    .get(...REQUIRED_TABLES) as { count: number };
-  if (tables.count !== REQUIRED_TABLES.length) return "Database is missing required tables.";
-
-  return null;
+    .pluck()
+    .get(...required);
+  return count === required.length ? null : "Database is missing required tables.";
 }
 
-/**
- * Validates a database before backing it up during a deployment. The database
- * may legitimately be behind the image performing the backup because migrations
- * run only after the backup is safely captured. Only an exact, known prefix of
- * this build's migration history is accepted.
- */
+/** Readiness requires the current schema. */
+export function databaseContractIssue(database: Database.Database): string | null {
+  return contractIssue(database, false);
+}
+
+/** The incoming image takes the checkpoint before applying its migrations. */
 export function databaseBackupContractIssue(database: Database.Database): string | null {
-  const probe = database.prepare("select 1 as ok").get() as { ok?: number } | undefined;
-  if (probe?.ok !== 1) return "Database probe failed.";
-
-  const migrations = database
-    .prepare('select count(*) as count, max(created_at) as latest from "__drizzle_migrations"')
-    .get() as { count: number; latest: number | null };
-  const expectedLatest = KNOWN_MIGRATION_CREATED_AT[migrations.count - 1];
-  if (expectedLatest === undefined || migrations.latest !== expectedLatest) {
-    return "Database has an unexpected migration version.";
-  }
-
-  return null;
+  return contractIssue(database, true);
 }

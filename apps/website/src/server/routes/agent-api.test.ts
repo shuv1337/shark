@@ -728,6 +728,7 @@ describe("server error alerts", () => {
       const alert = JSON.parse(options.body) as Record<string, string>;
       expect(alert.body).toContain("GET /api/agent/billing 500\nError");
       expect(options.body).not.toContain("hark_secret_material");
+      expect(logged.mock.calls).toEqual([["[http] Request failed", "Error"]]);
     } finally {
       billingState.fail = false;
       logged.mockRestore();

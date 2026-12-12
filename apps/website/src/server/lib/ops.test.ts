@@ -147,6 +147,7 @@ describe("ops alerts", () => {
     expect(serialized).not.toContain("whk_secretvalue123");
     expect(serialized).not.toContain(secret);
     expect(serialized).not.toContain("query failed");
+    expect(serialized).not.toContain("Details are in");
     expect(redactedRequestPath("/conversation/v1/opaque-reference-value")).toBe(
       "/conversation/v1/:reference",
     );

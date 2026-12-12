@@ -1,6 +1,7 @@
 import { lt, sql } from "drizzle-orm";
 import { db } from "../db";
 import { analyticsDaily, analyticsEvent, analyticsUserDay } from "../db/schema";
+import { errorClass } from "./error-class";
 import { newId } from "./id";
 
 /**
@@ -77,7 +78,7 @@ function warn(error: unknown): void {
   const now = Date.now();
   if (now - lastLoggedAt < LOG_THROTTLE_MS) return;
   lastLoggedAt = now;
-  console.warn("[analytics] Skipped a usage write", error);
+  console.warn("[analytics] Skipped a usage write", errorClass(error));
 }
 
 /** UTC `YYYY-MM-DD`, the key used by every rollup and daily-active row. */

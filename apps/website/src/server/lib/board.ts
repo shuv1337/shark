@@ -43,6 +43,7 @@ import { apiToken, boardAsk, boardAskEvent, boardNote, boardWorkItem } from "../
 import { deliverBoardCallbacks } from "./board-callbacks";
 import { sendBoardAskPush, sweepBoardPushRetries } from "./board-push";
 import { boardVersion, notifyBoardChanged } from "./board-stream";
+import { errorClass } from "./error-class";
 import { newId } from "./id";
 import { encryptCallbackToken } from "./token";
 
@@ -958,6 +959,8 @@ export async function upsertWork(
       ) {
         return { ok: false, status: 409, error: "Another agent owns this work key" };
       }
+      const title = input.title ?? existing?.title;
+      if (!title) return { ok: false, status: 422, error: "A new work item needs a title" };
       let waitingAskId: string | null;
       if (input.waitingAskKey) {
         const asks = tx
@@ -997,7 +1000,7 @@ export async function upsertWork(
         requesterTokenId: token.id,
         agentLabel: token.name,
         agentDisplay: kept(input.agentDisplay, existing?.agentDisplay),
-        title: input.title,
+        title,
         state: input.state,
         statusLabel: kept(input.statusLabel, existing?.statusLabel),
         detail: kept(input.detail, existing?.detail),
@@ -1232,7 +1235,7 @@ export function startBoardSweeper(): () => void {
     try {
       sweepBoardPushRetries();
     } catch (error) {
-      console.error("[board] Retry sweep failed", error);
+      console.error("[board] Retry sweep failed", errorClass(error));
     }
   };
   sweep();

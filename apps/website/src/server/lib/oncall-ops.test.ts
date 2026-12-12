@@ -54,6 +54,10 @@ describe("on-call worker ops reports", () => {
       retry,
     );
     await oncall.processDueEscalations(new Date());
+    expect(vi.mocked(console.error).mock.calls).toEqual([
+      ["[oncall] Escalation failed", "Error"],
+      ["[oncall] Page retry failed", "Error"],
+    ]);
     expect(reported).toEqual([
       ["On-call escalation", escalation],
       ["On-call page retry", retry],
@@ -73,6 +77,7 @@ describe("on-call worker ops reports", () => {
     fail(failure);
     await Promise.all([first, second]);
     expect(reported).toEqual([["On-call worker", failure]]);
+    expect(vi.mocked(console.error).mock.calls).toEqual([["[oncall] Worker tick failed", "Error"]]);
 
     // The in-flight guard clears, so the next tick runs again: it queries due escalations,
     // escalates the one it finds, and goes on to the undelivered-page retry pass.

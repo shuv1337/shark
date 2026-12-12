@@ -1,5 +1,6 @@
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
+import { KNOWN_MIGRATION_CREATED_AT, REQUIRED_TABLES } from "../db/contract";
 
 process.env.DATABASE_URL = ":memory:";
 
@@ -18,47 +19,7 @@ function makeDatabase(options?: { migrationCount?: number; latest?: number }) {
       hash text not null,
       created_at numeric
     );
-    ${[
-      "user",
-      "session",
-      "account",
-      "service",
-      "device",
-      "web_push_subscription",
-      "macos_device",
-      "event",
-      "api_token",
-      "interaction",
-      "message_draft",
-      "live_activity",
-      "live_activity_delivery",
-      "inbox_item",
-      "inbox_item_event",
-      "app",
-      "app_signing_key",
-      "app_pass_use",
-      "board_ask",
-      "board_ask_event",
-      "board_work_item",
-      "board_note",
-      "project",
-      "team",
-      "team_member",
-      "team_invite",
-      "app_member_state",
-      "oncall_group",
-      "oncall_override",
-      "oncall_page",
-      "oncall_page_recipient",
-      "oauth_client",
-      "oauth_access_token",
-      "oauth_refresh_token",
-      "oauth_consent",
-      "agent_notification_retry",
-      "feedback",
-    ]
-      .map((name) => `create table "${name}" (id text primary key);`)
-      .join("\n")}
+    ${REQUIRED_TABLES.map((name) => `create table "${name}" (id text primary key);`).join("\n")}
   `);
   const count = options?.migrationCount ?? EXPECTED_MIGRATION_COUNT;
   const insert = database.prepare(
@@ -66,7 +27,7 @@ function makeDatabase(options?: { migrationCount?: number; latest?: number }) {
   );
   for (let index = 0; index < count; index += 1) {
     const latest = options?.latest ?? EXPECTED_MIGRATION_CREATED_AT;
-    insert.run(`hash-${index}`, index === count - 1 ? latest : index);
+    insert.run(`hash-${index}`, index === count - 1 ? latest : KNOWN_MIGRATION_CREATED_AT[index]);
   }
   return database;
 }

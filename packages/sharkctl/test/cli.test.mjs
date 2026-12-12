@@ -2281,3 +2281,111 @@ test("feedback sends a report to the SHark operator", async () => {
     },
   );
 });
+
+function waitClock() {
+  let time = 0;
+  const delays = [];
+  return {
+    delays,
+    now: () => time,
+    sleep: async (ms) => {
+      delays.push(ms);
+      time += ms;
+    },
+  };
+}
+
+const waitEnv = { HARK_TOKEN: "hark_test", HARK_API_URL: "https://example.test" };
+
+test("interaction wait backs off on network and 5xx failures, then resets after a good poll", async (t) => {
+  const clock = waitClock();
+  const urls = [];
+  const interaction = { id: "int_x", status: "denied" };
+  t.mock.method(globalThis, "fetch", async (url) => {
+    urls.push(String(url));
+    switch (urls.length) {
+      case 1:
+        throw new TypeError("connection reset");
+      case 2:
+        return new Response("bad gateway", { status: 502 });
+      case 3:
+        return Response.json({ interaction: { id: "int_x", status: "pending" }, timedOut: true });
+      case 4:
+        return Response.json({ error: "busy" }, { status: 503 });
+      default:
+        return Response.json({ interaction, timedOut: false });
+    }
+  });
+  const result = await execute(
+    ["interaction", "wait", "int_x", "--timeout", "10s"],
+    waitEnv,
+    clock,
+  );
+  assert.deepEqual(clock.delays, [250, 500, 250]);
+  assert.match(urls.at(-1), /\/int_x\/wait\?timeout=9$/);
+  assert.deepEqual(result, { exitCode: 5, body: { interaction, timedOut: false } });
+});
+
+test("interaction wait stops at the original deadline and preserves the last pending body", async (t) => {
+  const clock = waitClock();
+  const interaction = { id: "int_x", status: "pending" };
+  const fetch = t.mock.method(globalThis, "fetch", async () => {
+    if (fetch.mock.callCount() === 0) return Response.json({ interaction });
+    throw new TypeError("network unavailable");
+  });
+  const result = await execute(["interaction", "wait", "int_x", "--timeout", "1s"], waitEnv, clock);
+  assert.deepEqual(result, { exitCode: 4, body: { interaction, timedOut: true } });
+  assert.deepEqual(clock.delays, [250, 500, 250]);
+  assert.equal(fetch.mock.callCount(), 4);
+});
+
+test("interaction wait preserves failures without a successful read and never retries 4xx", async (t) => {
+  for (const status of [0, 503, 401, 403, 404, 429]) {
+    const clock = waitClock();
+    const fetch = t.mock.method(globalThis, "fetch", async () => {
+      if (!status) throw new TypeError("network unavailable");
+      return Response.json({ error: "failed" }, { status });
+    });
+    await assert.rejects(
+      execute(["interaction", "wait", "int_x", "--timeout", "15s"], waitEnv, clock),
+      (error) => error instanceof RequestError && error.status === status,
+    );
+    assert.deepEqual(
+      clock.delays,
+      status === 0 || status === 503 ? [250, 500, 1000, 2000, 4000, 4000, 3250] : [],
+    );
+    assert.equal(fetch.mock.callCount(), clock.delays.length || 1);
+    fetch.mock.restore();
+  }
+});
+
+test("notify ask retries only the wait GET when a response stream breaks", async (t) => {
+  const clock = waitClock();
+  const methods = [];
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    methods.push(init.method ?? "GET");
+    if (methods.length === 1)
+      return Response.json({ accepted: 1, interaction: { id: "int_x", status: "pending" } });
+    if (methods.length === 2)
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.error(new TypeError("connection reset"));
+          },
+        }),
+      );
+    if (methods.length === 3) return Response.json(null, { status: 503 });
+    return Response.json({ interaction: { id: "int_x", status: "approved" } });
+  });
+  const result = await execute(
+    ["notify", "ask", "Proceed?", "--approval", "--wait"],
+    waitEnv,
+    clock,
+  );
+  assert.deepEqual(methods, ["POST", "GET", "GET", "GET"]);
+  assert.deepEqual(clock.delays, [250, 500]);
+  assert.deepEqual(result, {
+    exitCode: 0,
+    body: { accepted: 1, interaction: { id: "int_x", status: "approved" }, timedOut: false },
+  });
+});

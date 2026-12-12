@@ -8,12 +8,12 @@ import { auth, TOKEN_RESPONSE_HEADERS, tokenErrorResponse } from "./auth";
 import { env } from "./env";
 import { accessLog, redactedRequestPath } from "./lib/access-log";
 import { trustedClientIp, withTrustedClientIp } from "./lib/client-ip";
+import { errorClass } from "./lib/error-class";
 import { OAUTH_TOKEN_ENDPOINT_PATH } from "./lib/oauth";
 import { guardOAuthConsentReplay } from "./lib/oauth-consent-replay";
 import { reportServerError } from "./lib/ops";
 import { databaseIsReady } from "./lib/readiness";
 import { safeReturnPath } from "./lib/return-path";
-import { errorClass } from "./lib/teams";
 import { beginAppleWebSignIn } from "./lib/web-sign-in";
 import { verifyFirstPartyPass, webViewEntryRefusal } from "./lib/web-view-session";
 import { INTERNAL_AGENT_TOKEN, requireAuth } from "./middleware";
@@ -319,7 +319,7 @@ app.onError((err, c) => {
   }
   // Middleware rejections (for example the body-size limit) carry their own status.
   if (err instanceof HTTPException) return err.getResponse();
-  console.error(err);
+  console.error("[http] Request failed", errorClass(err));
   reportServerError(`${c.req.method} ${redactedRequestPath(c.req.path)} 500`, err);
   return c.json({ error: "Internal server error" }, 500);
 });
