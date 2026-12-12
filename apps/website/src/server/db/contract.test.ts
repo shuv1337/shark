@@ -46,8 +46,8 @@ describe("databaseBackupContractIssue", () => {
     );
     for (const [index, migration] of migrations.entries()) {
       for (const statement of migration.sql) database.exec(statement);
-      if (index === 32) {
-        // Replaying 0032 would try to add the same column a second time.
+      if (index === 32 || index === 33) {
+        // Either migration would try to add the same column a second time.
         expect(databaseBackupContractIssue(database)).toMatch(/ahead/);
       }
       database

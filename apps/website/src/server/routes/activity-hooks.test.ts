@@ -452,6 +452,75 @@ describe("Live Activity webhook routes", () => {
     });
   });
 
+  it("resumes a committed signed registration only on a matching idempotent webhook end", async () => {
+    const { activityId } = (await (await start()).json()) as { activityId: string };
+    const startCall = apnsCalls[0];
+    if (!startCall) throw new Error("Expected a Live Activity start call");
+    const { attributes } = startCall.input as {
+      attributes: { deliveryId: string; tokenRegistrationToken: string };
+    };
+    const end = (status = "Complete") =>
+      activityRequest(TOKEN, `/${activityId}/end`, "POST", { status }, "resume-webhook");
+    expect(await (await end()).json()).toMatchObject({ failed: 1, updateTokenPending: true });
+    const { registerDeliveryToken } = await import("./live-activity-registration");
+    const registered = db.transaction((tx) =>
+      registerDeliveryToken(tx, {
+        kind: "signed",
+        input: {
+          deliveryId: attributes.deliveryId,
+          registrationToken: attributes.tokenRegistrationToken,
+          nativeActivityId: "hook-native",
+          updateToken: "ab".repeat(32),
+        },
+      }),
+    );
+    expect(registered?.replayTerminal).toBe(true);
+    expect((await end("Different")).status).toBe(409);
+    expect(apnsCalls).toHaveLength(1);
+    expect(await (await end()).json()).toMatchObject({ idempotent: true, accepted: 1, failed: 0 });
+    expect(await (await end()).json()).toMatchObject({ idempotent: true, accepted: 1, failed: 0 });
+    expect(apnsCalls).toHaveLength(2);
+  });
+
+  it("keeps a webhook end replayable when cleanup releases its target just after admission", async () => {
+    const { findBlockingDeliveries } = await import("./activities");
+    const { activityId } = await (await start()).json();
+    const transaction = db.transaction.bind(db);
+    let cleanup: ReturnType<typeof findBlockingDeliveries> | undefined;
+    const hook = vi.spyOn(db, "transaction").mockImplementationOnce((run, config) => {
+      const value = transaction(run, config);
+      cleanup = findBlockingDeliveries(["hook_activity_device"], new Date());
+      return value;
+    });
+    const end = () => activityRequest(TOKEN, `/${activityId}/end`, "POST", {}, "cleanup-end");
+    try {
+      const ended = await end();
+      expect(await cleanup).toEqual([]);
+      expect(await ended.json()).toMatchObject({
+        accepted: 0,
+        failed: 1,
+        updateTokenPending: true,
+      });
+    } finally {
+      hook.mockRestore();
+    }
+    const registered = await app.request("/api/devices/live-activity/update-token", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        deviceId: "hook_activity_device",
+        activityId,
+        nativeActivityId: "native-webhook-end",
+        updateToken: "bc".repeat(32),
+        environment: "sandbox",
+        schemaVersion: 1,
+      }),
+    });
+    expect(await registered.json()).toMatchObject({ replayedTerminal: true });
+    expect(await (await end()).json()).toMatchObject({ accepted: 1, failed: 0, idempotent: true });
+    expect(apnsCalls).toHaveLength(2);
+  });
+
   it("is idempotent and enforces one active activity per device", async () => {
     const first = await start(TOKEN, "deploy-start");
     const firstBody = (await first.json()) as { activityId: string };
@@ -1072,6 +1141,32 @@ describe("Live Activity webhook late push results (#174)", () => {
       .all()
       .find((operation) => operation.event === "start");
   }
+
+  it("settles an aborted webhook start on the same key without sending again", async () => {
+    const { sqlite } = await import("../db");
+    const request = () => start(TOKEN, "aborted-webhook-start");
+    sqlite.exec(`CREATE TEMP TRIGGER abort_webhook_start BEFORE INSERT ON live_activity_delivery_attempt
+      WHEN NEW.event = 'start' BEGIN SELECT RAISE(ABORT, 'synthetic interruption'); END;`);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect((await request()).status).toBe(500);
+    } finally {
+      error.mockRestore();
+      sqlite.exec("DROP TRIGGER abort_webhook_start");
+    }
+    const a = heldActivityId();
+    expect(await (await request()).json()).toMatchObject({
+      activityId: a,
+      idempotent: true,
+      status: "failed",
+      accepted: 0,
+      failed: 1,
+    });
+    expect(startOperation(a)).toMatchObject({ acceptedCount: 0, failedCount: 1 });
+    expect(deliveryRow(a)).toMatchObject({ status: "failed", lastApnsReason: "StartInterrupted" });
+    expect(apnsCalls).toHaveLength(1);
+    expect((await start(TOKEN, "next-webhook-start")).status).toBe(201);
+  });
 
   it("3: absorbs a replaced start's late result without reviving it or reclaiming its key", async () => {
     const held = holdPush("start");

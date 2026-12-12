@@ -20,6 +20,11 @@ const journal = JSON.parse(readFileSync(resolve(migrationRoot, "meta/_journal.js
 const AT_0030 = journal.entries.findIndex((entry) => entry.tag === "0030_message_drafts") + 1;
 const FEEDBACK_INDEX = journal.entries.findIndex((entry) => entry.tag === "0031_agent_feedback");
 
+const DEVICE_INDEX = journal.entries.findIndex((entry) => entry.tag === "0032_device_unregister");
+const RECOVERY_INDEX = journal.entries.findIndex(
+  (entry) => entry.tag === "0033_live_activity_recovery",
+);
+
 const databases: Database.Database[] = [];
 const folders: string[] = [];
 
@@ -85,17 +90,20 @@ describe("0031_agent_feedback migration", () => {
     expect(() => runDrizzle(database, schema32)).toThrow(/CREATE TABLE `feedback`/);
   });
 
-  it.each([2, 33])("rejects an altered hash at ledger row %i with an intact schema", (row) => {
-    const database = open();
-    runDrizzle(database, migrationRoot);
-    expect(databaseContractIssue(database)).toBeNull();
-    expect(databaseBackupContractIssue(database)).toBeNull();
-    database
-      .prepare("update __drizzle_migrations set hash = ? where rowid = ?")
-      .run("a".repeat(64), row);
-    expect(databaseContractIssue(database)).toMatch(/hash/);
-    expect(databaseBackupContractIssue(database)).toMatch(/hash/);
-  });
+  it.each([2, DEVICE_INDEX + 1, RECOVERY_INDEX + 1])(
+    "rejects an altered hash at ledger row %i with an intact schema",
+    (row) => {
+      const database = open();
+      runDrizzle(database, migrationRoot);
+      expect(databaseContractIssue(database)).toBeNull();
+      expect(databaseBackupContractIssue(database)).toBeNull();
+      database
+        .prepare("update __drizzle_migrations set hash = ? where rowid = ?")
+        .run("a".repeat(64), row);
+      expect(databaseContractIssue(database)).toMatch(/hash/);
+      expect(databaseBackupContractIssue(database)).toMatch(/hash/);
+    },
+  );
 
   it("applies cleanly to a fresh database", () => {
     const database = open();
@@ -148,8 +156,9 @@ it("0032 preserves registered devices and requires a new registration before ano
     INSERT INTO device (id, user_id, expo_push_token, created_at, last_seen_at)
       VALUES ('dev', 'owner', 'synthetic-push-token', 1, 1);
   `);
-  runDrizzle(database, migrationRoot);
-  expect(databaseContractIssue(database)).toBeNull();
+  expect(DEVICE_INDEX).toBe(FEEDBACK_INDEX + 1);
+  runDrizzle(database, migrationsUpTo(DEVICE_INDEX + 1));
+  expect(databaseBackupContractIssue(database)).toBeNull();
   expect(
     database.prepare("SELECT id, user_id, active, unregister_secret_hash FROM device").get(),
   ).toEqual({
@@ -157,5 +166,70 @@ it("0032 preserves registered devices and requires a new registration before ano
     user_id: "owner",
     active: 1,
     unregister_secret_hash: null,
+  });
+});
+
+describe("0033_live_activity_recovery migration", () => {
+  it("upgrades a populated 0032 checkpoint and preserves attempt order and inbox events", () => {
+    expect(RECOVERY_INDEX).toBe(DEVICE_INDEX + 1);
+    const database = open();
+    runDrizzle(database, migrationsUpTo(DEVICE_INDEX + 1));
+    database.exec(`
+      INSERT INTO user (id, name, email, email_verified, created_at, updated_at)
+        VALUES ('owner', 'Owner', 'owner@example.test', 1, 1, 1);
+      INSERT INTO api_token (id, user_id, name, token_hash, prefix, scopes, created_at)
+        VALUES ('tok', 'owner', 'Agent', 'synthetic-agent-hash', 'synthetic', '[]', 1);
+      INSERT INTO device (id, user_id, expo_push_token, unregister_secret_hash, created_at, last_seen_at)
+        VALUES ('dev', 'owner', 'synthetic-device', 'synthetic-unregister-hash', 1, 1);
+      INSERT INTO live_activity (id, user_id, requester_token_id, schema_version, props, status,
+        sequence, expires_at, created_at, updated_at)
+        VALUES ('act', 'owner', 'tok', 1, '{"title":"Test"}', 'ended', 1, 3, 1, 1);
+      INSERT INTO live_activity_delivery (id, activity_id, device_id, status, environment,
+        schema_version, created_at, updated_at)
+        VALUES ('del', 'act', 'dev', 'ended', 'sandbox', 1, 1, 1);
+      INSERT INTO live_activity_operation (id, activity_id, requester_token_id, event, sequence, created_at)
+        VALUES ('op', 'act', 'tok', 'end', 1, 1);
+      INSERT INTO live_activity_delivery_attempt (rowid, id, activity_id, delivery_id, operation_id,
+        requester_token_id, event, sequence, apns_status, created_at)
+        VALUES (42, 'first', 'act', 'del', 'op', 'tok', 'end', 1, NULL, 2),
+               (60, 'second', 'act', 'del', 'op', 'tok', 'end', 1, 200, 2);
+    `);
+    const count = database.prepare("SELECT count(*) FROM __drizzle_migrations").pluck();
+    expect(count.get()).toBe(33);
+    expect(databaseBackupContractIssue(database)).toBeNull();
+    expect(databaseContractIssue(database)).toMatch(/version/);
+
+    runDrizzle(database, migrationsUpTo(RECOVERY_INDEX + 1));
+    expect(count.get()).toBe(34);
+    expect(databaseBackupContractIssue(database)).toBeNull();
+    expect(databaseContractIssue(database)).toBeNull();
+    expect(
+      database.prepare("SELECT unregister_secret_hash FROM device WHERE id = 'dev'").pluck().get(),
+    ).toBe("synthetic-unregister-hash");
+    expect(database.prepare("SELECT end_replay_claim FROM live_activity_delivery").get()).toEqual({
+      end_replay_claim: null,
+    });
+    database.exec(`
+      INSERT INTO live_activity_delivery_attempt (id, activity_id, delivery_id, operation_id,
+        requester_token_id, event, sequence, apns_status, created_at)
+        VALUES ('third', 'act', 'del', 'op', 'tok', 'end', 1, 200, 2);
+      DELETE FROM device WHERE id = 'dev';
+    `);
+    expect(database.prepare("SELECT id FROM live_activity_delivery").all()).toEqual([]);
+    expect(
+      database.prepare("SELECT rowid, id FROM live_activity_delivery_attempt ORDER BY rowid").all(),
+    ).toEqual([
+      { rowid: 42, id: "first" },
+      { rowid: 60, id: "second" },
+      { rowid: 61, id: "third" },
+    ]);
+    expect(
+      database
+        .prepare("SELECT count(*) AS n FROM inbox_item_event WHERE kind = 'delivery_attempt'")
+        .get(),
+    ).toEqual({ n: 3 });
+    expect(database.pragma("foreign_key_check")).toEqual([]);
+    database.exec("DELETE FROM live_activity WHERE id = 'act'");
+    expect(database.prepare("SELECT id FROM live_activity_delivery_attempt").all()).toEqual([]);
   });
 });

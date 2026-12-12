@@ -73,13 +73,15 @@ function makeDatabase(options?: { migrationCount?: number; latest?: number }) {
   `);
   const count = options?.migrationCount ?? EXPECTED_MIGRATION_COUNT;
   if (count >= 33) database.exec("alter table device add column unregister_secret_hash text");
+  if (count >= 34)
+    database.exec("alter table live_activity_delivery add column end_replay_claim text");
   const insert = database.prepare(
     'insert into "__drizzle_migrations" (hash, created_at) values (?, ?)',
   );
   for (let index = 0; index < count; index += 1) {
-    const latest = options?.latest ?? EXPECTED_MIGRATION_CREATED_AT;
     const migration = migrations[index];
     if (!migration) throw new Error("Missing test migration");
+    const latest = options?.latest ?? migration.folderMillis;
     insert.run(migration.hash, index === count - 1 ? latest : migration.folderMillis);
   }
   return database;
@@ -97,6 +99,12 @@ describe("databaseIsReady", () => {
   it("rejects a current ledger without the 0032 device column", () => {
     const database = makeDatabase();
     database.exec("alter table device drop column unregister_secret_hash");
+    expect(databaseIsReady(database)).toBe(false);
+  });
+
+  it("rejects a current ledger without the 0033 replay claim", () => {
+    const database = makeDatabase();
+    database.exec("alter table live_activity_delivery drop column end_replay_claim");
     expect(databaseIsReady(database)).toBe(false);
   });
 

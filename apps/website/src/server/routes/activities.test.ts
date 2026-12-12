@@ -1936,6 +1936,804 @@ describe("Live Activity late push results (#174)", () => {
     });
   }
 
+  async function unregisterFirstDevice() {
+    const device = db.select().from(schema.device).where(eq(schema.device.id, D1)).get();
+    if (!device) throw new Error("Missing fixture device");
+    const response = await app.request("/api/devices", {
+      method: "DELETE",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ expoPushToken: device.expoPushToken }),
+    });
+    expect(response.status).toBe(200);
+    expect(db.select().from(schema.device).where(eq(schema.device.id, D1)).get()).toBeUndefined();
+    return () => db.insert(schema.device).values(device).run();
+  }
+
+  it("skips a device removed during a held start and settles the surviving sibling", async () => {
+    const held = holdPush("start", { token: PUSH_TO_START[D1] });
+    const request = () =>
+      start({ title: "Unregister", status: "Starting", deviceIds: [D1, D2] }, "held-remove");
+    const pending = request();
+    await held.entered;
+    const restore = await unregisterFirstDevice();
+    try {
+      held.release(OK);
+      const response = await pending;
+      expect(response.status).toBe(201);
+      const body = await response.json();
+      expect(body).toMatchObject({ accepted: 1, failed: 0, activity: { status: "active" } });
+      expect(attempts(body.activity.id, "start")).toHaveLength(1);
+      expect(await (await request()).json()).toMatchObject({
+        idempotent: true,
+        accepted: 1,
+        activity: { status: "active" },
+      });
+      expect(apnsCalls).toHaveLength(2);
+    } finally {
+      restore();
+    }
+  });
+
+  it("retains an accepted end after unregister when a sibling replays", async () => {
+    const a = await startedId(start({ title: "A", status: "Running", deviceIds: [D1, D2] }));
+    await bind(a, "native-accepted", "aa".repeat(32));
+    const end = () =>
+      agent(`/${a}/end`, WRITE_SECRET, {
+        method: "POST",
+        body: "{}",
+        headers: { "Idempotency-Key": "delete-after-end" },
+      });
+    expect(await (await end()).json()).toMatchObject({ accepted: 1, failed: 1 });
+    const restore = await unregisterFirstDevice();
+    try {
+      await bind(a, "native-sibling", "bb".repeat(32), D2);
+      expect(operation(a, "end")).toMatchObject({ acceptedCount: 2, failedCount: 0 });
+      expect(activityRow(a)).toMatchObject({ acceptedCount: 2, failedCount: 0 });
+      expect(attempts(a, "end")).toHaveLength(3);
+      expect(await (await end()).json()).toMatchObject({
+        idempotent: true,
+        accepted: 2,
+        failed: 0,
+      });
+      expect(apnsCalls).toHaveLength(4);
+    } finally {
+      restore();
+    }
+  });
+
+  it("ignores a stale replay rejection after a late PATCH clears the uploaded token and its replacement succeeds", async () => {
+    const a = await startedId(start({ title: "A", status: "Running", deviceIds: [D1] }));
+    const old = "a7".repeat(32);
+    const rotated = "b7".repeat(32);
+    await bind(a, "native-replay", old);
+    const patch = (status: string) =>
+      agent(`/${a}`, WRITE_SECRET, { method: "PATCH", body: JSON.stringify({ status }) });
+    const heldPatch = holdPush("update", { token: old });
+    const patching = patch("slow");
+    await heldPatch.entered;
+    apnsState.rejectEvent = "update";
+    apnsState.rejection = GONE;
+    expect((await patch("rejected")).status).toBe(200);
+    apnsState.rejectEvent = null;
+    expect(deliveryRow(a).updateTokenCiphertext).toBeNull();
+    const end = () =>
+      agent(`/${a}/end`, WRITE_SECRET, {
+        method: "POST",
+        body: "{}",
+        headers: { "Idempotency-Key": "rotate-end" },
+      });
+    expect(await (await end()).json()).toMatchObject({ failed: 1 });
+    const heldReplay = holdPush("end", { token: old });
+    const first = registerUpdateToken(undefined, "native-replay", old);
+    await heldReplay.entered;
+    heldPatch.release(GONE);
+    expect((await patching).status).toBe(200);
+    expect(deliveryRow(a).updateTokenCiphertext).toBeNull();
+    const second = await registerUpdateToken(undefined, "native-replay", rotated);
+    expect(await second.json()).toMatchObject({ replayedTerminal: true });
+    heldReplay.release(GONE);
+    expect((await first).status).toBe(200);
+    expect(operation(a, "end")).toMatchObject({ acceptedCount: 1, failedCount: 0 });
+    expect(activityRow(a)).toMatchObject({ acceptedCount: 1, failedCount: 0 });
+    expect(deliveryRow(a)).toMatchObject({
+      lastEvent: "end",
+      lastApnsStatus: 200,
+      lastApnsReason: null,
+    });
+    expect(plain(deliveryRow(a).updateTokenCiphertext)).toBe(rotated);
+    expect(await (await end()).json()).toMatchObject({ idempotent: true, accepted: 1, failed: 0 });
+    expect(attempts(a, "end")).toHaveLength(2);
+  });
+
+  it("lets the signed registrar correct a unique stale pin without allowing a session rebind or stealing a pin", async () => {
+    const a = await startedId(start({ title: "A", status: "Running", deviceIds: [D1] }));
+    db.update(schema.liveActivity)
+      .set({ expiresAt: new Date(0) })
+      .where(eq(schema.liveActivity.id, a))
+      .run();
+    const b = await startedId(start({ title: "B", status: "Starting", deviceIds: [D1] }));
+    const token = "ac".repeat(32);
+    db.update(schema.liveActivityDelivery)
+      .set({
+        nativeActivityId: "expired-a",
+        updateTokenCiphertext: encryptLiveActivityToken(token),
+        status: "active",
+      })
+      .where(eq(schema.liveActivityDelivery.activityId, b))
+      .run();
+    expect((await registerUpdateToken(b, "real-b", token)).status).toBe(404);
+    await bind(b, "real-b", "bd".repeat(32));
+    expect((await registerUpdateToken(undefined, "expired-a", token)).status).toBe(404);
+    expect((await registerUpdateToken(b, "expired-a", token)).status).toBe(404);
+    db.update(schema.liveActivityDelivery)
+      .set({ nativeActivityId: "taken" })
+      .where(eq(schema.liveActivityDelivery.activityId, a))
+      .run();
+    expect((await registerInBackground(deliveryRow(b).id, "taken", token)).status).toBe(404);
+    expect(deliveryRow(b).nativeActivityId).toBe("real-b");
+    expect(plain(deliveryRow(b).updateTokenCiphertext)).toBe("bd".repeat(32));
+  });
+
+  async function interruptTerminalRegistration(deviceId: string = D1) {
+    const a = await startedId(
+      start({ title: "Interrupted", status: "Running", deviceIds: [deviceId] }),
+    );
+    const end = () =>
+      agent(`/${a}/end`, WRITE_SECRET, {
+        method: "POST",
+        body: "{}",
+        headers: { "Idempotency-Key": `interrupted-end-${deviceId}` },
+      });
+    expect(await (await end()).json()).toMatchObject({ failed: 1, updateTokenPending: true });
+    const { registerDeliveryToken } = await import("./live-activity-registration");
+    const input = {
+      deviceId,
+      activityId: a,
+      nativeActivityId: "native-interrupted",
+      updateToken: "ca".repeat(32),
+      environment: "sandbox",
+      schemaVersion: 1,
+    } as const;
+    const registered = db.transaction((tx) =>
+      registerDeliveryToken(tx, { kind: "session", userId: "activity_user_1", input }),
+    );
+    expect(registered).toMatchObject({ replayTerminal: true });
+    return { a, end, input, deliveryId: deliveryRow(a, deviceId).id };
+  }
+
+  it.each(["registration", "startup", "idempotent end"])(
+    "recovers a committed registration before dispatch via %s",
+    async (path) => {
+      const { a, end, input } = await interruptTerminalRegistration();
+      if (path === "registration") {
+        const retry = await registerUpdateToken(
+          undefined,
+          input.nativeActivityId,
+          input.updateToken,
+        );
+        expect(await retry.json()).toMatchObject({ replayedTerminal: true });
+      } else if (path === "startup") {
+        const { recoverLiveActivities } = await import("./activities");
+        await recoverLiveActivities();
+        await recoverLiveActivities();
+      } else {
+        expect(await (await end()).json()).toMatchObject({
+          idempotent: true,
+          accepted: 1,
+          failed: 0,
+        });
+      }
+      expect(apnsCalls).toHaveLength(2);
+      expect(deliveryRow(a)).toMatchObject({ lastApnsStatus: 200, status: "ended" });
+      expect(await (await end()).json()).toMatchObject({
+        idempotent: true,
+        accepted: 1,
+        failed: 0,
+      });
+      expect(attempts(a, "end")).toHaveLength(2);
+    },
+  );
+
+  it.each(["lar_abandoned", null])(
+    "recovers a prior process's replay claim %s once",
+    async (claim) => {
+      const { a, deliveryId } = await interruptTerminalRegistration();
+      db.update(schema.liveActivityDelivery)
+        .set({ endReplayClaim: claim })
+        .where(eq(schema.liveActivityDelivery.id, deliveryId))
+        .run();
+      const { recoverLiveActivities } = await import("./activities");
+      await recoverLiveActivities();
+      await recoverLiveActivities();
+      expect(deliveryRow(a)).toMatchObject({ endReplayClaim: null, lastApnsStatus: 200 });
+      expect(operation(a, "end")).toMatchObject({ acceptedCount: 1, failedCount: 0 });
+      expect(apnsCalls).toHaveLength(2);
+    },
+  );
+
+  it("leaves an expired committed registration unsent at startup and on retries", async () => {
+    const { a, end, deliveryId, input } = await interruptTerminalRegistration();
+    db.update(schema.liveActivity)
+      .set({ expiresAt: new Date(0) })
+      .where(eq(schema.liveActivity.id, a))
+      .run();
+    const { recoverLiveActivities } = await import("./activities");
+    await recoverLiveActivities();
+    expect(
+      (await registerInBackground(deliveryId, input.nativeActivityId, input.updateToken)).status,
+    ).toBe(404);
+    expect(await (await end()).json()).toMatchObject({ idempotent: true, accepted: 0, failed: 1 });
+    expect(apnsCalls).toHaveLength(1);
+  });
+
+  it("lets only one registration dispatch a committed end while the other retries", async () => {
+    const { a, deliveryId, input } = await interruptTerminalRegistration();
+    const held = holdPush("end", { token: input.updateToken });
+    const first = registerInBackground(deliveryId, input.nativeActivityId, input.updateToken);
+    await held.entered;
+    const second = await registerUpdateToken(undefined, input.nativeActivityId, input.updateToken);
+    const owner = deliveryRow(a).endReplayClaim;
+    held.release(OK);
+    expect(await (await first).json()).toMatchObject({ replayedTerminal: true });
+    expect(second.status).toBe(404);
+    expect(owner).toMatch(/^lar_/);
+    expect(deliveryRow(a).endReplayClaim).toBeNull();
+    expect(apnsCalls).toHaveLength(2);
+  });
+
+  it("skips replay after allowlist removal and recovers on a later admitted retry", async () => {
+    const { a, end } = await interruptTerminalRegistration();
+    const { env } = await import("../env");
+    const { recoverLiveActivities } = await import("./activities");
+    const previous = [...env.ALLOWED_EMAILS];
+    env.ALLOWED_EMAILS.splice(0, env.ALLOWED_EMAILS.length, "other@example.test");
+    try {
+      await recoverLiveActivities();
+      expect(apnsCalls).toHaveLength(1);
+      expect(deliveryRow(a).endReplayClaim).toBe("pending");
+    } finally {
+      env.ALLOWED_EMAILS.splice(0, env.ALLOWED_EMAILS.length, ...previous);
+    }
+    expect(await (await end()).json()).toMatchObject({ idempotent: true, accepted: 1, failed: 0 });
+    expect(apnsCalls).toHaveLength(2);
+  });
+
+  it("continues startup after one replay fails and leaves only that delivery pending", async () => {
+    const onD1 = await interruptTerminalRegistration(D1);
+    const onD2 = await interruptTerminalRegistration(D2);
+    const { sqlite } = await import("../db");
+    const { recoverLiveActivities } = await import("./activities");
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    // Abort whichever replay is dispatched first, independent of SQLite scan order.
+    let firstId: string | undefined;
+    apnsState.duringPush = async (input) => {
+      if (firstId) {
+        sqlite.exec("DROP TRIGGER abort_first_replay");
+        return;
+      }
+      firstId = (input.props as { activityId: string }).activityId;
+      sqlite.exec(`CREATE TEMP TRIGGER abort_first_replay BEFORE UPDATE OF accepted_count ON live_activity_operation
+        WHEN NEW.event = 'end' BEGIN SELECT RAISE(ABORT, 'sensitive fixture message'); END;`);
+    };
+    try {
+      await recoverLiveActivities();
+      expect(error.mock.calls).toEqual([["[live-activity] End replay failed", "Error"]]);
+    } finally {
+      apnsState.duringPush = null;
+      sqlite.exec("DROP TRIGGER IF EXISTS abort_first_replay");
+      error.mockRestore();
+    }
+    const failed = firstId === onD1.a ? onD1 : onD2;
+    const sent = failed === onD1 ? onD2 : onD1;
+    expect(apnsCalls).toHaveLength(4);
+    expect(deliveryRow(failed.a, failed.input.deviceId).endReplayClaim).toBe("pending");
+    expect(operation(failed.a, "end")).toMatchObject({ acceptedCount: 0, failedCount: 1 });
+    expect(deliveryRow(sent.a, sent.input.deviceId).endReplayClaim).toBeNull();
+    expect(operation(sent.a, "end")).toMatchObject({ acceptedCount: 1, failedCount: 0 });
+    await recoverLiveActivities();
+    expect(apnsCalls).toHaveLength(5);
+    expect(operation(failed.a, "end")).toMatchObject({ acceptedCount: 1, failedCount: 0 });
+    expect(attempts(sent.a, "end")).toHaveLength(2);
+  });
+
+  it("shares an in-progress startup without resetting the held replay's claim", async () => {
+    const { a, input } = await interruptTerminalRegistration();
+    const { recoverLiveActivities } = await import("./activities");
+    const held = holdPush("end", { token: input.updateToken });
+    const first = recoverLiveActivities();
+    await held.entered;
+    const claim = deliveryRow(a).endReplayClaim;
+    const concurrent = recoverLiveActivities();
+    const after = deliveryRow(a).endReplayClaim;
+    held.release(OK);
+    await Promise.all([first, concurrent]);
+    expect(claim).toMatch(/^lar_/);
+    expect(after).toBe(claim);
+    expect(apnsCalls).toHaveLength(2);
+    expect(attempts(a, "end")).toHaveLength(2);
+    expect(operation(a, "end")).toMatchObject({ acceptedCount: 1, failedCount: 0 });
+  });
+
+  it("returns a replay claim to pending if its outcome transaction is interrupted", async () => {
+    const { a, end, deliveryId } = await interruptTerminalRegistration();
+    const { sqlite } = await import("../db");
+    const { replayLateTerminalDelivery } = await import("./activities");
+    sqlite.exec(`CREATE TEMP TRIGGER interrupt_end BEFORE UPDATE OF accepted_count ON live_activity_operation
+      WHEN NEW.event = 'end' BEGIN SELECT RAISE(ABORT, 'test interruption'); END;`);
+    try {
+      await expect(replayLateTerminalDelivery(a, deliveryId)).rejects.toThrow("test interruption");
+      expect(deliveryRow(a)).toMatchObject({
+        lastApnsReason: "MissingUpdateToken",
+        endReplayClaim: "pending",
+      });
+      expect(attempts(a, "end")).toHaveLength(1);
+    } finally {
+      sqlite.exec("DROP TRIGGER interrupt_end");
+    }
+    expect(await (await end()).json()).toMatchObject({ idempotent: true, accepted: 1, failed: 0 });
+    expect(apnsCalls).toHaveLength(3);
+    expect(apnsCalls[2]?.input).toEqual(apnsCalls[1]?.input);
+    expect(attempts(a, "end")).toHaveLength(2);
+  });
+
+  it("claims an interrupted replay only once when two dispatchers and a registration race", async () => {
+    const { a, deliveryId, input } = await interruptTerminalRegistration();
+    const { replayLateTerminalDelivery } = await import("./activities");
+    const held = holdPush("end", { token: input.updateToken });
+    const first = replayLateTerminalDelivery(a, deliveryId);
+    await held.entered;
+    const second = await replayLateTerminalDelivery(a, deliveryId);
+    const other = await registerInBackground(deliveryId, input.nativeActivityId, input.updateToken);
+    held.release(OK);
+    await first;
+    expect(second).toBeNull();
+    expect(other.status).toBe(404);
+    expect(apnsCalls).toHaveLength(2);
+    expect(attempts(a, "end")).toHaveLength(2);
+  });
+
+  it("releases an orphaned pending target after a sibling PATCH made the activity partial", async () => {
+    const a = await startedId(start({ title: "A", status: "Starting", deviceIds: [D1, D2] }));
+    await bind(a, "native-partial", "dc".repeat(32));
+    // Restore the durable state at interruption: only D1's start attempt made it to disk.
+    const pending = deliveryRow(a, D2);
+    db.delete(schema.liveActivityDeliveryAttempt)
+      .where(eq(schema.liveActivityDeliveryAttempt.deliveryId, pending.id))
+      .run();
+    db.update(schema.liveActivityDelivery)
+      .set({ status: "pending", lastEvent: null, lastSequence: -1, lastApnsStatus: null })
+      .where(eq(schema.liveActivityDelivery.id, pending.id))
+      .run();
+    db.update(schema.liveActivityOperation)
+      .set({ acceptedCount: 0, failedCount: 0 })
+      .where(eq(schema.liveActivityOperation.activityId, a))
+      .run();
+    db.update(schema.liveActivity)
+      .set({ status: "starting", acceptedCount: 0, failedCount: 0 })
+      .where(eq(schema.liveActivity.id, a))
+      .run();
+
+    const patch = await agent(`/${a}`, WRITE_SECRET, {
+      method: "PATCH",
+      body: JSON.stringify({ status: "Running" }),
+    });
+    expect(await patch.json()).toMatchObject({
+      activity: { status: "partial" },
+      accepted: 1,
+      failed: 1,
+    });
+    // Keep the newer PATCH totals distinct from the recovered start's 1/1.
+    apnsState.rejectEvent = "update";
+    const rejected = await agent(`/${a}`, WRITE_SECRET, {
+      method: "PATCH",
+      body: JSON.stringify({ status: "Still running" }),
+    });
+    expect(await rejected.json()).toMatchObject({
+      activity: { status: "partial" },
+      accepted: 0,
+      failed: 2,
+    });
+    const afterPatch = activityRow(a);
+    expect(deliveryRow(a, D2).status).toBe("pending");
+    const { recoverLiveActivities } = await import("./activities");
+    await recoverLiveActivities();
+    await recoverLiveActivities();
+    expect(deliveryRow(a, D2)).toMatchObject({
+      status: "failed",
+      lastApnsReason: "StartInterrupted",
+    });
+    expect(operation(a, "start")).toMatchObject({ acceptedCount: 1, failedCount: 1 });
+    expect(activityRow(a)).toEqual(afterPatch);
+    expect(attempts(a, "start")).toHaveLength(1);
+    expect(apnsCalls).toHaveLength(4);
+    expect((await start({ title: "Next", status: "Starting", deviceIds: [D2] })).status).toBe(201);
+  });
+
+  it("settles an aborted start attempt before an idempotent retry and releases the device", async () => {
+    const { sqlite } = await import("../db");
+    const request = () =>
+      start({ title: "A", status: "Starting", deviceIds: [D1] }, "aborted-start");
+    sqlite.exec(`CREATE TEMP TRIGGER abort_start BEFORE INSERT ON live_activity_delivery_attempt
+      WHEN NEW.event = 'start' BEGIN SELECT RAISE(ABORT, 'synthetic interruption'); END;`);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect((await request()).status).toBe(500);
+    } finally {
+      error.mockRestore();
+      sqlite.exec("DROP TRIGGER abort_start");
+    }
+    const a = heldActivityId();
+    expect(await (await request()).json()).toMatchObject({
+      idempotent: true,
+      accepted: 0,
+      failed: 1,
+      activity: { id: a, status: "failed" },
+    });
+    expect(operation(a, "start")).toMatchObject({ acceptedCount: 0, failedCount: 1 });
+    expect(deliveryRow(a)).toMatchObject({ status: "failed", lastApnsReason: "StartInterrupted" });
+    expect(attempts(a, "start")).toHaveLength(0);
+    expect(apnsCalls).toHaveLength(1);
+    expect((await start({ title: "Next", status: "Starting", deviceIds: [D1] })).status).toBe(201);
+  });
+
+  it("waits for outstanding start sends after an attempt abort and leaves a live retry alone", async () => {
+    const { sqlite } = await import("../db");
+    const held = holdPush("start", { token: PUSH_TO_START[D2] });
+    const request = () =>
+      start({ title: "A", status: "Starting", deviceIds: [D1, D2] }, "held-abort");
+    sqlite.exec(`CREATE TEMP TRIGGER abort_first_start BEFORE INSERT ON live_activity_delivery_attempt
+      WHEN NEW.event = 'start' AND NEW.delivery_id IN
+      (SELECT id FROM live_activity_delivery WHERE device_id = 'activity_dev_1')
+      BEGIN SELECT RAISE(ABORT, 'synthetic interruption'); END;`);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    let returned = false;
+    const pending = request().then((response) => {
+      returned = true;
+      return response;
+    });
+    try {
+      await held.entered;
+      const a = heldActivityId();
+      // Drain D1's SQLite failure and all resulting microtasks while D2 is held at APNs.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const early = returned;
+      const retry = await (await request()).json();
+      const before = deliveryRow(a, D2).status;
+      held.release(OK);
+      expect((await pending).status).toBe(500);
+      expect(early).toBe(false);
+      expect(retry).toMatchObject({ idempotent: true, activity: { status: "starting" } });
+      expect(before).toBe("pending");
+      expect(deliveryRow(a, D1).status).toBe("failed");
+      expect(deliveryRow(a, D2).status).toBe("accepted");
+      expect(await (await request()).json()).toMatchObject({
+        idempotent: true,
+        accepted: 1,
+        failed: 1,
+        activity: { status: "partial" },
+      });
+      expect(operation(a, "start")).toMatchObject({ acceptedCount: 1, failedCount: 1 });
+      expect(apnsCalls).toHaveLength(2);
+    } finally {
+      held.release(OK);
+      await pending;
+      error.mockRestore();
+      sqlite.exec("DROP TRIGGER abort_first_start");
+    }
+  });
+
+  it("reconciles interrupted starts at startup without resending or overwriting PATCH counts", async () => {
+    const a = await startedId(start({ title: "A", status: "Running", deviceIds: [D1, D2] }));
+    const patch = await agent(`/${a}`, WRITE_SECRET, {
+      method: "PATCH",
+      body: JSON.stringify({ status: "Queued" }),
+    });
+    expect(await patch.json()).toMatchObject({ failed: 2 });
+    db.update(schema.liveActivity)
+      .set({ status: "starting" })
+      .where(eq(schema.liveActivity.id, a))
+      .run();
+    db.update(schema.liveActivityDelivery)
+      .set({ status: "pending" })
+      .where(eq(schema.liveActivityDelivery.id, deliveryRow(a, D2).id))
+      .run();
+    db.delete(schema.liveActivityDeliveryAttempt)
+      .where(
+        and(
+          eq(schema.liveActivityDeliveryAttempt.deliveryId, deliveryRow(a, D2).id),
+          eq(schema.liveActivityDeliveryAttempt.event, "start"),
+        ),
+      )
+      .run();
+    const { recoverLiveActivities } = await import("./activities");
+    await recoverLiveActivities();
+    expect(activityRow(a)).toMatchObject({
+      status: "partial",
+      sequence: 1,
+      acceptedCount: 0,
+      failedCount: 2,
+    });
+    expect(deliveryRow(a, D2).status).toBe("failed");
+    expect(operation(a, "start")).toMatchObject({ acceptedCount: 1, failedCount: 1 });
+    expect(apnsCalls).toHaveLength(2);
+  });
+
+  it("1: pins a known native activity to its own delivery after a partial or full replacement", async () => {
+    for (const full of [false, true]) {
+      await db.delete(schema.liveActivity);
+      const a = await startedId(start({ title: "A", status: "Running", deviceIds: [D1, D2] }));
+      await bind(a, "native-a1", "a1".repeat(32), D1);
+      await bind(a, "native-a2", "a2".repeat(32), D2);
+      const b = await startedId(
+        start({
+          title: "B",
+          status: "Starting",
+          replace: true,
+          deviceIds: full ? [D1, D2] : [D1],
+        }),
+      );
+      expect(activityRow(a)?.status).toBe(full ? "ended" : "active");
+
+      const stale = await registerUpdateToken(undefined, "native-a1", "a3".repeat(32), D1);
+      expect(stale.status).toBe(404);
+      expect(deliveryRow(b)).toMatchObject({
+        status: "accepted",
+        nativeActivityId: null,
+        updateTokenCiphertext: null,
+      });
+      expect(deliveryRow(a)).toMatchObject({ status: "ended", updateTokenCiphertext: null });
+
+      if (!full) {
+        const rotated = await registerUpdateToken(undefined, "native-a2", "a4".repeat(32), D2);
+        expect(rotated.status).toBe(200);
+        expect(plain(deliveryRow(a, D2).updateTokenCiphertext)).toBe("a4".repeat(32));
+      }
+      const unknown = await registerUpdateToken(undefined, "native-b1", "b1".repeat(32), D1);
+      expect(unknown.status).toBe(404);
+      expect(deliveryRow(b)).toMatchObject({ nativeActivityId: null, updateTokenCiphertext: null });
+      await bind(b, "native-b1", "b1".repeat(32));
+      expect(deliveryRow(b)).toMatchObject({ status: "active", nativeActivityId: "native-b1" });
+      const rotated = await registerUpdateToken(undefined, "native-b1", "b2".repeat(32), D1);
+      expect(rotated.status).toBe(200);
+      expect(await rotated.json()).toMatchObject({ activityId: b });
+      expect(plain(deliveryRow(b).updateTokenCiphertext)).toBe("b2".repeat(32));
+    }
+  });
+
+  it("R1 foreground: never first-associates an unknown native activity or an upload naming neither ID", async () => {
+    const a = await startedId(start({ title: "A", status: "Running", deviceIds: [D1] }));
+    const callsBefore = apnsCalls.length;
+    expect((await registerUpdateToken(undefined, "native-lone", "c5".repeat(32))).status).toBe(404);
+    expect((await registerUpdateToken(undefined, undefined, "c6".repeat(32))).status).toBe(400);
+    expect(apnsCalls).toHaveLength(callsBefore);
+    expect(deliveryRow(a)).toMatchObject({
+      status: "accepted",
+      nativeActivityId: null,
+      updateTokenCiphertext: null,
+    });
+  });
+
+  it("R1 foreground: an upload naming its server activity binds only that activity's delivery", async () => {
+    const z = await startedId(start({ title: "Z", status: "Running", deviceIds: [D1] }));
+    await bind(z, "native-z", "d1".repeat(32));
+    const endedZ = await agent(`/${z}/end`, WRITE_SECRET, { method: "POST", body: "{}" });
+    expect(await endedZ.json()).toMatchObject({ accepted: 1 });
+    const a = await startedId(start({ title: "A", status: "Running", deviceIds: [D1] }));
+
+    const stolen = await registerUpdateToken(a, "native-z", "d2".repeat(32));
+    expect(stolen.status).toBe(404);
+    expect(deliveryRow(a)).toMatchObject({ nativeActivityId: null, updateTokenCiphertext: null });
+    expect(plain(deliveryRow(z).updateTokenCiphertext)).toBe("d1".repeat(32));
+
+    expect(
+      (await registerInBackground(deliveryRow(a).id, "native-z", "d2".repeat(32))).status,
+    ).toBe(404);
+    const named = await registerUpdateToken(a, "native-a", "d3".repeat(32));
+    expect(named.status).toBe(200);
+    expect(await named.json()).toMatchObject({ activityId: a });
+    expect(deliveryRow(a)).toMatchObject({ status: "active", nativeActivityId: "native-a" });
+
+    const other = await registerUpdateToken(a, "native-other", "d4".repeat(32));
+    expect(other.status).toBe(404);
+    expect(deliveryRow(a).nativeActivityId).toBe("native-a");
+    expect(plain(deliveryRow(a).updateTokenCiphertext)).toBe("d3".repeat(32));
+    expect((await registerUpdateToken(a, undefined, "d5".repeat(32))).status).toBe(200);
+    expect(deliveryRow(a).nativeActivityId).toBe("native-a");
+    expect(plain(deliveryRow(a).updateTokenCiphertext)).toBe("d5".repeat(32));
+  });
+
+  it("2: refuses a replaced start's delayed first upload while an older unsent end waits", async () => {
+    const a = await startedId(start({ title: "A", status: "Running", deviceIds: [D1] }));
+    const endedA = await agent(`/${a}/end`, WRITE_SECRET, { method: "POST", body: "{}" });
+    expect(await endedA.json()).toMatchObject({ accepted: 0, failed: 1, updateTokenPending: true });
+    const b = await startedId(start({ title: "B", status: "Starting", deviceIds: [D1] }));
+    const c = await startedId(
+      start({ title: "C", status: "Starting", replace: true, deviceIds: [D1] }),
+    );
+    expect(activityRow(b)?.status).toBe("ended");
+    await bind(c, "native-c1", "c1".repeat(32));
+
+    const untouched = deliveryRow(a);
+    const callsBefore = apnsCalls.length;
+    for (const nativeActivityId of ["native-b1", undefined]) {
+      const late = await registerUpdateToken(undefined, nativeActivityId, "b1".repeat(32));
+      expect(late.status).toBe(nativeActivityId ? 404 : 400);
+    }
+    expect(apnsCalls).toHaveLength(callsBefore);
+    expect(deliveryRow(a)).toEqual(untouched);
+    expect(deliveryRow(b)).toMatchObject({ nativeActivityId: null, updateTokenCiphertext: null });
+    expect(deliveryRow(c)).toMatchObject({ status: "active", nativeActivityId: "native-c1" });
+    expect(plain(deliveryRow(c).updateTokenCiphertext)).toBe("c1".repeat(32));
+  });
+
+  it.each([
+    { name: "410", result: GONE },
+    { name: "503", result: UNAVAILABLE },
+  ])(
+    "2: after a replaced start's late $name, its successor binds only through the signed route",
+    async ({ result }) => {
+      const held = holdPush("start", { token: PUSH_TO_START[D1] });
+      const pendingA = start({ title: "A", status: "Starting", deviceIds: [D1] });
+      await held.entered;
+      const a = heldActivityId();
+      const b = await startedId(
+        start({ title: "B", status: "Starting", replace: true, deviceIds: [D1] }),
+      );
+      held.release(result);
+      expect((await pendingA).status).toBe(201);
+      expect(attempts(a, "start")).toMatchObject([{ apnsStatus: result.status }]);
+
+      const first = await registerUpdateToken(undefined, "native-b8", "b8".repeat(32));
+      expect(first.status).toBe(404);
+      expect(deliveryRow(a)).toMatchObject({ nativeActivityId: null, updateTokenCiphertext: null });
+      expect(deliveryRow(b)).toMatchObject({ nativeActivityId: null, updateTokenCiphertext: null });
+      await bind(b, "native-b8", "b8".repeat(32));
+      expect(deliveryRow(b).nativeActivityId).toBe("native-b8");
+    },
+  );
+
+  it("rejects duplicate device pins even when just one delivery is still live", async () => {
+    const a = await startedId(start({ title: "A", status: "Running", deviceIds: [D1] }));
+    await bind(a, "duplicate", "a1".repeat(32));
+    const b = await startedId(
+      start({ title: "B", status: "Starting", replace: true, deviceIds: [D1, D2] }),
+    );
+    await bind(b, "duplicate", "b2".repeat(32), D2);
+    const duplicate = deliveryRow(b);
+    db.update(schema.liveActivityDelivery)
+      .set({
+        nativeActivityId: "duplicate",
+        updateTokenCiphertext: encryptLiveActivityToken("b1".repeat(32)),
+        updateTokenUpdatedAt: new Date(),
+      })
+      .where(eq(schema.liveActivityDelivery.id, duplicate.id))
+      .run();
+    const before = [deliveryRow(a), deliveryRow(b), deliveryRow(b, D2)];
+    const token = "cc".repeat(32);
+    expect((await registerUpdateToken(undefined, "duplicate", token)).status).toBe(404);
+    expect((await registerUpdateToken(b, "duplicate", token)).status).toBe(404);
+    expect((await registerInBackground(duplicate.id, "duplicate", token)).status).toBe(404);
+    expect([deliveryRow(a), deliveryRow(b), deliveryRow(b, D2)]).toEqual(before);
+    const { clearDuplicateLiveActivityPins } = await import("../db/migrate");
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    try {
+      clearDuplicateLiveActivityPins();
+      expect(info.mock.calls).toEqual([["[live-activity] Cleared duplicate pins", { count: 2 }]]);
+    } finally {
+      info.mockRestore();
+    }
+    for (const row of [deliveryRow(a), deliveryRow(b)]) {
+      expect(row).toMatchObject({
+        nativeActivityId: null,
+        updateTokenCiphertext: null,
+        updateTokenUpdatedAt: null,
+      });
+    }
+    expect(deliveryRow(b, D2)).toEqual(before[2]);
+    expect((await registerUpdateToken(undefined, "duplicate", token)).status).toBe(404);
+    await bind(b, "duplicate", token);
+    const repaired = deliveryRow(b);
+    clearDuplicateLiveActivityPins();
+    expect(deliveryRow(b)).toEqual(repaired);
+    expect(plain(repaired.updateTokenCiphertext)).toBe(token);
+  });
+
+  it.each(["live", "unsent end"])(
+    "refuses an expired, unswept %s at the expiry boundary",
+    async (state) => {
+      const a = await startedId(start({ title: "A", status: "Running", deviceIds: [D1] }));
+      if (state === "live") await bind(a, "native-expired", "e1".repeat(32));
+      else await agent(`/${a}/end`, WRITE_SECRET, { method: "POST", body: "{}" });
+      const before = deliveryRow(a);
+      const activity = activityRow(a);
+      if (!activity) throw new Error("Missing activity");
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        vi.setSystemTime(activity.expiresAt);
+        const calls = apnsCalls.length;
+        const token = "e2".repeat(32);
+        expect((await registerUpdateToken(a, "native-expired", token)).status).toBe(404);
+        expect((await registerUpdateToken(undefined, "native-expired", token)).status).toBe(404);
+        expect((await registerInBackground(before.id, "native-expired", token)).status).toBe(404);
+        expect(deliveryRow(a)).toEqual(before);
+        expect(apnsCalls).toHaveLength(calls);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("dispatches the admitted end even when successor cleanup commits before dispatch", async () => {
+    const a = await startedId(start({ title: "A", status: "Running", deviceIds: [D1, D2] }));
+    await bind(a, "native-admitted", "ad".repeat(32));
+    const { findBlockingDeliveries } = await import("./activities");
+    const transaction = db.transaction.bind(db);
+    let cleanup: ReturnType<typeof findBlockingDeliveries> | undefined;
+    const hook = vi.spyOn(db, "transaction").mockImplementationOnce((run, config) => {
+      const value = transaction(run, config);
+      cleanup = findBlockingDeliveries([D1, D2], new Date());
+      return value;
+    });
+    try {
+      const ended = await agent(`/${a}/end`, WRITE_SECRET, { method: "POST", body: "{}" });
+      expect(await cleanup).toEqual([]);
+      expect(await ended.json()).toMatchObject({ accepted: 1, failed: 1 });
+    } finally {
+      hook.mockRestore();
+    }
+    expect(attempts(a, "end")).toHaveLength(2);
+    expect(deliveryRow(a)).toMatchObject({ lastEvent: "end", lastApnsStatus: 200 });
+    expect(deliveryRow(a, D2)).toMatchObject({
+      lastEvent: "end",
+      lastApnsReason: "MissingUpdateToken",
+    });
+    await bind(a, "native-admitted-2", "ae".repeat(32), D2);
+    expect(operation(a, "end")).toMatchObject({ acceptedCount: 2, failedCount: 0 });
+  });
+
+  it.each([
+    { name: "success", replay: OK, accepted: 2 },
+    { name: "failure", replay: UNAVAILABLE, accepted: 1 },
+  ])(
+    "counts one result per delivery when replay $name precedes original end completion",
+    async ({ replay, accepted }) => {
+      const a = await startedId(start({ title: "A", status: "Running", deviceIds: [D1, D2] }));
+      const token = "fa".repeat(32);
+      await bind(a, "native-held", "fb".repeat(32), D2);
+      const original = holdPush("end", { token: "fb".repeat(32) });
+      const late = holdPush("end", { token });
+      const end = () =>
+        agent(`/${a}/end`, WRITE_SECRET, {
+          method: "POST",
+          body: "{}",
+          headers: { "Idempotency-Key": "end-replay-first" },
+        });
+      const ending = end();
+      await original.entered;
+      const registration = registerInBackground(deliveryRow(a).id, "native-late", token);
+      await late.entered;
+      expect((await registerUpdateToken(undefined, "native-late", token)).status).toBe(404);
+      late.release(replay);
+      expect(await (await registration).json()).toMatchObject({ replayedTerminal: true });
+      original.release(OK);
+      const expected = { accepted, failed: 2 - accepted };
+      const body = await (await ending).json();
+      expect(body).toMatchObject({ ...expected, activity: expected });
+      expect(body).not.toHaveProperty("updateTokenPending");
+      if (replay.accepted) expect(body).not.toHaveProperty("message");
+      else expect(body).toMatchObject({ message: "Unavailable" });
+      const counts = { acceptedCount: accepted, failedCount: 2 - accepted };
+      expect(activityRow(a)).toMatchObject(counts);
+      expect(operation(a, "end")).toMatchObject(counts);
+      expect(await (await end()).json()).toMatchObject({
+        ...expected,
+        activity: expected,
+        idempotent: true,
+      });
+      expect(attempts(a, "end")).toHaveLength(3);
+    },
+  );
+
   it("3: absorbs a replaced start's late result without reviving it or reclaiming its key", async () => {
     const held = holdPush("start", { token: PUSH_TO_START[D1] });
     const pendingA = start({ title: "A", status: "Starting", key: "race-key", deviceIds: [D1] });
@@ -2405,7 +3203,13 @@ describe("Live Activity late push results (#174)", () => {
 
       held.release(OK);
       expect(await starting).toMatchObject({ activityId: a, accepted: 1, failed: 0 });
-      expect(activityRow(a)).toMatchObject({ status: "ended", sequence: 1 });
+      expect(activityRow(a)).toMatchObject({
+        status: "ended",
+        sequence: 1,
+        acceptedCount: 0,
+        failedCount: 1,
+      });
+      expect(operation(a, "end")).toMatchObject({ acceptedCount: 0, failedCount: 1 });
       expect(operation(a, "start")).toMatchObject({ acceptedCount: 1, failedCount: 0 });
       expect(deliveryRow(a)).toMatchObject({ status: "ended", lastEvent: "end", lastSequence: 1 });
     } finally {
@@ -2450,8 +3254,13 @@ describe("Live Activity late push results (#174)", () => {
         route === "signed background"
           ? await registerInBackground(replacedDelivery.id, "native-a9", "a9".repeat(32))
           : await registerUpdateToken(undefined, "native-a9", "a9".repeat(32), D1);
-      expect(registered.status).toBe(200);
-      expect(await registered.json()).toMatchObject({ replayedTerminal: false });
+      expect(registered.status).toBe(404);
+      expect(deliveryRow(a, D1)).toEqual(
+        expect.objectContaining({
+          nativeActivityId: null,
+          updateTokenCiphertext: null,
+        }),
+      );
       expect(apnsCalls).toHaveLength(callsBefore);
       expect(attempts(a, "end")).toHaveLength(1);
       expect(operation(a, "end")).toMatchObject({ acceptedCount: 0, failedCount: 1 });

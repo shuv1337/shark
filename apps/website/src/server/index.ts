@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { serve } from "@hono/node-server";
 import { app } from "./app";
 import { sqlite } from "./db";
-import { runMigrations } from "./db/migrate";
+import { clearDuplicateLiveActivityPins, runMigrations } from "./db/migrate";
 import { assertRuntimeEnv, env } from "./env";
 import { pruneAnalytics } from "./lib/analytics";
 import { startBoardSweeper } from "./lib/board";
@@ -12,10 +12,13 @@ import { errorClass } from "./lib/error-class";
 import { startInteractionCallbackWorker } from "./lib/interaction-callbacks";
 import { startOAuthSweeper } from "./lib/oauth";
 import { startOncallEscalationWorker } from "./lib/oncall";
+import { recoverLiveActivities } from "./routes/activities";
 import { mountPrivateStaticRoutes } from "./static";
 
 assertRuntimeEnv();
 runMigrations();
+clearDuplicateLiveActivityPins();
+void recoverLiveActivities().catch(() => console.error("[live-activity] Startup recovery failed"));
 // Bounds the analytics log at startup; long-running processes prune opportunistically.
 pruneAnalytics();
 startInteractionCallbackWorker();

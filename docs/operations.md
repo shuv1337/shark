@@ -157,13 +157,13 @@ Before every non-first deployment, the operator promotion helper stops the app, 
 copies the main SQLite file, opens the copy read-only, requires `integrity_check = ok`, verifies the
 entire sequence of timestamps and Drizzle SQL hashes in insertion order, then checks the schema.
 All tables introduced through that checkpoint must be present, and tables from later known
-migrations must be absent. The same rule applies to the `device.unregister_secret_hash` column
-introduced in 0032. The helper requires a verified encrypted Restic snapshot before starting the
-new image.
+migrations must be absent. The same rule applies to `device.unregister_secret_hash` from
+0032 and `live_activity_delivery.end_replay_claim` from 0033. The helper requires a verified
+encrypted Restic snapshot before starting the new image.
 
 The nightly helper runs the same validator from the current image. The deploy helper runs it
 from the incoming image, so an intact older prefix is valid before upgrade. Readiness requires
-the full current history, table set and unregister column. On failure, check the logged stage
+the full current history, table set and both columns. On failure, check the logged stage
 (`open`, `copy` or `verify`) and SQLite code when present. Preserve the original database and
 investigate any mismatch before retrying. Keep previously applied migration SQL files byte-for-byte intact.
 
@@ -204,6 +204,40 @@ release, prove the running image ID, then verify readiness, authenticated dashbo
 test notification. Rollback stays a manual operator step; the schema-compatible case was drilled
 on 2026-10-10 (`docs/verification.md`), and a rollback that needs the database restore has not
 been.
+
+### Live Activity token registration and rollback
+
+Migration `0033_live_activity_recovery` adds a nullable replay claim to each delivery.
+It rebuilds `live_activity_delivery_attempt` with its original row IDs and inbox trigger.
+Removing a device still removes its deliveries and credentials. Attempts now keep the
+delivery ID until the owning activity or operation is deleted, so a sibling's late end
+does not lose the removed device's outcome. Previously deleted attempts cannot be restored.
+
+At startup the server clears the native ID, encrypted update token, token timestamp and claim
+on **every** delivery sharing a native ID with another delivery on the same device. The boot log
+contains only the affected row count. This repair is safe to repeat. A signed registration can
+correct a unique stale pin on its own delivery. A session upload cannot change a pin. Neither
+route can claim a pin held by a different delivery on the device.
+
+Start a single server process against the database. Before serving requests it reconciles
+interrupted starts from stored results and fails still-pending targets without sending another
+start. It requeues eligible interrupted end replays and sends them in the background. A
+registration retry or matching idempotent end can also pick up a pending replay. A crash after
+APNs accepts an end and before SQLite records the result can repeat that end with the same
+timestamp and operation. Only the current claim can update the outcome.
+
+After duplicate repair, a server-started activity needs a fresh signed registration from its
+own iOS registrar. Foreground session uploads with only a native ID can rotate an existing
+binding. They receive 404 for an unknown or ambiguous ID. The current iOS registrar makes
+five attempts and runs again on a cold launch for activities still present. Returning to the
+foreground alone cannot recover an unbound activity after those attempts fail. Treat native
+foreground recovery as a rollout blocker.
+
+**Rollback across 0033 requires the pre-0033 database.** Readiness now requires 34 ordered
+records ending at `1797053290181`. To return to 0032, follow the
+[verified restore procedure](#rolling-back-across-a-pending-migration) using the copy with
+33 records captured before 0033. Preserve a separate copy of the migrated database for
+reconciliation. A restore cannot recall pushes already sent.
 
 ## Manual checks
 
@@ -295,34 +329,27 @@ alert break the request or worker that raised it. It receives:
 `compose.yaml` and `shark-materialize-secrets` do not pass `OPS_WEBHOOK_URL`. Enabling it in
 production is a separate reviewed change to both, with the URL stored in the application vault.
 
-#### Rolling back across migration 0032
+#### Rolling back across a pending migration
 
-Migration `0032_device_unregister` adds nullable `device.unregister_secret_hash`. Readiness
-requires the column and all 33 ordered migration records through `created_at = 1797050703544`.
-The previous image expects 32 and reports 503 against the upgraded database. For rollback to
-0031, use a reviewed validator image that knows 0032 to check the pre-deploy snapshot as
-described below. Confirm exactly 32 records ending at `1796507672171` and no unregister column.
-Deleting only the last ledger row leaves the schema ahead and would break the next upgrade.
+The previous image expects its exact schema and reports 503 against a later migration.
+Restore the pre-deploy database that `shark-deploy` captured for the upgrade. Match the
+copy to the image being restored, especially when a single deployment applied several
+migrations. Deleting ledger rows leaves the schema ahead and breaks the next upgrade.
 
-If promotion failed after applying 0032, locate the snapshot by the attempted SHA, since no
-successful provenance record was written. Stop the service before restoring the verified copy,
-then start the previous 32-migration image and confirm `/api/health` returns 200.
-Restoring loses all later writes, including registrations, sign-outs and account deletions.
-Reconcile account and push access before resuming delivery. Reopen the app to refresh registrations.
+| Migration being undone | Required pre-migration copy | Expected schema in the copy |
+| --- | --- | --- |
+| `0033_live_activity_recovery` | Before 0033, through 0032 with 33 records ending at `1797050703544` | `device.unregister_secret_hash` present, `live_activity_delivery.end_replay_claim` absent |
+| `0032_device_unregister` | Before 0032, through 0031 with 32 records ending at `1796507672171` | `feedback` present, both later columns absent |
+| `0031_agent_feedback` | Before 0031, through 0030 with 31 records ending at `1795055014388` | `feedback` and both later columns absent |
 
-#### Rolling back across migration 0031
-
-This release adds migration `0031_agent_feedback`, so a migrated database has 32 migrations. An
-earlier image expects exactly 31 and answers `/api/health` with 503 against it, so starting the
-previous image alone is not a rollback, and a successful `compose up` is not proof of health.
-Rolling back across this release means restoring the pre-deploy database copy that
-`shark-deploy` captured before the upgrade. Every write after the upgrade, including feedback
-reports, is lost by that restore.
+Restoring discards every later write, including feedback reports, registrations, sign-outs
+and account deletions. Reconcile account and push access before resuming delivery. Reopen
+the app to refresh registrations.
 
 - **The deploy succeeded.** The Restic snapshot ID is the `backup_id` in
   `/home/exedev/shark/provenance/<release-sha>.json` (and in `/home/exedev/shark/current` while
   that release is recorded).
-- **0031 ran but the deploy failed its probes.** `shark-deploy` writes no provenance file for the
+- **Migrations ran but the deploy failed its probes.** `shark-deploy` writes no provenance file for the
   attempted SHA, `current` still names the previous deploy, and its rollback restarts the previous
   image, which then reports 503. The copy is still in the `repos/shark-prod` Restic repository as
   `hark.sqlite.pre-<attempted-sha>`, backed up from its staging directory
@@ -340,7 +367,8 @@ reports, is lost by that restore.
   `find` prints the snapshot ID and the full staging path to pass to `dump`.
 
 Before restoring either copy, run checkpoint validation against a scratch copy. Use a reviewed
-image that includes ordered migration and table validation and recognizes the previous schema.
+image that knows the migration being undone and verifies ordered timestamps, SQL hashes,
+tables and columns for the previous schema.
 Older images checked only the count and latest timestamp after the integrity check. The backup
 command runs no migrations.
 
