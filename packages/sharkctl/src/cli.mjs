@@ -34,13 +34,17 @@ const TERMINAL = new Set(["approved", "denied", "yes", "no", "replied", "cancele
 export class UsageError extends Error {}
 export { RequestError } from "./client.mjs";
 
-export function parseDuration(value) {
+function durationSeconds(value) {
   const match = String(value).match(/^(\d+(?:\.\d+)?)(s|m|h|d)?$/);
   if (!match) throw new UsageError(`Invalid duration: ${value}`);
   const amount = Number(match[1]);
   const multiplier =
     match[2] === "d" ? 86_400 : match[2] === "h" ? 3600 : match[2] === "m" ? 60 : 1;
-  return Math.round(amount * multiplier);
+  return amount * multiplier;
+}
+
+export function parseDuration(value) {
+  return Math.round(durationSeconds(value));
 }
 
 function parseAccentColor(value) {
@@ -499,7 +503,7 @@ const WAIT_TRANSPORT_GRACE_MS = 200;
 async function waitForInteraction(config, id, timeoutSeconds, runtime) {
   const now = runtime?.now ?? Date.now;
   const pause = runtime?.sleep ?? sleep;
-  const deadline = now() + timeoutSeconds * 1000;
+  const deadline = now() + Math.round(timeoutSeconds * 1000);
   let backoff = 250;
   let body;
   while (true) {
@@ -1351,7 +1355,7 @@ export async function execute(argv, env = process.env, overrides = {}) {
     return { body, exitCode: interactionExitCode(body.interaction) };
   }
   if (group === "interaction" && action === "wait" && id) {
-    const timeout = parseDuration(options.timeout ?? "60s");
+    const timeout = durationSeconds(options.timeout ?? "60s");
     const body = await waitForInteraction(config, id, timeout, runtime);
     return {
       body,
@@ -1466,7 +1470,9 @@ export async function execute(argv, env = process.env, overrides = {}) {
       if (!prompt) throw new UsageError("notify ask requires a prompt");
       const liveActivity = options["live-activity"] || stdin.presentation === "live_activity";
       const waitTimeout =
-        options.wait && options.timeout !== undefined ? parseDuration(options.timeout) : undefined;
+        options.wait && options.timeout !== undefined
+          ? durationSeconds(options.timeout)
+          : undefined;
       let expiresInSeconds;
       if (options["expires-in"] !== undefined || stdin.expiresIn !== undefined) {
         // An explicit --expires-in flag or stdin.expiresIn always wins.
@@ -1476,7 +1482,10 @@ export async function execute(argv, env = process.env, overrides = {}) {
         // expiry from the wait timeout so the prompt stays answerable for as
         // long as the caller intends to wait. Clamp to the server range
         // (30 s through 24 h), or 8 h for an effective Live Activity.
-        expiresInSeconds = Math.min(Math.max(waitTimeout, 30), liveActivity ? 28_800 : 86_400);
+        expiresInSeconds = Math.min(
+          Math.max(Math.ceil(waitTimeout), 30),
+          liveActivity ? 28_800 : 86_400,
+        );
       } else {
         expiresInSeconds = parseDuration("15m");
       }

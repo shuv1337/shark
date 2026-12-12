@@ -2446,3 +2446,37 @@ test("wait defaults to the normal sleep function when a runtime omits it", async
   assert.equal(result.exitCode, 0);
   assert.deepEqual(delays, [250]);
 });
+
+for (const args of [
+  ["interaction", "wait", "int_x"],
+  ["notify", "ask", "Proceed?", "--approval", "--wait"],
+]) {
+  for (const [timeout, elapsed, status, expected] of [
+    ["1.5s", 1400, "approved", 0],
+    ["1.5s", 1600, "approved", 4],
+    ["1.5s", 1850, "approved", 4],
+    ["0", 10, "approved", 0],
+    ["0", 10, "pending", 4],
+  ]) {
+    test(`${args[0]} --timeout ${timeout} returns ${expected} for ${status} at ${elapsed} ms`, async (t) => {
+      const clock = waitClock();
+      const output = t.mock.method(console, "log", () => {});
+      t.mock.method(console, "error", () => {});
+      let reads = 0;
+      t.mock.method(globalThis, "fetch", async (_url, init) => {
+        if (init.method === "POST") {
+          return Response.json({ accepted: 1, interaction: { id: "int_x", status: "pending" } });
+        }
+        reads++;
+        await clock.sleep(elapsed);
+        return Response.json({
+          interaction: { id: "int_x", status },
+          timedOut: status === "pending",
+        });
+      });
+      assert.equal(await run([...args, "--timeout", timeout], waitEnv, clock), expected);
+      assert.equal(reads, 1);
+      if (expected === 4 && status === "approved") assert.equal(output.mock.callCount(), 0);
+    });
+  }
+}
