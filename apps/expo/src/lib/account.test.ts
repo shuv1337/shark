@@ -887,15 +887,18 @@ describe("registration-scoped sign-out", () => {
     expect(state.secureStore.size).toBe(0);
   });
 
-  it("waits for an in-flight registration to commit before DELETE even if its response is lost", async () => {
+  it.each([250, 3000])("removes a registration committed at %i ms with lost reply", async (ms) => {
     vi.useFakeTimers();
+    const start = Date.now();
+    const deletes: number[] = [];
     let active = false;
     state.registerDeviceHandler = async () => {
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      await new Promise((resolve) => setTimeout(resolve, ms));
       active = true;
       throw new Error("response lost");
     };
     state.unregisterDeviceHandler = async () => {
+      deletes.push(Date.now() - start);
       active = false;
       return { ok: true };
     };
@@ -904,14 +907,15 @@ describe("registration-scoped sign-out", () => {
     const signingOut = signOut({
       clearLocalDevice: async () => {
         const result = await clearDevice();
-        await new Promise((resolve) => setTimeout(resolve, 250));
+        await new Promise((resolve) => setTimeout(resolve, ms));
         return result;
       },
     });
-    await vi.advanceTimersByTimeAsync(249);
+    await vi.advanceTimersByTimeAsync(ms - 1);
     await registering;
     expect(state.calls).not.toContain("authClient.signOut");
-    expect(state.unregisterDeviceCalls).toEqual([{ expoPushToken: state.expoPushToken }]);
+    expect(deletes).toEqual(ms === 250 ? [250] : [2650, 3000]);
+    expect(state.unregisterDeviceCalls[0]).toEqual({ expoPushToken: state.expoPushToken });
     expect(active).toBe(false);
     await vi.advanceTimersByTimeAsync(1);
     await expect(signingOut).resolves.toBe(true);
@@ -976,7 +980,9 @@ describe("registration-scoped sign-out", () => {
     const registering = registerThisDevice();
     await request;
     const signingOut = signOut();
-    await vi.advanceTimersByTimeAsync(2500);
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(state.calls).not.toContain("authClient.signOut");
+    await vi.advanceTimersByTimeAsync(1);
     await signingOut;
     const newer = JSON.stringify({ ...proof, unregisterSecret: "b".repeat(43) });
     state.secureStore.set(UNREGISTER_PROOF_KEY, newer);

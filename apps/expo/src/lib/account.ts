@@ -137,6 +137,7 @@ async function unregisterOnSignOut(
   const deadline = Date.now() + timeoutMs;
   const canDelete = tokens.length > 0 && !!cookie;
   const budget = canDelete ? timeoutMs / 2 : timeoutMs;
+  const current = registration;
   const [outcome] = await Promise.all([
     proof ? tryUnregisterProof(proof, budget) : null,
     canDelete && registration
@@ -144,7 +145,15 @@ async function unregisterOnSignOut(
       : null,
   ]);
   const requests = canDelete
-    ? tokens.map((expoPushToken) => api.unregisterDevice({ expoPushToken }, cookie))
+    ? tokens.flatMap((expoPushToken) => {
+        const remove = () => api.unregisterDevice({ expoPushToken }, cookie);
+        if (!current || current !== registration) return [remove()];
+        const settled = Promise.allSettled([current.result]);
+        const repeat = withTimeout(settled, deadline - Date.now(), "Timed out").then(() => {
+          if (Date.now() < deadline) return remove();
+        });
+        return [remove(), repeat];
+      })
     : [];
   const persist = proof && outcome ? recordUnregisterResult(proof, outcome) : undefined;
   await withTimeout(
