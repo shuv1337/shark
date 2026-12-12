@@ -24,6 +24,7 @@ import {
 import { env } from "../env";
 import { isEmailAllowed } from "./admission";
 import { track, trackUserActive } from "./analytics";
+import { errorClass } from "./error-class";
 import { newId } from "./id";
 
 /**
@@ -521,7 +522,7 @@ export function startOAuthSweeper(): () => void {
     try {
       sweepOAuthStorage();
     } catch (error) {
-      console.error("[oauth] Sweep failed", error);
+      console.error("[oauth] Sweep failed", errorClass(error));
     }
   };
   sweep();

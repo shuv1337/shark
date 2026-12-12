@@ -303,6 +303,21 @@ describe("agent asks", () => {
     ]);
   });
 
+  it("keeps an omitted body on re-posts and later revisions", async () => {
+    const first = await createAsk();
+    const again = await createAsk({ body: undefined });
+    expect(again.body).toMatchObject({
+      changed: false,
+      pushed: false,
+      ask: { body: baseAsk.body, revision: 1, digest: first.body.ask.digest },
+    });
+    expect(sent).toHaveLength(1);
+    const revised = await createAsk({ body: undefined, title: "Different question" });
+    expect(revised.body.ask).toMatchObject({ body: baseAsk.body, revision: 2 });
+    const cleared = await createAsk({ body: "", title: "Different question" });
+    expect(cleared.body.ask).toMatchObject({ body: null, revision: 3 });
+  });
+
   it("keeps p2 asks and push:none off the phone", async () => {
     const quiet = await createAsk({ priority: "p2" });
     expect(quiet.body.pushed).toBe(false);
@@ -829,6 +844,18 @@ describe("work re-posts", () => {
     expect(response.status).toBeLessThan(300);
     return ((await response.json()) as { work: Work }).work;
   };
+
+  it("requires a title at creation and preserves the latest title on an owner's heartbeat", async () => {
+    const key = "fm:retitle";
+    const heartbeat = { key, state: "review" };
+    const request = { method: "PUT", body: JSON.stringify(heartbeat) };
+    expect((await agent("/work", FM, request)).status).toBe(422);
+    expect((await agent(`/work/${key}`, FM)).status).toBe(404);
+    await put({ key, title: "Original", state: "queued" });
+    await put({ key, title: "Renamed", state: "in_flight" });
+    expect((await agent("/work", BRO, request)).status).toBe(409);
+    expect(await put(heartbeat)).toMatchObject({ title: "Renamed", state: "review" });
+  });
 
   it("keeps omitted fields on a heartbeat and clears only what is sent as null or []", async () => {
     const { body: asked } = await createAsk({ key: "fm:keep:ask" });

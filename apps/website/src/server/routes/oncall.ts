@@ -11,6 +11,7 @@ import { z } from "zod";
 import { db } from "../db";
 import { oncallGroup, oncallOverride, oncallPage, team, teamMember } from "../db/schema";
 import { getBilling } from "../lib/billing";
+import { errorClass } from "../lib/error-class";
 import { newId } from "../lib/id";
 import {
   acknowledgePage,
@@ -34,7 +35,7 @@ import {
 import { onCallThroughout, upcomingShifts } from "../lib/oncall-schedule";
 import { agentAdmission } from "../lib/rate-windows";
 import { requireSameOriginOrNative } from "../lib/same-origin";
-import { errorClass, hasRole, sendNotice } from "../lib/teams";
+import { hasRole, sendNotice } from "../lib/teams";
 import {
   type AgentEnv,
   type AuthedEnv,

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { errorClass } from "./teams";
+import { errorClass } from "./error-class";
 
 describe("errorClass", () => {
   it("labels built-in error classes", () => {

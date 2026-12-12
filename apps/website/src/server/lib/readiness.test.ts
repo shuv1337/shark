@@ -1,4 +1,5 @@
 import Database from "better-sqlite3";
+import { readMigrationFiles } from "drizzle-orm/migrator";
 import { afterEach, describe, expect, it } from "vitest";
 
 process.env.DATABASE_URL = ":memory:";
@@ -7,6 +8,56 @@ const { databaseIsReady, EXPECTED_MIGRATION_COUNT, EXPECTED_MIGRATION_CREATED_AT
   "./readiness"
 );
 
+// Pin the current readiness fixture independently of the validator.
+const pinnedTables = [
+  "account",
+  "agent_notification",
+  "agent_notification_retry",
+  "analytics_daily",
+  "analytics_event",
+  "analytics_user_day",
+  "api_token",
+  "app",
+  "app_member_state",
+  "app_pass_use",
+  "app_signing_key",
+  "apple_native_grant",
+  "board_ask",
+  "board_ask_event",
+  "board_note",
+  "board_work_item",
+  "device",
+  "device_authorization_request",
+  "event",
+  "feedback",
+  "inbox_item",
+  "inbox_item_event",
+  "interaction",
+  "live_activity",
+  "live_activity_delivery",
+  "live_activity_delivery_attempt",
+  "live_activity_operation",
+  "macos_device",
+  "message_draft",
+  "oauth_access_token",
+  "oauth_client",
+  "oauth_consent",
+  "oauth_refresh_token",
+  "oncall_group",
+  "oncall_override",
+  "oncall_page",
+  "oncall_page_recipient",
+  "project",
+  "service",
+  "session",
+  "team",
+  "team_invite",
+  "team_member",
+  "user",
+  "verification",
+  "web_push_subscription",
+];
+const migrations = readMigrationFiles({ migrationsFolder: "drizzle" });
 const databases: Database.Database[] = [];
 
 function makeDatabase(options?: { migrationCount?: number; latest?: number }) {
@@ -18,47 +69,7 @@ function makeDatabase(options?: { migrationCount?: number; latest?: number }) {
       hash text not null,
       created_at numeric
     );
-    ${[
-      "user",
-      "session",
-      "account",
-      "service",
-      "device",
-      "web_push_subscription",
-      "macos_device",
-      "event",
-      "api_token",
-      "interaction",
-      "message_draft",
-      "live_activity",
-      "live_activity_delivery",
-      "inbox_item",
-      "inbox_item_event",
-      "app",
-      "app_signing_key",
-      "app_pass_use",
-      "board_ask",
-      "board_ask_event",
-      "board_work_item",
-      "board_note",
-      "project",
-      "team",
-      "team_member",
-      "team_invite",
-      "app_member_state",
-      "oncall_group",
-      "oncall_override",
-      "oncall_page",
-      "oncall_page_recipient",
-      "oauth_client",
-      "oauth_access_token",
-      "oauth_refresh_token",
-      "oauth_consent",
-      "agent_notification_retry",
-      "feedback",
-    ]
-      .map((name) => `create table "${name}" (id text primary key);`)
-      .join("\n")}
+    ${pinnedTables.map((name) => `create table "${name}" (id text primary key);`).join("\n")}
   `);
   const count = options?.migrationCount ?? EXPECTED_MIGRATION_COUNT;
   const insert = database.prepare(
@@ -66,7 +77,9 @@ function makeDatabase(options?: { migrationCount?: number; latest?: number }) {
   );
   for (let index = 0; index < count; index += 1) {
     const latest = options?.latest ?? EXPECTED_MIGRATION_CREATED_AT;
-    insert.run(`hash-${index}`, index === count - 1 ? latest : index);
+    const migration = migrations[index];
+    if (!migration) throw new Error("Missing test migration");
+    insert.run(migration.hash, index === count - 1 ? latest : migration.folderMillis);
   }
   return database;
 }
@@ -80,16 +93,13 @@ describe("databaseIsReady", () => {
     expect(databaseIsReady(makeDatabase())).toBe(true);
   });
 
-  it("rejects a database missing message drafts despite a current ledger", () => {
+  it("requires every pinned table despite a current ledger", () => {
     const database = makeDatabase();
-    database.exec('drop table "message_draft"');
-    expect(databaseIsReady(database)).toBe(false);
-  });
-
-  it("rejects a database missing the feedback table despite a current ledger", () => {
-    const database = makeDatabase();
-    database.exec('drop table "feedback"');
-    expect(databaseIsReady(database)).toBe(false);
+    for (const name of pinnedTables) {
+      database.exec(`savepoint missing; drop table "${name}"`);
+      expect(databaseIsReady(database), name).toBe(false);
+      database.exec("rollback to missing; release missing");
+    }
   });
 
   it("rejects incomplete or unexpected migration state", () => {

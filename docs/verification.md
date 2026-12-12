@@ -3,6 +3,24 @@
 This ledger records evidence without secrets, user content, private identifiers, or unredacted
 logs. Unchecked release evidence keeps the goal active.
 
+## Deployment handoff
+
+Prepare a draft of the entry below when handing off a release. Fill in known facts and leave
+unobserved steps pending. After promotion, add the dated entry under Source baseline in a
+follow-up pull request. Require the current `Verify source` check, resolve review conversations,
+and squash or rebase to keep the history linear. Keep raw logs, user data and credentials out of
+both the draft and the PR.
+
+```md
+- <date and time PST/PDT> — <source PRs and full main SHA>, <previous SHA>
+  - Publisher run <link>, result <pending>, image digest <pending>
+  - Reviewed host helper installation <pending or unchanged>, checkpoint and verified encrypted
+    snapshot <pending>, promotion or rollback outcome <pending>
+  - Running image ID and OCI revision match <pending>, loopback and public health <pending>,
+    anonymous private-route denial <pending>
+  - Authenticated, notification and device checks <pending or explicitly skipped, with reason>
+```
+
 ## Source baseline
 
 - 2026-10-18 (PDT): read-only production reconciliation found `shark-prod`

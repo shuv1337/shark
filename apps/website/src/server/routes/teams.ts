@@ -20,6 +20,7 @@ import { db } from "../db";
 import { app, oncallGroup, team, teamInvite, teamMember, user as userTable } from "../db/schema";
 import { env, normalizeEmail } from "../env";
 import { selectAppsWithJoins, toAppDto } from "../lib/apps";
+import { errorClass } from "../lib/error-class";
 import { newId } from "../lib/id";
 import { checkRotation, listTeamPages, toGroupDto } from "../lib/oncall";
 import { requireSameOriginOrNative } from "../lib/same-origin";
@@ -27,7 +28,6 @@ import { syncTeamSeats } from "../lib/team-billing";
 import {
   billingCustomer,
   deleteTeam,
-  errorClass,
   hasRole,
   listMembers,
   listTeams,

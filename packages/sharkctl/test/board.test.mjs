@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -10,7 +10,7 @@ import {
   parseLinks,
   parseOptions,
 } from "../src/board.mjs";
-import { execute, parseArgs } from "../src/cli.mjs";
+import { execute, parseArgs, run } from "../src/cli.mjs";
 
 const env = { HARK_TOKEN: "hark_test", HARK_API_URL: "https://example.test" };
 
@@ -410,4 +410,100 @@ test("a board 403 names the scope the route requires", async () => {
   } finally {
     restore();
   }
+});
+
+test("board ask sends inline text, rejects conflicting sources, and screens it locally", async () => {
+  const { calls, restore } = mockFetch(() => Response.json({ ask: { status: "open" } }));
+  const ask = ["board", "ask", "--key", "fm:x", "--title", "Review?"];
+  try {
+    await execute([...ask, "--body", "Inline text", "--stdin"], env, {
+      stdin: [JSON.stringify({ body: "From stdin" })],
+    });
+    assert.equal(calls[0].body.body, "Inline text");
+    await execute([...ask, "--body=Result a=b"], env);
+    assert.equal(calls[1].body.body, "Result a=b");
+    await assert.rejects(
+      execute([...ask, "--body", "Text", "--body-file", "missing"], env),
+      /either --body or --body-file/,
+    );
+    await assert.rejects(execute([...ask, "--body", `hark_${"x".repeat(43)}`], env), /Refusing/);
+    assert.equal(calls.length, 2);
+  } finally {
+    restore();
+  }
+});
+
+test("board work omits title on a heartbeat and screens the full status before truncating", async () => {
+  const { calls, restore } = mockFetch(() =>
+    Response.json({ work: { title: "Stored" }, created: false }),
+  );
+  const work = ["board", "work", "--key", "fm:x", "--state", "review"];
+  const warnings = [];
+  const runtime = { stderr: (message) => warnings.push(message) };
+  try {
+    const result = await execute([...work, "--status", "x".repeat(60)], env, runtime);
+    assert.deepEqual(result, { exitCode: 0, body: { work: { title: "Stored" }, created: false } });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].method, "PUT");
+    assert.deepEqual(calls[0].body, { key: "fm:x", state: "review", statusLabel: "x".repeat(60) });
+    assert.equal(warnings.length, 0);
+    await execute([...work, "--status", `${"x".repeat(59)}🚀`], env, runtime);
+    assert.equal(calls[1].body.statusLabel, "x".repeat(59));
+    await execute(["board", "done", "--key", "fm:x", "--stdin"], env, {
+      ...runtime,
+      stdin: [JSON.stringify({ statusLabel: "x".repeat(61) })],
+    });
+    assert.equal(calls[2].body.statusLabel, "x".repeat(60));
+    assert.equal(warnings.length, 2);
+    await execute([...work, "--stdin"], env, { stdin: ['{"statusLabel":null}'] });
+    assert.equal(calls[3].body.statusLabel, null);
+    await assert.rejects(
+      execute([...work, "--status", `${"a".repeat(55)} hark_${"s".repeat(43)}`], env, runtime),
+      /Refusing/,
+    );
+    assert.equal(calls.length, 4);
+    await assert.rejects(execute(["board", "work", "--key", "k"], env), /--state/);
+  } finally {
+    restore();
+  }
+});
+
+test("work reports missing titles as usage on both server versions without masking other errors", async (t) => {
+  const errors = t.mock.method(console, "error", () => {});
+  const args = ["board", "work", "--key", "new", "--state", "queued"];
+  const replies = [
+    [400, { error: "Invalid work item", issues: [{ path: ["title"], code: "invalid_type" }] }],
+    [422, { error: "A new work item needs a title" }],
+    [400, { error: "Invalid work item", issues: [{ path: ["detail"] }] }],
+    [422, { error: "Board content rejected" }],
+    [409, { error: "Another agent owns this work key" }],
+  ];
+  t.mock.method(globalThis, "fetch", async () => {
+    const [status, body] = replies.shift();
+    return Response.json(body, { status });
+  });
+  for (const expected of [2, 2, 1, 1, 1]) {
+    assert.equal(await run(args, env), expected);
+    if (expected === 2) assert.match(errors.mock.calls.at(-1).arguments[0], /--title/);
+  }
+});
+
+test("re-posting an ask with an empty file or stdin omits the body", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "shark-empty-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "body");
+  await writeFile(file, "  \n");
+  const args = ["board", "ask", "--key", "k", "--title", "Proceed?", "--allow-text"];
+  const { calls, restore } = mockFetch(() => Response.json({ ask: { status: "open" } }));
+  t.after(restore);
+  await execute([...args, "--body", "Existing"], env);
+  await execute([...args, "--body-file", file], env);
+  await execute([...args, "--stdin"], env, { stdin: ['{"body":""}'] });
+  await execute([...args, "--stdin", "--body-file", file], env, {
+    stdin: ['{"body":"overridden"}'],
+  });
+  await execute([...args, "--stdin"], env, { stdin: ['{"body":null}'] });
+  await execute([...args, "--body-file", "-"], env);
+  assert.equal(calls[0].body.body, "Existing");
+  for (const call of calls.slice(1)) assert.equal(Object.hasOwn(call.body, "body"), false);
 });

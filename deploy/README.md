@@ -58,6 +58,10 @@ refuses to initialize a missing repository.
 
 Run `deploy/test-helpers` before installing updated helpers.
 
+At handoff, draft the [verification entry](../docs/verification.md#deployment-handoff) with
+the source PRs, main SHA, publisher run and digest. Keep promotion and acceptance pending until
+observed. Installing reviewed host helpers is a separate operator step from publishing an image.
+
 To promote, copy the full source SHA and image digest from a green production-publisher run, log
 into exe.dev with the existing operator identity, and start the helper detached from the SSH
 session, so that a dropped connection or a closing agent session cannot interrupt it:
@@ -101,8 +105,8 @@ The helper:
    `refs/heads/main`, the selected SHA, and a GitHub-hosted runner;
 3. anonymously pulls and confirms the exact digest;
 4. refreshes application secrets through the scoped 1Password service account;
-5. arms the rollback, stops the current container, and verifies an exact-schema SQLite checkpoint
-   copy;
+5. arms the rollback, stops the current container, and verifies the SQLite checkpoint copy against
+   its ordered migration history and the tables required at that version;
 6. requires a verified encrypted Restic snapshot before replacing an existing deployment;
 7. starts Compose with the exact digest, verifies readiness and the private HTTP boundary; and
 8. proves the running image ID and records SHA, digest, image ID, backup ID, and timestamp.

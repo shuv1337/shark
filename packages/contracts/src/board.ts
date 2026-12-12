@@ -189,7 +189,9 @@ export const boardAskCancelSchema = z.object({
  */
 export const boardWorkUpsertSchema = z.object({
   key: boardKeySchema,
-  title: singleLine(BOARD_TITLE_MAX_CHARS),
+  title: singleLine(BOARD_TITLE_MAX_CHARS)
+    .optional()
+    .describe("Required on creation. Omit on a heartbeat to keep the current title."),
   state: z.enum(BOARD_WORK_ACTIVE_STATES),
   statusLabel: singleLine(60).nullable().optional(),
   detail: multiLine(240).nullable().optional(),
