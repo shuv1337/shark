@@ -37,6 +37,7 @@ import {
   admitLiveActivityMutation,
   dispatchLiveActivity,
   dispatchLiveActivityEnd,
+  dispatchLiveActivityStart,
   endReplaced,
   expireLiveActivity,
   findBlockingDeliveries,
@@ -48,8 +49,7 @@ import {
   ReplacementConflictError,
   recordActivityDispatch,
   replayOperationResult,
-  sendReplacementEnds,
-  startReplayCounts,
+  replayStart,
   terminalLiveActivityConflict,
   toLiveActivityDto,
   trackActivityOutcome,
@@ -180,8 +180,9 @@ function response(row: ActivityRow, result?: DeliveryResult, extras: Record<stri
   };
 }
 
-function idempotentStartResponse(row: ActivityRow) {
-  return response(row, startReplayCounts(row.id), { idempotent: true });
+function idempotentStartResponse(c: Context, existing: ActivityRow) {
+  const { row, counts, status, extras } = replayStart(existing);
+  return c.json(response(row, counts, extras), status);
 }
 
 async function eligibleDevices(
@@ -296,7 +297,7 @@ export const activityHooksRoute = new Hono()
             409,
           );
         }
-        return c.json(idempotentStartResponse(await expireLiveActivity(existing)));
+        return idempotentStartResponse(c, await expireLiveActivity(existing));
       }
     }
     const billing = await getBilling(owner, true);
@@ -465,7 +466,7 @@ export const activityHooksRoute = new Hono()
           )
           .limit(1);
         if (existing?.requestHash === requestHash) {
-          return c.json(idempotentStartResponse(existing));
+          return idempotentStartResponse(c, existing);
         }
         if (existing) {
           return c.json(
@@ -522,26 +523,21 @@ export const activityHooksRoute = new Hono()
           409,
         );
       }
-      return c.json(idempotentStartResponse(await expireLiveActivity(existing)));
+      return idempotentStartResponse(c, await expireLiveActivity(existing));
     }
     if ("refused" in created) {
       c.header("Retry-After", "60");
       return c.json(refusal(created.refused), 429);
     }
 
-    await sendReplacementEnds(created.ended, now);
-    const result = await dispatchLiveActivity(
+    const { row, result } = await dispatchLiveActivityStart(
       created.row,
       created.deliveries,
       operationId,
-      "start",
       { requesterServiceId: service.id },
+      created.ended,
+      now,
     );
-    const row = recordActivityDispatch(created.row, "start", created.deliveries, result, now);
-    await db
-      .update(liveActivityOperation)
-      .set({ acceptedCount: result.accepted, failedCount: result.failed })
-      .where(eq(liveActivityOperation.id, operationId));
     trackActivityOutcome(
       "live_activity_started",
       service.userId,

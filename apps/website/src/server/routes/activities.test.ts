@@ -2413,7 +2413,12 @@ describe("Live Activity late push results (#174)", () => {
     await bind(a, "native-registered", "da".repeat(32));
     const registered = deliveryRow(a);
     expect(registered.status).toBe("active");
+    // Registration removed the last pending marker, but the sender still owns the start.
+    const inFlight = await request();
+    const beforeAbort = operation(a, "start");
     await abortHeldStart(held, pending);
+    expect(inFlight.status).toBe(202);
+    expect(beforeAbort).toMatchObject({ acceptedCount: 0, failedCount: 0 });
     expect(attempts(a, "start")).toHaveLength(0);
     const expected = { acceptedCount: 1, failedCount: 0 };
     expect(operation(a, "start")).toMatchObject(expected);
@@ -2433,43 +2438,175 @@ describe("Live Activity late push results (#174)", () => {
     expect(apnsCalls).toHaveLength(1);
   });
 
-  it("recovers an uncounted registration at startup after PATCH advanced the activity", async () => {
+  it.each(["present", "unregistered"])(
+    "counts a retained start attempt and a surviving registration with D1 %s",
+    async (device) => {
+      const { sqlite } = await import("../db");
+      const { recoverLiveActivities } = await import("./activities");
+      const held = holdPush("start", { token: PUSH_TO_START[D2] });
+      const request = () =>
+        start({ title: "A", status: "Starting", deviceIds: [D1, D2] }, "registered-patch");
+      const pending = request();
+      await held.entered;
+      const a = heldActivityId();
+      await bind(a, "native-first", "dc".repeat(32));
+      await bind(a, "native-second", "dd".repeat(32), D2);
+      const patch = await agent(`/${a}`, WRITE_SECRET, {
+        method: "PATCH",
+        body: JSON.stringify({ status: "Running" }),
+      });
+      expect(await patch.json()).toMatchObject({ activity: { status: "active", sequence: 1 } });
+      const afterPatch = activityRow(a);
+      // Interrupt the owner's settlement too, leaving startup to recover the operation.
+      sqlite.exec(`CREATE TEMP TRIGGER abort_settlement BEFORE UPDATE OF accepted_count ON live_activity_operation
+      WHEN NEW.event = 'start' BEGIN SELECT RAISE(ABORT, 'synthetic interruption'); END;`);
+      try {
+        await abortHeldStart(held, pending);
+      } finally {
+        sqlite.exec("DROP TRIGGER abort_settlement");
+      }
+      const restore = device === "unregistered" ? await unregisterFirstDevice() : undefined;
+      try {
+        // Reproduce both historical checkpoints before the registration repair.
+        db.update(schema.liveActivityOperation)
+          .set({ acceptedCount: device === "unregistered" ? 1 : 0 })
+          .where(
+            and(
+              eq(schema.liveActivityOperation.activityId, a),
+              eq(schema.liveActivityOperation.event, "start"),
+            ),
+          )
+          .run();
+        expect(attempts(a, "start")).toHaveLength(1);
+        for (let pass = 0; pass < 3; pass++) {
+          await recoverLiveActivities();
+          expect(operation(a, "start")).toMatchObject({ acceptedCount: 2, failedCount: 0 });
+          expect(await (await request()).json()).toMatchObject({
+            idempotent: true,
+            accepted: 2,
+            failed: 0,
+          });
+        }
+        expect(activityRow(a)).toEqual(afterPatch);
+        expect(apnsCalls).toHaveLength(4);
+      } finally {
+        restore?.();
+      }
+    },
+  );
+
+  it.each(["explicit end", "partial replacement"])(
+    "keeps signed registration evidence after %s precedes a start rollback",
+    async (terminal) => {
+      const { recoverLiveActivities } = await import("./activities");
+      const deviceIds = terminal === "explicit end" ? [D2] : [D1, D2];
+      const held = holdPush("start", { token: PUSH_TO_START[D2] });
+      const request = () => start({ title: "A", status: "Starting", deviceIds }, "late-start");
+      const pending = request();
+      await held.entered;
+      const a = heldActivityId();
+      await bind(a, "native-early", "bc".repeat(32), D2);
+      if (terminal === "explicit end") {
+        expect(
+          (await agent(`/${a}/end`, WRITE_SECRET, { method: "POST", body: "{}" })).status,
+        ).toBe(200);
+      } else {
+        await startedId(start({ title: "B", status: "Starting", deviceIds: [D2], replace: true }));
+      }
+      const before = activityRow(a);
+      const delivery = deliveryRow(a, D2);
+      expect(delivery).toMatchObject({ status: "ended", nativeActivityId: "native-early" });
+      const calls = apnsCalls.length;
+      await abortHeldStart(held, pending);
+      for (let pass = 0; pass < 2; pass++) {
+        await recoverLiveActivities();
+        expect(await (await request()).json()).toMatchObject({
+          idempotent: true,
+          accepted: deviceIds.length,
+          failed: 0,
+        });
+      }
+      expect(operation(a, "start")).toMatchObject({
+        acceptedCount: deviceIds.length,
+        failedCount: 0,
+      });
+      if (terminal === "explicit end") expect(activityRow(a)).toEqual(before);
+      expect(deliveryRow(a, D2)).toEqual(delivery);
+      expect(apnsCalls).toHaveLength(calls);
+    },
+  );
+
+  it("settles an unregistered replaced target only once after a start rollback", async () => {
     const { sqlite } = await import("../db");
     const { recoverLiveActivities } = await import("./activities");
     const held = holdPush("start", { token: PUSH_TO_START[D2] });
+    const pending = start({ title: "A", status: "Starting", deviceIds: [D1, D2] });
+    await held.entered;
+    const a = heldActivityId();
+    await startedId(start({ title: "B", status: "Starting", deviceIds: [D2], replace: true }));
+    const terminal = deliveryRow(a, D2);
+    await abortHeldStart(held, pending);
+    await recoverLiveActivities();
+    const changes = sqlite.prepare("SELECT total_changes() AS n").get();
+    await recoverLiveActivities();
+    expect(sqlite.prepare("SELECT total_changes() AS n").get()).toEqual(changes);
+    expect(operation(a, "start")).toMatchObject({ acceptedCount: 1, failedCount: 1 });
+    expect(deliveryRow(a, D2)).toEqual(terminal);
+    expect(apnsCalls).toHaveLength(3);
+  });
+
+  it("repairs an aborted start count write from a durable receipt on immediate retry", async () => {
+    const { sqlite } = await import("../db");
     const request = () =>
-      start({ title: "A", status: "Starting", deviceIds: [D1, D2] }, "registered-patch");
+      start({ title: "A", status: "Starting", deviceIds: [D1] }, "count-rollback");
+    sqlite.exec(`CREATE TEMP TRIGGER abort_counts BEFORE UPDATE OF accepted_count ON live_activity_operation
+      WHEN NEW.event = 'start' BEGIN SELECT RAISE(ABORT, 'synthetic interruption'); END;`);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect((await request()).status).toBe(500);
+    } finally {
+      error.mockRestore();
+      sqlite.exec("DROP TRIGGER abort_counts");
+    }
+    const a = heldActivityId();
+    expect(attempts(a, "start")).toMatchObject([{ apnsStatus: 200 }]);
+    expect(await (await request()).json()).toMatchObject({
+      idempotent: true,
+      accepted: 1,
+      failed: 0,
+      activity: { status: "active", accepted: 1, failed: 0 },
+    });
+    expect(operation(a, "start")).toMatchObject({ acceptedCount: 1, failedCount: 0 });
+    expect(apnsCalls).toHaveLength(1);
+  });
+
+  it("reports processing and only committed counts while a sibling start is in flight", async () => {
+    const held = holdPush("start", { token: PUSH_TO_START[D2] });
+    const request = () =>
+      start({ title: "A", status: "Starting", deviceIds: [D1, D2] }, "in-flight");
     const pending = request();
     await held.entered;
     const a = heldActivityId();
-    await bind(a, "native-first", "dc".repeat(32));
-    await bind(a, "native-second", "dd".repeat(32), D2);
-    const patch = await agent(`/${a}`, WRITE_SECRET, {
-      method: "PATCH",
-      body: JSON.stringify({ status: "Running" }),
-    });
-    expect(await patch.json()).toMatchObject({ activity: { status: "active", sequence: 1 } });
-    const afterPatch = activityRow(a);
-    // Interrupt the owner's settlement too, leaving startup to recover the operation.
-    sqlite.exec(`CREATE TEMP TRIGGER abort_settlement BEFORE UPDATE OF accepted_count ON live_activity_operation
-      WHEN NEW.event = 'start' BEGIN SELECT RAISE(ABORT, 'synthetic interruption'); END;`);
+    await new Promise<void>((resolve) => setImmediate(resolve));
     try {
-      await abortHeldStart(held, pending);
+      const retry = await request();
+      expect(retry.status).toBe(202);
+      expect(await retry.json()).toMatchObject({
+        idempotent: true,
+        message: "The original request is still processing.",
+        accepted: 1,
+        failed: 0,
+        activity: { id: a, status: "starting" },
+      });
+      expect(operation(a, "start")).toMatchObject({ acceptedCount: 1, failedCount: 0 });
+      expect(deliveryRow(a, D2).status).toBe("pending");
     } finally {
-      sqlite.exec("DROP TRIGGER abort_settlement");
+      held.release(OK);
+      await pending;
     }
-    expect(operation(a, "start")).toMatchObject({ acceptedCount: 0, failedCount: 0 });
-    expect(attempts(a, "start")).toHaveLength(1);
-    await recoverLiveActivities();
-    await recoverLiveActivities();
+    expect((await request()).status).toBe(200);
     expect(operation(a, "start")).toMatchObject({ acceptedCount: 2, failedCount: 0 });
-    expect(await (await request()).json()).toMatchObject({
-      idempotent: true,
-      accepted: 2,
-      failed: 0,
-    });
-    expect(activityRow(a)).toEqual(afterPatch);
-    expect(apnsCalls).toHaveLength(4);
+    expect(apnsCalls).toHaveLength(2);
   });
 
   it("settles an aborted start attempt before an idempotent retry and releases the device", async () => {

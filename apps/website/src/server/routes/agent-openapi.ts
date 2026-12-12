@@ -639,6 +639,7 @@ export interface AgentOperation {
   /** Successful status and its response schema. */
   status?: 200 | 201;
   replayStatus?: 200;
+  processing?: string;
   conflict?: string;
   /** Further documented error statuses (for example 422 or 429) and their meaning. */
   errors?: Partial<Record<"422" | "429", string>>;
@@ -988,6 +989,9 @@ export const agentOperations: Record<string, Partial<Record<AgentMethod, AgentOp
       params: [idempotencyHeader],
       request: liveActivityStartSchema,
       status: 201,
+      replayStatus: 200,
+      processing:
+        "The original start is still processing. Counts are provisional. Retry the same payload with the same Idempotency-Key.",
       response: ref("LiveActivityMutation"),
     },
   },
@@ -1413,6 +1417,14 @@ function toPathItem(path: string): Record<string, unknown> {
           ? {
               [operation.replayStatus]: {
                 description: "Existing result for an exact retry",
+                content: { "application/json": { schema: operation.response } },
+              },
+            }
+          : {}),
+        ...(operation.processing
+          ? {
+              "202": {
+                description: operation.processing,
                 content: { "application/json": { schema: operation.response } },
               },
             }

@@ -32,7 +32,7 @@ import {
   or,
   sql,
 } from "drizzle-orm";
-import { Hono } from "hono";
+import { type Context, Hono } from "hono";
 import { db, type Executor } from "../db";
 import {
   apiToken,
@@ -338,7 +338,7 @@ async function sendAndRecordDelivery(
   const now = new Date();
   // Status 0 is a result SHark produced without reaching APNs, so it must not clear a token.
   const rejected = result.status !== 0 && isInvalidApnsTokenReason(result.reason);
-  return db.transaction((tx) => {
+  const record = (tx: Executor) => {
     // The push was in flight outside this transaction: another request may have
     // ended, replaced, or rotated this delivery since. Decide from the current row.
     const current = tx
@@ -464,7 +464,36 @@ async function sendAndRecordDelivery(
         ? settleEnd(tx, row, operationId).result
         : null;
     return { result, replay };
-  });
+  };
+  if (eventName !== "start") return db.transaction(record);
+
+  // Each target has one start sender. Publish its receipt and count together,
+  // so a sibling still in flight cannot leave the operation behind its attempts.
+  let countWriteFailed = false;
+  try {
+    return db.transaction((tx) => {
+      const receipt = record(tx);
+      if (!receipt) return null;
+      try {
+        tx.update(liveActivityOperation)
+          .set({
+            acceptedCount: sql`${liveActivityOperation.acceptedCount} + ${result.accepted ? 1 : 0}`,
+            failedCount: sql`${liveActivityOperation.failedCount} + ${result.accepted ? 0 : 1}`,
+          })
+          .where(eq(liveActivityOperation.id, operationId))
+          .run();
+      } catch (error) {
+        countWriteFailed = true;
+        throw error;
+      }
+      return receipt;
+    });
+  } catch (error) {
+    // The transaction rolled back. If only the aggregate write failed, retain
+    // the real APNs result for reconciliation, without sending a second push.
+    if (countWriteFailed) db.transaction(record);
+    throw error;
+  }
 }
 
 async function sendDeliveryEvent(
@@ -620,6 +649,29 @@ export async function dispatchLiveActivity(
     ...summarizeDeliveries(results),
     updateTokenPending: eventName === "update" && isUpdateTokenPending(results),
   };
+}
+
+// One process owns dispatch for this SQLite file. Registration, PATCH and END
+// can all change the stored status while the original start is still sending.
+const startsInFlight = new Set<string>();
+
+export async function dispatchLiveActivityStart(
+  row: ActivityRow,
+  deliveries: DeliveryRow[],
+  operationId: string,
+  requester: ActivityRequester,
+  ended: ReplacedDelivery[] = [],
+  now = new Date(),
+) {
+  startsInFlight.add(row.id);
+  try {
+    if (ended.length) await sendReplacementEnds(ended, now);
+    const result = await dispatchLiveActivity(row, deliveries, operationId, "start", requester);
+    const updated = recordActivityDispatch(row, "start", deliveries, result, now);
+    return { row: updated, result };
+  } finally {
+    startsInFlight.delete(row.id);
+  }
 }
 
 function latestDeliveryOutcomes(tx: Executor, activityId: string, operationId: string) {
@@ -900,27 +952,61 @@ export async function replayOperationResult(operation: typeof liveActivityOperat
     .get();
 }
 
-/** The activity describes the latest state. The original start owns the replay totals. */
-export function startReplayCounts(activityId: string) {
-  const counts = db
-    .select({
-      accepted: liveActivityOperation.acceptedCount,
-      failed: liveActivityOperation.failedCount,
-    })
-    .from(liveActivityOperation)
+function pendingStartTargets(tx: Executor, activityId: string | typeof liveActivity.id) {
+  return tx
+    .select({ id: liveActivityDelivery.id })
+    .from(liveActivityDelivery)
     .where(
       and(
-        eq(liveActivityOperation.activityId, activityId),
-        eq(liveActivityOperation.event, "start"),
+        eq(liveActivityDelivery.activityId, activityId),
+        eq(liveActivityDelivery.status, "pending"),
       ),
-    )
-    .get();
-  if (!counts) throw new Error("Missing Live Activity start operation");
-  return counts;
+    );
 }
 
-function idempotentStartResponse(row: ActivityRow): LiveActivityMutationResponse {
-  return { activity: toLiveActivityDto(row), ...startReplayCounts(row.id), idempotent: true };
+/** Replays can repair committed receipts, but never settle a sender's pending targets. */
+export function replayStart(existing: ActivityRow) {
+  const activityId = existing.id;
+  return db.transaction((tx) => {
+    const processing =
+      startsInFlight.has(activityId) ||
+      (LIVE_ACTIVITY_STATES.includes(existing.status) &&
+        !!pendingStartTargets(tx, activityId).get());
+    if (!processing) reconcileInterruptedStarts(tx, new Date(), activityId);
+    const replay = tx
+      .select({
+        row: liveActivity,
+        accepted: liveActivityOperation.acceptedCount,
+        failed: liveActivityOperation.failedCount,
+      })
+      .from(liveActivityOperation)
+      .innerJoin(liveActivity, eq(liveActivity.id, liveActivityOperation.activityId))
+      .where(
+        and(
+          eq(liveActivityOperation.activityId, activityId),
+          eq(liveActivityOperation.event, "start"),
+        ),
+      )
+      .get();
+    if (!replay) throw new Error("Missing Live Activity start operation");
+    return {
+      row: replay.row,
+      counts: { accepted: replay.accepted, failed: replay.failed },
+      status: processing ? (202 as const) : (200 as const),
+      extras: {
+        idempotent: true as const,
+        ...(processing ? { message: "The original request is still processing." } : {}),
+      },
+    };
+  });
+}
+
+function idempotentStartResponse(c: Context, existing: ActivityRow) {
+  const { row, counts, status, extras } = replayStart(existing);
+  return c.json<LiveActivityMutationResponse>(
+    { activity: toLiveActivityDto(row), ...counts, ...extras },
+    status,
+  );
 }
 
 function interruptedStartOutcome(tx: Executor, activityId: string, operationId: string) {
@@ -930,42 +1016,52 @@ function interruptedStartOutcome(tx: Executor, activityId: string, operationId: 
     .select({
       id: liveActivityDelivery.id,
       status: liveActivityDelivery.status,
-      reason: liveActivityDelivery.lastApnsReason,
+      nativeActivityId: liveActivityDelivery.nativeActivityId,
+      updateTokenUpdatedAt: liveActivityDelivery.updateTokenUpdatedAt,
     })
     .from(liveActivityDelivery)
     .where(eq(liveActivityDelivery.activityId, activityId))
     .all();
-  for (const { id, status, reason } of deliveries) {
-    if (attempted.has(id)) continue;
-    // Registration proves the start arrived even if the APNs receipt rolled back.
-    // Persist the outcome on the operation without fabricating an APNs response.
-    if (status === "active") {
-      outcomes.push({ deliveryId: id, accepted: true, reason: null });
-    } else if (status === "failed" && reason === "StartInterrupted") {
-      outcomes.push({ deliveryId: id, accepted: false, reason });
-    }
+  for (const delivery of deliveries) {
+    if (attempted.has(delivery.id)) continue;
+    // A signed pin survives an end or replacement that cleared the update token.
+    // Preserve terminal markers and claims. No evidence means an interrupted start.
+    const registered =
+      delivery.status === "active" ||
+      delivery.nativeActivityId !== null ||
+      delivery.updateTokenUpdatedAt !== null;
+    outcomes.push({
+      deliveryId: delivery.id,
+      accepted: registered,
+      reason: registered ? null : "StartInterrupted",
+    });
   }
   return summarizeDeliveries(outcomes);
 }
 
-/** Only the dispatch owner or startup may settle an uncertain start. Never resend it. */
+/** Rebuild start totals independently of the current activity sequence and status. */
 function reconcileInterruptedStarts(tx: Executor, now: Date, activityId?: string) {
   // A sibling PATCH can advance the activity before every start finishes.
-  const pendingTarget = tx
+  const pendingTarget = pendingStartTargets(tx, liveActivity.id);
+  // Migration 0033 retains attempts after unregister deletes the delivery.
+  // UNION counts each target once, even when both sources still have its ID.
+  const targets = tx
     .select({ id: liveActivityDelivery.id })
     .from(liveActivityDelivery)
-    .where(
-      and(
-        eq(liveActivityDelivery.activityId, liveActivity.id),
-        eq(liveActivityDelivery.status, "pending"),
-      ),
-    );
-  // A registration can also leave no pending targets and a PATCH can move the
-  // activity out of "starting" before the start's outcome is committed.
-  const targetCount = tx
-    .select({ count: count() })
-    .from(liveActivityDelivery)
-    .where(eq(liveActivityDelivery.activityId, liveActivity.id));
+    .where(eq(liveActivityDelivery.activityId, liveActivity.id))
+    .union(
+      tx
+        .select({ id: liveActivityDeliveryAttempt.deliveryId })
+        .from(liveActivityDeliveryAttempt)
+        .where(
+          and(
+            eq(liveActivityDeliveryAttempt.activityId, liveActivity.id),
+            eq(liveActivityDeliveryAttempt.operationId, liveActivityOperation.id),
+          ),
+        ),
+    )
+    .as("start_targets");
+  const targetCount = tx.select({ count: count() }).from(targets);
   const interruptedStarts = tx
     .select({ activity: liveActivity, operation: liveActivityOperation })
     .from(liveActivity)
@@ -974,30 +1070,33 @@ function reconcileInterruptedStarts(tx: Executor, now: Date, activityId?: string
       and(
         activityId !== undefined ? eq(liveActivity.id, activityId) : undefined,
         eq(liveActivityOperation.event, "start"),
-        inArray(liveActivity.status, LIVE_ACTIVITY_STATES),
         or(
           eq(liveActivity.status, "starting"),
-          exists(pendingTarget),
+          and(inArray(liveActivity.status, LIVE_ACTIVITY_STATES), exists(pendingTarget)),
           sql`${liveActivityOperation.acceptedCount} + ${liveActivityOperation.failedCount} < ${targetCount}`,
         ),
       ),
     )
     .all();
   for (const { activity, operation } of interruptedStarts) {
-    tx.update(liveActivityDelivery)
-      .set({ status: "failed", lastApnsReason: "StartInterrupted", updatedAt: now })
-      .where(
-        and(
-          eq(liveActivityDelivery.activityId, activity.id),
-          eq(liveActivityDelivery.status, "pending"),
-        ),
-      )
-      .run();
+    const live = LIVE_ACTIVITY_STATES.includes(activity.status);
+    if (live) {
+      tx.update(liveActivityDelivery)
+        .set({ status: "failed", lastApnsReason: "StartInterrupted", updatedAt: now })
+        .where(
+          and(
+            eq(liveActivityDelivery.activityId, activity.id),
+            eq(liveActivityDelivery.status, "pending"),
+          ),
+        )
+        .run();
+    }
     const result = interruptedStartOutcome(tx, activity.id, operation.id);
     tx.update(liveActivityOperation)
       .set({ acceptedCount: result.accepted, failedCount: result.failed })
       .where(eq(liveActivityOperation.id, operation.id))
       .run();
+    if (!live) continue;
     if (activity.expiresAt <= now) {
       tx.update(liveActivity)
         .set({ status: "expired", endedAt: now, updatedAt: now })
@@ -1154,18 +1253,12 @@ export async function startInteractionLiveActivity(
   const requester: ActivityRequester = interactionRow.requesterTokenId
     ? { requesterTokenId: interactionRow.requesterTokenId }
     : { requesterServiceId: interactionRow.requesterServiceId as string };
-  const result = await dispatchLiveActivity(
+  const { result } = await dispatchLiveActivityStart(
     created.activityRow,
     created.deliveries,
     operationId,
-    "start",
     requester,
   );
-  recordActivityDispatch(created.activityRow, "start", created.deliveries, result);
-  await db
-    .update(liveActivityOperation)
-    .set({ acceptedCount: result.accepted, failedCount: result.failed })
-    .where(eq(liveActivityOperation.id, operationId));
   return { activityId, ...result };
 }
 
@@ -1735,7 +1828,7 @@ export const activitiesAgentRoute = new Hono<AgentEnv>()
             409,
           );
         }
-        return c.json(idempotentStartResponse(await expireLiveActivity(existing)));
+        return idempotentStartResponse(c, await expireLiveActivity(existing));
       }
     }
 
@@ -1929,7 +2022,7 @@ export const activitiesAgentRoute = new Hono<AgentEnv>()
           )
           .limit(1);
         if (existing?.requestHash === requestHash) {
-          return c.json(idempotentStartResponse(existing));
+          return idempotentStartResponse(c, existing);
         }
         if (existing) {
           return c.json(
@@ -1989,22 +2082,21 @@ export const activitiesAgentRoute = new Hono<AgentEnv>()
       if (existing.requestHash !== requestHash) {
         return c.json({ error: "Idempotency-Key was already used with a different payload" }, 409);
       }
-      return c.json(idempotentStartResponse(await expireLiveActivity(existing)));
+      return idempotentStartResponse(c, await expireLiveActivity(existing));
     }
     if ("refused" in created) {
       c.header("Retry-After", "60");
       return c.json({ error: RATE_LIMIT_ERRORS[created.refused], retryAfterSeconds: 60 }, 429);
     }
     const { deliveries } = created;
-    await sendReplacementEnds(created.ended, now);
-    const result = await dispatchLiveActivity(created.row, deliveries, operationId, "start", {
-      requesterTokenId: token.id,
-    });
-    const row = recordActivityDispatch(created.row, "start", deliveries, result, now);
-    await db
-      .update(liveActivityOperation)
-      .set({ acceptedCount: result.accepted, failedCount: result.failed })
-      .where(eq(liveActivityOperation.id, operationId));
+    const { row, result } = await dispatchLiveActivityStart(
+      created.row,
+      created.deliveries,
+      operationId,
+      { requesterTokenId: token.id },
+      created.ended,
+      now,
+    );
     trackActivityOutcome("live_activity_started", token.userId, deliveries.length, result);
     if (result.accepted > 0) await trackNotification(token.userId, operationId);
     return c.json<LiveActivityMutationResponse>(

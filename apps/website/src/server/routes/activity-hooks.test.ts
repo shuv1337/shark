@@ -1160,6 +1160,58 @@ describe("Live Activity webhook late push results (#174)", () => {
     expect(apnsCalls).toHaveLength(1);
   });
 
+  it("repairs a webhook start count rollback on immediate retry", async () => {
+    const { sqlite } = await import("../db");
+    const request = () => start(TOKEN, "webhook-count-rollback");
+    sqlite.exec(`CREATE TEMP TRIGGER abort_counts BEFORE UPDATE OF accepted_count ON live_activity_operation
+      WHEN NEW.event = 'start' BEGIN SELECT RAISE(ABORT, 'synthetic interruption'); END;`);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      expect((await request()).status).toBe(500);
+    } finally {
+      error.mockRestore();
+      sqlite.exec("DROP TRIGGER abort_counts");
+    }
+    const a = heldActivityId();
+    expect(await (await request()).json()).toMatchObject({
+      ok: true,
+      idempotent: true,
+      activityId: a,
+      status: "active",
+      accepted: 1,
+      failed: 0,
+    });
+    expect(startOperation(a)).toMatchObject({ acceptedCount: 1, failedCount: 0 });
+    expect(apnsCalls).toHaveLength(1);
+  });
+
+  it("reports processing on a webhook retry until the original start settles", async () => {
+    const held = holdPush("start");
+    const request = () => start(TOKEN, "webhook-in-flight");
+    const pending = request();
+    await held.entered;
+    const a = heldActivityId();
+    try {
+      const retry = await request();
+      expect(retry.status).toBe(202);
+      expect(await retry.json()).toMatchObject({
+        ok: true,
+        idempotent: true,
+        activityId: a,
+        status: "starting",
+        message: "The original request is still processing.",
+      });
+      expect(deliveryRow(a)?.status).toBe("pending");
+    } finally {
+      held.release(OK);
+      await pending;
+    }
+    const settled = await request();
+    expect(settled.status).toBe(200);
+    expect(await settled.json()).toMatchObject({ idempotent: true, accepted: 1, failed: 0 });
+    expect(apnsCalls).toHaveLength(1);
+  });
+
   it("settles an aborted webhook start on the same key without sending again", async () => {
     const { sqlite } = await import("../db");
     const request = () => start(TOKEN, "aborted-webhook-start");
