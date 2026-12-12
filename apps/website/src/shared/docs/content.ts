@@ -554,7 +554,7 @@ curl -X POST ${EXAMPLE_ENDPOINT}/events/evt_Cxns2IdbF4H0TJYq/cancel`,
                 method: "POST",
                 path: "/hooks/:token/live-activities",
                 detail:
-                  "Start an activity (201). Retries return 202 while processing or 200 once settled.",
+                  "Start an activity (201). Retries return 202 while processing and 200 when processing finishes.",
               },
               {
                 method: "GET",
@@ -610,7 +610,7 @@ curl -X POST ${EXAMPLE_ENDPOINT}/events/evt_Cxns2IdbF4H0TJYq/cancel`,
           },
           {
             kind: "p",
-            text: "A start retry returns `202` while the original request is still processing. The `accepted` and `failed` counts are provisional, even when both are zero. Retry the same payload with the same `Idempotency-Key` to get `200` and the settled start counts. The activity state can reflect later updates. Retrying never sends another start push.",
+            text: "A start retry returns `202` while the original request is still processing. The `accepted` and `failed` counts are provisional, even when both are zero. Retry the same payload with the same `Idempotency-Key` to get `200` once the sender finishes. Counts are settled for pushed targets with receipts. A target without a receipt counts as failed until it registers or startup recovery runs. The activity state can reflect later updates. Retrying never sends another start push.",
           },
           {
             kind: "note",
@@ -1000,12 +1000,12 @@ sharkctl activity end deploy --status "Shipped" --progress 1 --dismiss-after 45s
             kind: "bullets",
             items: [
               "`--replace` takes the device slot and the key, ending whatever blocks them, so a fixed-key start works on every run.",
-              "If `activity start` exits `8`, the original request is still processing (HTTP 202). The counts are provisional. Retry with the same payload and the same `--idempotency-key`.",
+              "If `activity start` exits `8`, the original request is still processing (HTTP 202). The counts are provisional. Retry with the same payload and the same `--idempotency-key`. On HTTP 200, counts are settled for pushed targets with receipts. A target without a receipt counts as failed until it registers or startup recovery runs.",
               "`--if-sequence` rejects stale writes: the update only applies if the activity is still at that sequence.",
               "`--style` selects `standard`, `ring`, `hero`, `terminal`, or `steps`, and can change mid-flight on `update`.",
               "`activity update` merges the fields you pass. `--status` alone is valid. An update with no field other than `--if-sequence` exits `2`.",
               "`activity get <id|key>` reads current state before a progress update. Continue while the status is `starting`, `active`, or `partial`. `activity list` shows recent activities.",
-              'An update or end before the phone registers the activity update token returns `accepted: 0`, `message: "MissingUpdateToken"`, and `updateTokenPending: true` (exit `0`). Start does not return that token and still exits `7` when nothing accepts the push. The sequence has advanced. A stored update is not replayed by itself; a stored end is, once iOS registers the token. A settled request exits `7` when `accepted` is 0 and `updateTokenPending` is absent. Once APNs rejects a registered update token (for example `Unregistered` after the activity is dismissed), later updates and ends keep that reason and, when no other device accepts, exit `7` until the phone registers a new token. When every delivery is already failed and has no update token, the update or end is stored, `accepted` and `failed` are both 0, `updateTokenPending` is absent, and the command exits `7`. Agent and webhook routes match. That end is not replayed later.',
+              'An update or end before the phone registers the activity update token returns `accepted: 0`, `message: "MissingUpdateToken"`, and `updateTokenPending: true` (exit `0`). Start does not return that token and still exits `7` when nothing accepts the push. The sequence has advanced. A stored update is not replayed by itself; a stored end is, once iOS registers the token. An update or end exits `7` when `accepted` is 0 and `updateTokenPending` is absent. Once APNs rejects a registered update token (for example `Unregistered` after the activity is dismissed), later updates and ends keep that reason and, when no other device accepts, exit `7` until the phone registers a new token. When every delivery is already failed and has no update token, the update or end is stored, `accepted` and `failed` are both 0, `updateTokenPending` is absent, and the command exits `7`. Agent and webhook routes match. That end is not replayed later.',
               "A terminal activity rejects the write with `Live Activity is already terminal (<status>)` and a stderr line `status=<ended|expired|failed> endedAt=<iso-or-null> expiresAt=<iso-or-null>`. `failed` means no device accepted the start (that start exited `7`), or a later update found no retryable device delivery. Restart with the same `--key` and `--replace` when the task is still running, the status is `ended` or `failed`, and `expiresAt` is still in the future. If the restarted start itself exits `7`, do not restart again; check `sharkctl devices list` and the start `message`.",
             ],
           },

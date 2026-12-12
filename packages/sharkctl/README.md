@@ -282,8 +282,14 @@ silently end whatever occupies the device and take the slot (the response report
 
 If a retry of `activity start` exits `8` (HTTP 202), the original request is still processing.
 Both `accepted` and `failed` are provisional, even when both are zero. Retry the same payload
-with the same `--idempotency-key` to get the settled result without sending another start.
-A settled start exits `0` if any device accepted the push and `7` otherwise.
+with the same `--idempotency-key` to read the result without sending another start. On HTTP 200,
+counts are settled for pushed targets with receipts. A target without a receipt counts as failed
+until it registers or startup recovery runs. The command exits `0` if any target counts as
+accepted and `7` otherwise.
+
+An HTTP 500 on start can leave the activity for that `--key` terminal. Check `activity get <key>`
+or replay the same `--idempotency-key` first. If the activity is terminal and you still need a
+new start, use a new `--key` and a fresh `--idempotency-key`.
 
 `activity start` does not return an update token, and update/end have no token flag. The phone
 creates the token after start and registers it with the server. An update or end before that

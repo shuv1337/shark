@@ -299,7 +299,13 @@ A separate `notify` call is an independent inbox item; it does not correlate wit
 Activity, even when the title and requester match.
 
 An `activity start` retry exits `8` (HTTP 202) while the original start is still processing.
-The counts are provisional. Retry the same payload with the same `--idempotency-key`.
+The counts are provisional. Retry the same payload with the same `--idempotency-key`. On HTTP
+200, counts are settled for pushed targets with receipts. A target without a receipt counts as
+failed until it registers or startup recovery runs.
+
+An HTTP 500 on start can leave the activity for that `--key` terminal. Check `activity get <key>`
+or replay the original `--idempotency-key` first. If the activity is terminal and work still
+needs a new start, use a new `--key` and a fresh `--idempotency-key`.
 
 `activity start` does not return an update token, and none can be passed on update or end. iOS
 creates it after start and the app registers it with the server. An update or end before that

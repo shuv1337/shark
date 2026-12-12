@@ -8,6 +8,7 @@ import { Hono } from "hono";
 import { db, type Executor } from "../db";
 import { liveActivity, liveActivityDelivery, user } from "../db/schema";
 import { isEmailAllowed } from "../lib/admission";
+import { errorClass } from "../lib/error-class";
 import { verifyLiveActivityRegistrationToken } from "../lib/live-activity-registration";
 import { encryptLiveActivityToken } from "../lib/token";
 import {
@@ -110,7 +111,15 @@ export function registerDeliveryToken(tx: Executor, registration: Registration) 
     .where(eq(liveActivityDelivery.id, candidate.deliveryId))
     .run();
   if (replayTerminal || candidate.deliveryStatus === "pending") {
-    reconcileRegisteredStart(tx, now, candidate.activityId, candidate.deliveryId);
+    // Roll back only the repair. The token and any pending END claim must survive
+    // so replay or startup can use the registration even if a count write fails.
+    try {
+      tx.transaction((savepoint) =>
+        reconcileRegisteredStart(savepoint, now, candidate.activityId, candidate.deliveryId),
+      );
+    } catch (error) {
+      console.error("[live-activity] Registration count repair failed", errorClass(error));
+    }
   }
   return {
     activityId: candidate.activityId,
