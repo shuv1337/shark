@@ -23,6 +23,24 @@ both the draft and the PR.
 
 ## Source baseline
 
+- 2026-12-12, 12:58 AM PST — #189, #191, #190, #193 and #195 at
+  `e55c8ef2cf2c6ba89deb461020de3efea792d8bb`; previous
+  `29a3deb946f34fac59c748392761168de0988b07`
+  - Publisher run `48954165915`: the first attempt verified and pushed the image, then failed at
+    attestation on a Rekor timeout. The rerun passed and attested image digest
+    `sha256:36aa71b597c7417760b37ce3f0626d8ecec527390887e9c24ce98b692d2299c7`.
+  - Host helpers unchanged: the four installed helpers hash-match `main`. The helper verified
+    the checkpoint and a verified encrypted snapshot (`e417e95cd8a8`) before promotion.
+    Promotion succeeded on the first run and applied migrations 0032 and 0033. No rollback.
+  - Running image ID and OCI revision match the `current` record. The container is healthy with
+    zero restarts. Startup duplicate-pin repair cleared 0 rows. Public `/api/health` returned
+    `{"ok":true}`; anonymous `/`, `/board`, `/inbox` and `/settings` returned 401, `/mcp` 401,
+    and `/api/nope` 404. Loopback health was observed only through the container health check.
+  - One test notification was accepted by 6 targets. Authenticated dashboard and per-device
+    checks were skipped; no operator session was used.
+  - iOS 1.0.0 (6) from the same SHA: unsigned archive built with Xcode 27.2 (27B52), signed with
+    the App Store profiles, validated and uploaded. App Store Connect reports the build valid
+    and in internal TestFlight testing. Installation on a device is not yet observed.
 - 2026-10-18 (PDT): read-only production reconciliation found `shark-prod`
   already running `1756421c457f143725738cc644f5e725d15d5c99` (#159). The retained
   `current` record dates promotion to 2026-10-17, 3:45 PM PDT, with image
