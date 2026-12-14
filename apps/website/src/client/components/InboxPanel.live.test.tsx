@@ -5,14 +5,14 @@ import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../lib/api";
-import { resetNavCounts } from "../lib/counts";
+import { refreshInboxCounts, resetNavCounts, useNavCounts } from "../lib/counts";
 import { InboxPanel } from "./InboxPanel";
 
 vi.mock("../lib/api", () => ({
   api: {
     listInbox: vi.fn(),
     getBoard: async () => ({ waiting: [] }),
-    getInboxCounts: async () => ({ unread: 0, needsAction: 0 }),
+    getInboxCounts: vi.fn(async () => ({ unread: 0, needsAction: 0 })),
   },
 }));
 
@@ -52,15 +52,19 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
+function Badge({ userId }: { userId: string }) {
+  return <p data-testid="badge">{useNavCounts(userId).inboxUnread}</p>;
+}
+
 describe("live inbox refresh", () => {
   let container: HTMLDivElement;
   let root: Root;
   let worker: EventTarget;
 
+  const findButton = (label: string) =>
+    [...container.querySelectorAll("button")].find((node) => node.textContent === label);
   const button = (label: string) => {
-    const result = [...container.querySelectorAll("button")].find(
-      (node) => node.textContent === label,
-    );
+    const result = findButton(label);
     if (!result) throw new Error(`Missing button: ${label}`);
     return result;
   };
@@ -69,11 +73,12 @@ describe("live inbox refresh", () => {
       worker.dispatchEvent(new MessageEvent("message", { data: { type: "hark:inbox-updated" } }));
     });
   };
-  const mount = async () => {
+  const mount = async (userId = "usr_a") => {
     await act(async () =>
       root.render(
         <MemoryRouter initialEntries={["/inbox"]}>
-          <InboxPanel />
+          <InboxPanel key={userId} userId={userId} />
+          <Badge userId={userId} />
         </MemoryRouter>,
       ),
     );
@@ -85,6 +90,7 @@ describe("live inbox refresh", () => {
     worker = new EventTarget();
     vi.stubGlobal("navigator", { serviceWorker: worker });
     vi.mocked(api.listInbox).mockReset().mockResolvedValue(page());
+    vi.mocked(api.getInboxCounts).mockReset().mockResolvedValue({ unread: 3, needsAction: 1 });
     container = document.createElement("div");
     document.body.append(container);
     root = createRoot(container);
@@ -170,5 +176,40 @@ describe("live inbox refresh", () => {
       vi.advanceTimersByTime(1000);
     });
     expect(api.listInbox).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows no previous account count or action while the next account loads empty", async () => {
+    await mount();
+    expect(container.querySelector("[data-testid='badge']")?.textContent).toBe("3");
+    expect(findButton("Mark all read")).not.toBeUndefined();
+
+    const staleA = deferred<{ unread: number; needsAction: number }>();
+    const countsB = deferred<{ unread: number; needsAction: number }>();
+    vi.mocked(api.getInboxCounts)
+      .mockReturnValueOnce(staleA.promise)
+      .mockReturnValueOnce(countsB.promise);
+    let staleRefresh!: Promise<void>;
+    act(() => {
+      staleRefresh = refreshInboxCounts();
+    });
+
+    const inboxB = deferred<InboxPageDto>();
+    vi.mocked(api.listInbox).mockReturnValueOnce(inboxB.promise);
+    await mount("usr_b");
+    expect(container.querySelector("[data-testid='badge']")?.textContent).toBe("0");
+    expect(findButton("Mark all read")).toBeUndefined();
+
+    await act(async () => staleA.resolve({ unread: 9, needsAction: 1 }));
+    await staleRefresh;
+    expect(container.querySelector("[data-testid='badge']")?.textContent).toBe("0");
+    expect(findButton("Mark all read")).toBeUndefined();
+
+    await act(async () => {
+      countsB.resolve({ unread: 0, needsAction: 0 });
+      inboxB.resolve(page([]));
+    });
+    expect(container.textContent).toContain("Nothing yet");
+    expect(container.querySelector("[data-testid='badge']")?.textContent).toBe("0");
+    expect(findButton("Mark all read")).toBeUndefined();
   });
 });

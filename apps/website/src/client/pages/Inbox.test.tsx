@@ -33,7 +33,7 @@ vi.mock("../lib/api", () => ({
 
 /** Stands in for the navigation badge, which reads the same shared counts. */
 function Badge() {
-  return <p data-testid="badge">{useNavCounts().inboxUnread}</p>;
+  return <p data-testid="badge">{useNavCounts(session.user.id).inboxUnread}</p>;
 }
 
 const item: InboxItemDto = {

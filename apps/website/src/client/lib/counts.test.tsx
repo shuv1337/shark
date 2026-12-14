@@ -20,8 +20,10 @@ vi.mock("./api", () => ({
 }));
 
 /** One subscriber, rendering the counts it is given. */
-function Badge({ enabled = true }: { enabled?: boolean }) {
-  const counts = useNavCounts(enabled);
+const TEST_USER_ID = "usr_synthetic";
+
+function Badge({ enabled = true, userId = TEST_USER_ID }: { enabled?: boolean; userId?: string }) {
+  const counts = useNavCounts(enabled ? userId : null);
   return (
     <p>
       {counts.boardWaiting}/{counts.inboxUnread}/{counts.inboxNeedsAction}
@@ -49,7 +51,7 @@ describe("navigation counts", () => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     worker = new EventTarget();
     vi.stubGlobal("navigator", { serviceWorker: worker });
-    resetNavCounts();
+    resetNavCounts(TEST_USER_ID);
     vi.mocked(api.getBoard)
       .mockReset()
       .mockResolvedValue({ waiting: [{ id: "bask_1" }, { id: "bask_2" }] } as never);
@@ -203,7 +205,7 @@ describe("app badge", () => {
     setAppBadge = vi.fn(async () => {});
     clearAppBadge = vi.fn(async () => {});
     badging(true);
-    resetNavCounts();
+    resetNavCounts(TEST_USER_ID);
     vi.mocked(api.getBoard)
       .mockReset()
       .mockResolvedValue({ waiting: [] } as never);

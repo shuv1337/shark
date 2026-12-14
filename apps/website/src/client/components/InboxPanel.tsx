@@ -73,7 +73,7 @@ const EMPTY_COPY: Record<InboxFilter, { title: string; body: React.ReactNode }> 
   },
 };
 
-export function InboxPanel() {
+export function InboxPanel({ userId }: { userId: string }) {
   const [view, setView] = useState<InboxView>("all");
   const [items, setItems] = useState<InboxItemDto[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
@@ -88,7 +88,7 @@ export function InboxPanel() {
   // Reading is local; marking read is a write, and it is the one control here
   // that cannot do anything useful without the server.
   const offline = useOffline();
-  const { inboxUnread } = useNavCounts();
+  const { inboxUnread } = useNavCounts(userId);
   const { confirm, dialog } = useConfirm();
 
   const load = useCallback(
@@ -147,12 +147,6 @@ export function InboxPanel() {
       }),
     [load],
   );
-
-  // Reading the list says nothing about how many unread items are behind it,
-  // so the badge is read from the server alongside the first page.
-  useEffect(() => {
-    void refreshInboxCounts();
-  }, []);
 
   const loadMore = async () => {
     if (!nextCursor || loading || refreshing || loadingMore) return;

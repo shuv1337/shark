@@ -120,6 +120,8 @@ describe("app shell", () => {
 });
 
 describe("navigation badges", () => {
+  beforeEach(() => resetNavCounts(session.user.id));
+
   const inbox = (unread: number, needsAction: number) => {
     vi.mocked(api.getInboxCounts).mockResolvedValue({ unread, needsAction });
     return refreshInboxCounts();

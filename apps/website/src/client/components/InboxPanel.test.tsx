@@ -47,7 +47,7 @@ const item: InboxItemDto = {
 
 describe("web inbox", () => {
   it("renders the first-class inbox controls", () => {
-    const html = markup(<InboxPanel />);
+    const html = markup(<InboxPanel userId="usr_synthetic" />);
     expect(html).toContain("Inbox");
     expect(html).toContain("Complete notification, interaction, and Live Activity history.");
     expect(html).toContain("Needs action");
@@ -63,7 +63,9 @@ describe("web inbox", () => {
    * out at 370px and the fixed tab bar overhung the screen.
    */
   it("lets the filter row scroll instead of widening the page", () => {
-    const fieldset = /<fieldset class="([^"]*)"/.exec(markup(<InboxPanel />))?.[1];
+    const fieldset = /<fieldset class="([^"]*)"/.exec(
+      markup(<InboxPanel userId="usr_synthetic" />),
+    )?.[1];
     expect(fieldset).toBeDefined();
     expect(fieldset).toContain("overflow-x-auto");
     expect(fieldset).toContain("min-w-0");
