@@ -274,6 +274,31 @@ describe("inbox pages", () => {
     expect(container.querySelector('[role="alert"]')).toBeNull();
   });
 
+  it("refreshes the shared badge after navigating away during mark all", async () => {
+    vi.useFakeTimers();
+    let finish!: () => void;
+    vi.mocked(api.markAllInboxRead).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = () => resolve({ ok: true });
+        }),
+    );
+    vi.mocked(api.getInboxItem).mockResolvedValue({
+      ...detail,
+      item: { ...item, readAt: item.occurredAt },
+    });
+    await mount("/inbox");
+    await click(button("Mark all read"));
+    await answer("Mark all as read");
+    await click(row());
+    expect(api.getInboxItem).toHaveBeenCalledOnce();
+    expect(badge()).toBe("3");
+    unread = 0;
+    await act(async () => finish());
+    expect(badge()).toBe("0");
+    expect(api.listInbox).toHaveBeenCalledOnce();
+  });
+
   it("does not submit a confirmation after losing connectivity", async () => {
     vi.useFakeTimers();
     await mount("/inbox");

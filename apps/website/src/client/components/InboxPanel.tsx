@@ -171,9 +171,8 @@ export function InboxPanel() {
     setMarkingRead(true);
     try {
       await api.markAllInboxRead();
-      // The filter or the account can change while the write is in flight.
-      if (!currentLoad.current) return;
-      await Promise.all([currentLoad.current(), refreshInboxCounts()]);
+      // The shared badge outlives this panel. Reload only the currently mounted list.
+      await Promise.all([currentLoad.current?.(), refreshInboxCounts()]);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not mark the inbox as read");
     } finally {
