@@ -135,7 +135,7 @@ describe("navigation badges", () => {
   });
 
   it("counts board asks and unread inbox items, in the header and the tab bar", async () => {
-    publishBoardWaiting(3);
+    publishBoardWaiting(session.user.id, 3);
     await inbox(2, 0);
 
     const html = shellAt("/board");
@@ -166,7 +166,7 @@ describe("navigation badges", () => {
   });
 
   it("caps the counts instead of widening the navigation", async () => {
-    publishBoardWaiting(140);
+    publishBoardWaiting(session.user.id, 140);
     await inbox(12, 0);
 
     const html = shellAt("/board");

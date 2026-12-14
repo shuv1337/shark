@@ -120,7 +120,8 @@ function selectUser(userId: string): void {
   for (const listener of listeners) listener();
 }
 
-export function publishBoardWaiting(count: number): void {
+export function publishBoardWaiting(userId: string, count: number): void {
+  if (userId !== activeUserId) return;
   set({ boardWaiting: count }, "board");
 }
 
