@@ -25,6 +25,7 @@ export function createMarkAllNotificationsRead(options: {
   userId: string | null;
   generation: number | undefined;
   mounted: () => boolean;
+  isFocused: () => boolean;
   setBusy: (busy: boolean) => void;
   refresh: () => Promise<void>;
 }) {
@@ -33,20 +34,22 @@ export function createMarkAllNotificationsRead(options: {
     options.userId !== null &&
     options.userId === getActiveUserId() &&
     options.generation === getInboxCacheGeneration();
+  // The tab stays mounted when another screen covers it. Only prompt on Inbox.
+  const onInbox = () => isCurrent() && options.isFocused();
   let busy = false;
   return async () => {
-    if (busy || !isCurrent()) return;
+    if (busy || !onInbox()) return;
     busy = true;
     options.setBusy(true);
     try {
       await waitForPendingNotificationReads();
-      if (!isCurrent()) return;
+      if (!onInbox()) return;
       const page = await api.listInboxNotifications({ unread: true, limit: 1 });
-      if (!isCurrent()) return;
+      if (!onInbox()) return;
       if (page.items.length > 0) {
         const readThrough = normalizeReadThroughToken(page.readThroughToken);
         if (!readThrough) throw new Error("Refresh your Inbox and try again.");
-        if (!(await confirmRead()) || !isCurrent()) return;
+        if (!(await confirmRead()) || !onInbox()) return;
         await api.markAllNotificationsRead({ readThrough });
         if (!isCurrent()) return;
       }
@@ -55,10 +58,10 @@ export function createMarkAllNotificationsRead(options: {
       try {
         await options.refresh();
       } catch (error) {
-        if (isCurrent()) alertFailure("Couldn’t Refresh Inbox", error);
+        if (onInbox()) alertFailure("Couldn’t Refresh Inbox", error);
       }
     } catch (error) {
-      if (isCurrent()) alertFailure("Couldn’t Mark All as Read", error);
+      if (onInbox()) alertFailure("Couldn’t Mark All as Read", error);
     } finally {
       busy = false;
       if (isCurrent()) options.setBusy(false);

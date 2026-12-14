@@ -26,13 +26,14 @@ vi.mock("./app-directory", () => ({
 vi.mock("./inbox-cache", () => ({ getInboxCacheGeneration: () => state.generation }));
 vi.mock("./haptics", () => ({ alertFailure: state.failure }));
 
-function setup() {
+function setup(isFocused = () => true) {
   const refresh = vi.fn(async () => {});
   const setBusy = vi.fn();
   const run = createMarkAllNotificationsRead({
     userId: "A",
     generation: 1,
     mounted: () => true,
+    isFocused,
     setBusy,
     refresh,
   });
@@ -129,6 +130,20 @@ describe("Inbox Mark All as Read", () => {
     await task;
     expect(state.mark).not.toHaveBeenCalled();
     expect(refresh).not.toHaveBeenCalled();
+  });
+
+  it("does not present a delayed confirmation on another screen", async () => {
+    let focused = true;
+    const { run, setBusy } = setup(() => focused);
+    state.list.mockImplementationOnce(async () => {
+      focused = false;
+      return { items: [{}], readThroughToken: "snapshot" };
+    });
+    state.alert.mockReset().mockImplementation((_title, _body, buttons) => buttons[0].onPress());
+    await run();
+    expect(state.alert).not.toHaveBeenCalled();
+    expect(state.mark).not.toHaveBeenCalled();
+    expect(setBusy).toHaveBeenLastCalledWith(false);
   });
 
   it("discards the snapshot before showing a prompt if the account changes during the read", async () => {

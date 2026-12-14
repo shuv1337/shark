@@ -216,6 +216,7 @@ describe("app-directory user scoping", () => {
       userId: "user_a",
       generation: 1,
       mounted: () => true,
+      isFocused: () => true,
       setBusy: vi.fn(),
       refresh: async () => publishInboxCounts({ unread, waiting: pending.interactions.length }),
     });

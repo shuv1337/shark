@@ -460,10 +460,11 @@ export default function InboxScreen() {
         userId,
         generation: summary?.generation,
         mounted: () => mounted.current,
+        isFocused: () => navigation.isFocused(),
         setBusy: setMarkingAll,
         refresh,
       }),
-    [userId, summary?.generation, refresh],
+    [userId, summary?.generation, navigation, refresh],
   );
   const canMarkAll = !isSimulatorPreview && !!userId && (summary?.totalUnread ?? 0) > 0;
   const projects = summary?.projects ?? [];
