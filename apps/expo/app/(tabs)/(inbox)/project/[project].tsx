@@ -37,6 +37,7 @@ import {
   normalizeReadThroughToken,
   projectSummaryUnread,
 } from "../../../../src/lib/project-inbox";
+import { toggleProjectNotificationRead } from "../../../../src/lib/project-notification-read";
 import { Button } from "../../../../src/ui/button";
 import {
   EmptyState,
@@ -302,35 +303,22 @@ export default function ProjectScreen() {
   };
 
   // Row context menu: read state, then the link or app it opens.
-  const toggleRead = useCallback(async (item: InboxNotificationSummaryDto) => {
-    const generation = getInboxCacheGeneration();
-    const markRead = item.readAt === null;
-    try {
-      let readAt: string | null = null;
-      if (markRead) {
-        readAt = isSimulatorPreview
-          ? new Date().toISOString()
-          : (await changeUnreadCount(-1, api.markNotificationRead(item.id))).readAt;
-      } else if (!isSimulatorPreview) {
-        await changeUnreadCount(1, api.markNotificationUnread(item.id));
-      }
-      if (!mounted.current || generation !== getInboxCacheGeneration()) return;
-      setItems((current) =>
-        current.map((candidate) =>
-          candidate.id === item.id ? { ...candidate, readAt } : candidate,
-        ),
-      );
-      setSummaryUnread((count) =>
-        count === null ? null : Math.max(0, count + (markRead ? -1 : 1)),
-      );
-    } catch (error) {
-      if (!mounted.current || generation !== getInboxCacheGeneration()) return;
-      alertFailure("Couldn’t Update Notification", error);
-    }
-  }, []);
   const onToggleRead = useCallback(
-    (item: InboxNotificationSummaryDto) => void toggleRead(item),
-    [toggleRead],
+    (item: InboxNotificationSummaryDto) => {
+      void toggleProjectNotificationRead(
+        item,
+        () => mounted.current && readyRef.current && projectRef.current === projectParam,
+        (readAt, delta) => {
+          setItems((current) =>
+            current.map((candidate) =>
+              candidate.id === item.id ? { ...candidate, readAt } : candidate,
+            ),
+          );
+          setSummaryUnread((count) => (count === null ? null : Math.max(0, count + delta)));
+        },
+      );
+    },
+    [projectParam],
   );
   const onOpenLink = useCallback((item: InboxNotificationSummaryDto) => {
     if (item.url) void openTopLevelDestination(item.url);
