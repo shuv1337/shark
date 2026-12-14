@@ -46,6 +46,9 @@ let inflight: { generation: number; task: Promise<Directory | null> } | null = n
 let queued: { generation: number; task: Promise<Directory | null> } | null = null;
 let lastRefreshAt = 0;
 let loadsStarted = 0;
+let lastBulkReadLoad = 0;
+// The Inbox can publish counts before the other tabs finish their first load.
+let initialInboxCounts: Pick<Directory, "unread" | "waiting"> | null = null;
 let pendingNotify = false;
 const listeners = new Set<() => void>();
 const userChangeListeners = new Set<
@@ -169,6 +172,7 @@ export function setDirectoryUser(userId: string | null, options?: { notify?: boo
   accountState = nextAccountState;
   scopeGeneration += 1;
   current = null;
+  initialInboxCounts = null;
   currentJson = "";
   failed = false;
   inflight = null;
@@ -202,6 +206,7 @@ export function clearDirectoryForSignOut(): void {
   accountState = "signed-out";
   scopeGeneration += 1;
   current = null;
+  initialInboxCounts = null;
   currentJson = "";
   failed = false;
   inflight = null;
@@ -318,6 +323,18 @@ export function evictAppFromDirectory(id: string, expectedGeneration?: number): 
   return removed;
 }
 
+/**
+ * The next Inbox summary includes earlier confirmed read writes. Let it
+ * replace their deltas, and keep a directory load begun before the bulk
+ * write from restoring its old counts while it finishes loading other tabs.
+ */
+export function invalidateCountsAfterBulkRead(): void {
+  lastBulkReadLoad = loadsStarted;
+  for (const change of unreadChanges) {
+    if (Number.isFinite(change.includedFrom)) unreadChanges.delete(change);
+  }
+}
+
 export function publishInboxCounts(
   counts: { unread: number; waiting: number },
   expectedGeneration?: number,
@@ -325,6 +342,7 @@ export function publishInboxCounts(
   if (expectedGeneration !== undefined && expectedGeneration !== scopeGeneration) return;
   if (activeUserId === null && !isSimulatorPreview()) return;
   if (!current) {
+    initialInboxCounts = counts;
     setAppBadgeCount(counts.waiting + counts.unread);
     return;
   }
@@ -492,15 +510,18 @@ function startLoad(generation: number, preview: boolean): Promise<Directory | nu
       for (const change of unreadChanges) {
         if (change.includedFrom <= loadNumber) unreadChanges.delete(change);
       }
+      const newerCounts = loadNumber <= lastBulkReadLoad ? (current ?? initialInboxCounts) : null;
+      initialInboxCounts = null;
       const directory = {
         ...loaded,
         apps,
         teams,
         oncall,
-        unread: Math.max(0, loaded.unread + unreadNotYetLoaded()),
+        unread: newerCounts?.unread ?? Math.max(0, loaded.unread + unreadNotYetLoaded()),
+        waiting: newerCounts?.waiting ?? loaded.waiting,
       };
       publishDirectory(directory);
-      if (countsLoaded) setAppBadge(directory);
+      if (countsLoaded && !newerCounts) setAppBadge(directory);
       return directory;
     })
     .catch((error: unknown) => {

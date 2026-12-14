@@ -33,7 +33,7 @@ vi.mock("../lib/api", () => ({
 
 /** Stands in for the navigation badge, which reads the same shared counts. */
 function Badge() {
-  return <p data-testid="badge">{useNavCounts().inboxUnread}</p>;
+  return <p data-testid="badge">{useNavCounts(session.user.id).inboxUnread}</p>;
 }
 
 const item: InboxItemDto = {
@@ -129,6 +129,7 @@ describe("inbox pages", () => {
   afterEach(async () => {
     await act(async () => root.unmount());
     container.remove();
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
@@ -220,18 +221,126 @@ describe("inbox pages", () => {
     expect(badge()).toBe("3");
   });
 
-  it("zeroes the badge on mark all read", async () => {
-    await mount("/inbox");
-    expect(badge()).toBe("3");
+  const button = (label: string) =>
+    [...container.querySelectorAll("button")].find((node) => node.textContent === label);
+  const answer = async (label: string) => {
+    await click(button(label));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(150);
+    });
+  };
 
+  it("refreshes off-page unread counts when returning from a read detail", async () => {
+    const read = { ...item, readAt: item.occurredAt };
+    vi.mocked(api.getInboxItem).mockResolvedValue({ ...detail, item: read });
+    vi.mocked(api.listInbox).mockResolvedValue({
+      items: [read],
+      nextCursor: "older",
+      unresolvedCount: 1,
+    });
     unread = 0;
-    await click(
-      [...container.querySelectorAll("button")].find(
-        (node) => node.textContent === "Mark all read",
-      ),
-    );
-
-    expect(api.markAllInboxRead).toHaveBeenCalled();
+    await mount(`/inbox/${encodeURIComponent(item.id)}`);
     expect(badge()).toBe("0");
+    unread = 1;
+    await click(back());
+    expect(badge()).toBe("1");
+    expect(button("Mark all read")?.disabled).toBe(false);
+  });
+
+  it("confirms the whole Inbox even when unread items are beyond the page or filter", async () => {
+    vi.useFakeTimers();
+    vi.mocked(api.listInbox).mockResolvedValue({
+      items: [{ ...item, readAt: item.occurredAt }],
+      nextCursor: "older",
+      unresolvedCount: 1,
+    });
+    await mount("/inbox");
+    expect(button("Mark all read")?.disabled).toBe(false);
+    vi.mocked(api.listInbox).mockResolvedValue({ items: [], nextCursor: null, unresolvedCount: 1 });
+    await click(button("Failed"));
+    await click(button("Mark all read"));
+    expect(container.querySelector('[role="alertdialog"]')?.textContent).toContain("entire Inbox");
+    expect(container.textContent).toContain("Pending requests will stay open");
+    expect(api.markAllInboxRead).not.toHaveBeenCalled();
+    await answer("Cancel");
+    expect(api.markAllInboxRead).not.toHaveBeenCalled();
+    expect(badge()).toBe("3");
+    await click(button("Mark all read"));
+    unread = 0;
+    await answer("Mark all as read");
+    expect(api.markAllInboxRead).toHaveBeenCalledOnce();
+    expect(api.listInbox).toHaveBeenLastCalledWith("failed", undefined);
+    expect(badge()).toBe("0");
+    expect(button("Mark all read")).toBeUndefined();
+    expect(container.textContent).toContain("1 waiting");
+  });
+
+  it("keeps the badge on failure and refreshes to the actual count on retry", async () => {
+    vi.useFakeTimers();
+    vi.mocked(api.markAllInboxRead).mockRejectedValueOnce(new Error("Read failed"));
+    await mount("/inbox");
+    await click(button("Mark all read"));
+    await answer("Mark all as read");
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("Read failed");
+    expect(badge()).toBe("3");
+    await click(button("Mark all read"));
+    unread = 1;
+    await answer("Mark all as read");
+    expect(badge()).toBe("1");
+    expect(button("Mark all read")?.disabled).toBe(false);
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it("refreshes the shared badge after navigating away during mark all", async () => {
+    vi.useFakeTimers();
+    let finish!: () => void;
+    vi.mocked(api.markAllInboxRead).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = () => resolve({ ok: true });
+        }),
+    );
+    vi.mocked(api.getInboxItem).mockResolvedValue({
+      ...detail,
+      item: { ...item, readAt: item.occurredAt },
+    });
+    await mount("/inbox");
+    await click(button("Mark all read"));
+    await answer("Mark all as read");
+    await click(row());
+    expect(api.getInboxItem).toHaveBeenCalledOnce();
+    expect(badge()).toBe("3");
+    unread = 0;
+    await act(async () => finish());
+    expect(badge()).toBe("0");
+    expect(api.listInbox).toHaveBeenCalledOnce();
+  });
+
+  it("does not submit a confirmation after losing connectivity", async () => {
+    vi.useFakeTimers();
+    await mount("/inbox");
+    await click(button("Mark all read"));
+    vi.stubGlobal("navigator", { onLine: false });
+    await answer("Mark all as read");
+    expect(api.markAllInboxRead).not.toHaveBeenCalled();
+    expect(badge()).toBe("3");
+  });
+
+  it("drops an old confirmation if the account changes while the dialog closes", async () => {
+    vi.useFakeTimers();
+    await mount("/inbox");
+    await click(button("Mark all read"));
+    await click(button("Mark all as read"));
+    const previousId = session.user.id;
+    try {
+      session.user.id = "second_account";
+      await mount("/inbox");
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(150);
+      });
+      expect(api.markAllInboxRead).not.toHaveBeenCalled();
+    } finally {
+      session.user.id = previousId;
+    }
   });
 });

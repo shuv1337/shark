@@ -12,7 +12,13 @@ import { subscribeToReconnect, useOffline } from "../lib/connection";
 import { publishBoardWaiting } from "../lib/counts";
 
 export function Board() {
+  const userId = useSession().data?.user.id ?? "signed-out";
+  return <BoardForUser key={userId} />;
+}
+
+function BoardForUser() {
   const { data: session, isPending } = useSession();
+  const userId = session?.user.id;
   const navigate = useNavigate();
   const params = useParams<{ id?: string }>();
   const [page, setPage] = useState<BoardPageDto | null>(null);
@@ -106,8 +112,8 @@ export function Board() {
    * board that has not loaded yet never zeroes a badge the store just read.
    */
   useEffect(() => {
-    if (page) publishBoardWaiting(page.waiting.length);
-  }, [page]);
+    if (page && userId) publishBoardWaiting(userId, page.waiting.length);
+  }, [page, userId]);
 
   const replaceAsk = (ask: BoardAskDto) => {
     setPage((current) => {

@@ -20,8 +20,10 @@ vi.mock("./api", () => ({
 }));
 
 /** One subscriber, rendering the counts it is given. */
-function Badge({ enabled = true }: { enabled?: boolean }) {
-  const counts = useNavCounts(enabled);
+const TEST_USER_ID = "usr_synthetic";
+
+function Badge({ enabled = true, userId = TEST_USER_ID }: { enabled?: boolean; userId?: string }) {
+  const counts = useNavCounts(enabled ? userId : null);
   return (
     <p>
       {counts.boardWaiting}/{counts.inboxUnread}/{counts.inboxNeedsAction}
@@ -49,7 +51,7 @@ describe("navigation counts", () => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     worker = new EventTarget();
     vi.stubGlobal("navigator", { serviceWorker: worker });
-    resetNavCounts();
+    resetNavCounts(TEST_USER_ID);
     vi.mocked(api.getBoard)
       .mockReset()
       .mockResolvedValue({ waiting: [{ id: "bask_1" }, { id: "bask_2" }] } as never);
@@ -80,6 +82,20 @@ describe("navigation counts", () => {
     expect(api.getInboxCounts).toHaveBeenCalledTimes(1);
     // Every subscriber shows the same numbers.
     expect(shown()).toBe("2/4/12/4/12/4/1");
+  });
+
+  it("ignores an older count arriving after the post-read refresh", async () => {
+    let resolve!: (value: { unread: number; needsAction: number }) => void;
+    vi.mocked(api.getInboxCounts).mockReturnValueOnce(
+      new Promise((done) => {
+        resolve = done;
+      }),
+    );
+    await mount(<Badge />);
+    vi.mocked(api.getInboxCounts).mockResolvedValueOnce({ unread: 1, needsAction: 2 });
+    await act(async () => refreshInboxCounts());
+    await act(async () => resolve({ unread: 9, needsAction: 2 }));
+    expect(shown()).toBe("2/1/2");
   });
 
   it("polls once for the whole page, not once per subscriber", async () => {
@@ -152,7 +168,7 @@ describe("navigation counts", () => {
     await mount(<Badge />);
     expect(shown()).toBe("2/4/1");
 
-    await act(async () => publishBoardWaiting(7));
+    await act(async () => publishBoardWaiting(TEST_USER_ID, 7));
     expect(shown()).toBe("7/4/1");
 
     vi.mocked(api.getInboxCounts).mockResolvedValue({ unread: 0, needsAction: 1 });
@@ -162,6 +178,20 @@ describe("navigation counts", () => {
     vi.mocked(api.getInboxCounts).mockRejectedValue(new Error("offline"));
     await act(async () => refreshInboxCounts());
     expect(shown()).toBe("7/0/1");
+  });
+
+  it("ignores a board count from the previous account after the next account subscribes", async () => {
+    await mount(<Badge userId="usr_a" />);
+    await act(async () => publishBoardWaiting("usr_a", 7));
+    expect(shown()).toBe("7/4/1");
+
+    vi.mocked(api.getBoard).mockResolvedValue({ waiting: [] } as never);
+    vi.mocked(api.getInboxCounts).mockResolvedValue({ unread: 0, needsAction: 0 });
+    await mount(<Badge userId="usr_b" />);
+    expect(shown()).toBe("0/0/0");
+
+    await act(async () => publishBoardWaiting("usr_a", 9));
+    expect(shown()).toBe("0/0/0");
   });
 });
 
@@ -189,7 +219,7 @@ describe("app badge", () => {
     setAppBadge = vi.fn(async () => {});
     clearAppBadge = vi.fn(async () => {});
     badging(true);
-    resetNavCounts();
+    resetNavCounts(TEST_USER_ID);
     vi.mocked(api.getBoard)
       .mockReset()
       .mockResolvedValue({ waiting: [] } as never);
@@ -220,7 +250,7 @@ describe("app badge", () => {
   it("paints nothing until both sources have actually reported", async () => {
     // Only the board has answered; the inbox total is still unknown, and
     // guessing it is zero would flash the wrong number on the icon.
-    await act(async () => publishBoardWaiting(3));
+    await act(async () => publishBoardWaiting(TEST_USER_ID, 3));
     expect(setAppBadge).not.toHaveBeenCalled();
     expect(clearAppBadge).not.toHaveBeenCalled();
 
@@ -231,7 +261,7 @@ describe("app badge", () => {
   it("badges the board and the inbox together whenever either changes", async () => {
     await act(async () => root.render(<Badge />));
 
-    await act(async () => publishBoardWaiting(2));
+    await act(async () => publishBoardWaiting(TEST_USER_ID, 2));
     expect(setAppBadge).toHaveBeenLastCalledWith(2);
 
     vi.mocked(api.getInboxCounts).mockResolvedValue({ unread: 3, needsAction: 0 });
@@ -249,17 +279,17 @@ describe("app badge", () => {
 
   it("clears the badge at zero rather than drawing a 0", async () => {
     await act(async () => root.render(<Badge />));
-    await act(async () => publishBoardWaiting(1));
+    await act(async () => publishBoardWaiting(TEST_USER_ID, 1));
     expect(setAppBadge).toHaveBeenLastCalledWith(1);
 
-    await act(async () => publishBoardWaiting(0));
+    await act(async () => publishBoardWaiting(TEST_USER_ID, 0));
     expect(clearAppBadge).toHaveBeenCalled();
     expect(setAppBadge).not.toHaveBeenLastCalledWith(0);
   });
 
   it("clears the badge and the counts on sign-out", async () => {
     await act(async () => root.render(<Badge />));
-    await act(async () => publishBoardWaiting(4));
+    await act(async () => publishBoardWaiting(TEST_USER_ID, 4));
     clearAppBadge.mockClear();
 
     await act(async () => clearNavCounts());
@@ -301,7 +331,7 @@ describe("app badge", () => {
     await act(async () => clearNavCounts());
     setAppBadge.mockClear();
 
-    await act(async () => publishBoardWaiting(5));
+    await act(async () => publishBoardWaiting(TEST_USER_ID, 5));
     expect(setAppBadge).not.toHaveBeenCalled();
     expect(container.textContent).toBe("0/0/0");
   });
@@ -310,7 +340,7 @@ describe("app badge", () => {
   it("survives a badge the browser rejects", async () => {
     setAppBadge.mockRejectedValue(new Error("not allowed"));
     await act(async () => root.render(<Badge />));
-    await act(async () => publishBoardWaiting(2));
+    await act(async () => publishBoardWaiting(TEST_USER_ID, 2));
     expect(setAppBadge).toHaveBeenCalledWith(2);
     // No unhandled rejection, and the counts are still live.
     expect(container.textContent).toBe("2/0/0");
@@ -319,7 +349,7 @@ describe("app badge", () => {
   it("never calls the API where the browser does not have it", async () => {
     badging(false);
     await act(async () => root.render(<Badge />));
-    await act(async () => publishBoardWaiting(3));
+    await act(async () => publishBoardWaiting(TEST_USER_ID, 3));
     expect(setAppBadge).not.toHaveBeenCalled();
     expect(clearAppBadge).not.toHaveBeenCalled();
   });

@@ -127,7 +127,7 @@ export function AppShell() {
  */
 export function AppHeader({ column = PAGE_COLUMN }: { column?: string }) {
   const { data: session } = useSession();
-  const counts = useNavCounts(Boolean(session));
+  const counts = useNavCounts(session?.user.id ?? null);
   return (
     /*
      * `hark-standalone-top` pads the header by the top safe-area inset, but
@@ -370,7 +370,7 @@ function Avatar({ email, image }: { email: string; image: string | null }) {
 /** Phone navigation: the same destinations as the header, thumb-reachable. */
 function TabBar() {
   const { data: session } = useSession();
-  const counts = useNavCounts(Boolean(session));
+  const counts = useNavCounts(session?.user.id ?? null);
   if (!session) return null;
   return (
     <nav

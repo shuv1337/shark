@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 import { api } from "./api";
 import { clearAppBadge, setAppBadge } from "./appBadge";
 import { subscribeToInboxUpdates } from "./inboxUpdates";
@@ -38,6 +38,7 @@ const ZERO: NavCounts = { boardWaiting: 0, inboxUnread: 0, inboxNeedsAction: 0 }
 let counts: NavCounts = ZERO;
 const listeners = new Set<() => void>();
 let stop: (() => void) | null = null;
+let activeUserId: string | null = null;
 
 /**
  * The number on the installed app's icon: what is waiting on you on the board
@@ -60,14 +61,17 @@ let inboxReported = false;
 let painted: number | undefined;
 
 /*
- * Sign-out happens while reads are in the air. Each read carries the
- * generation it was started in and drops its result if that generation has
- * since been retired, so a request issued before sign-out cannot land after
- * it and put the badge back on a signed-out browser. `accepting` closes the
- * same door on the synchronous path: the board page publishes its count from
- * an effect, which can run after the clear for the same reason.
+ * Sign-out or an account switch can happen while reads are in the air. Each
+ * read carries the generation it was started in and drops its result if that
+ * generation has since been retired, so a request issued for one identity
+ * cannot land after it and put that identity's badge on another session.
+ * `accepting` closes the same door on the synchronous path: the board page
+ * publishes its count from an effect, which can run after the clear for the
+ * same reason.
  */
 let generation = 0;
+let inboxRequest = 0;
+let readingInboxFor: number | undefined;
 let accepting = true;
 
 type Source = "board" | "inbox";
@@ -100,19 +104,44 @@ function set(next: Partial<NavCounts>, source?: Source): void {
   for (const listener of listeners) listener();
 }
 
-export function publishBoardWaiting(count: number): void {
+function selectUser(userId: string): void {
+  if (activeUserId === userId) return;
+  const changedUser = activeUserId !== null;
+  stop?.();
+  stop = null;
+  counts = ZERO;
+  generation++;
+  accepting = true;
+  boardReported = false;
+  inboxReported = false;
+  painted = undefined;
+  activeUserId = userId;
+  if (changedUser) void clearAppBadge().catch(() => {});
+  for (const listener of listeners) listener();
+}
+
+export function publishBoardWaiting(userId: string, count: number): void {
+  if (userId !== activeUserId) return;
   set({ boardWaiting: count }, "board");
 }
 
 /** Re-read the inbox badge. Call after anything that changes read state. */
-export async function refreshInboxCounts(): Promise<void> {
+export async function refreshInboxCounts(reason: "entry" | "refresh" = "refresh"): Promise<void> {
   const mine = generation;
+  // The shell may already be fetching this account's badge. Writes and push
+  // refreshes always start a newer request, even during the initial load.
+  if (reason === "entry" && readingInboxFor === mine) return;
+  readingInboxFor = mine;
+  const request = ++inboxRequest;
   try {
     const { unread, needsAction } = await api.getInboxCounts();
-    if (mine !== generation) return;
+    // A poll started before a read-all must not restore the previous badge.
+    if (mine !== generation || request !== inboxRequest) return;
     set({ inboxUnread: unread, inboxNeedsAction: needsAction }, "inbox");
   } catch {
     // Keep the last known numbers; the poll and the next push try again.
+  } finally {
+    if (request === inboxRequest) readingInboxFor = undefined;
   }
 }
 
@@ -123,12 +152,10 @@ async function refresh(): Promise<void> {
   if (board.status === "fulfilled") set({ boardWaiting: board.value.waiting.length }, "board");
 }
 
-function subscribe(listener: () => void): () => void {
+function subscribe(userId: string, listener: () => void): () => void {
+  selectUser(userId);
   listeners.add(listener);
   if (!stop) {
-    // A fresh start — the first subscriber after a sign-out, or after the
-    // last one left — reopens the store to results again.
-    accepting = true;
     void refresh();
     const unsubscribe = subscribeToInboxUpdates(() => void refresh());
     const poll = setInterval(() => void refresh(), COUNTS_POLL_INTERVAL_MS);
@@ -148,15 +175,23 @@ function subscribe(listener: () => void): () => void {
 const noop = () => () => {};
 
 /**
- * Live nav counts. Pass `false` while signed out so nothing is requested.
+ * Live nav counts for one signed-in identity. Pass `null` while signed out so
+ * nothing is requested and no previous identity's snapshot can render.
  *
  * The server snapshot is the same value as the client one: every private shell
  * ships an empty `#root`, so nothing here is ever hydrated against markup from
  * another process, and a count published before a render has to appear in it.
  */
-export function useNavCounts(enabled = true): NavCounts {
-  const snapshot = () => (enabled ? counts : ZERO);
-  return useSyncExternalStore(enabled ? subscribe : noop, snapshot, snapshot);
+export function useNavCounts(userId: string | null): NavCounts {
+  const subscribeForUser = useCallback(
+    (listener: () => void) => (userId === null ? noop() : subscribe(userId, listener)),
+    [userId],
+  );
+  const snapshot = useCallback(
+    () => (userId !== null && activeUserId === userId ? counts : ZERO),
+    [userId],
+  );
+  return useSyncExternalStore(userId === null ? noop : subscribeForUser, snapshot, snapshot);
 }
 
 /**
@@ -164,12 +199,15 @@ export function useNavCounts(enabled = true): NavCounts {
  * the numbers go with it, without waiting for a read that would now 401.
  */
 export function clearNavCounts(): void {
+  stop?.();
+  stop = null;
   counts = ZERO;
   // A signed-out browser has no counts to report, so the next session starts
   // its badge from scratch rather than from this one's last total. Retiring
   // the generation is what stops a read already in the air from undoing this.
   generation++;
   accepting = false;
+  activeUserId = null;
   boardReported = false;
   inboxReported = false;
   painted = undefined;
@@ -178,13 +216,14 @@ export function clearNavCounts(): void {
 }
 
 /** Test seam: drop every subscriber and reset the counts. */
-export function resetNavCounts(): void {
+export function resetNavCounts(userId: string | null = null): void {
   stop?.();
   stop = null;
   listeners.clear();
   counts = ZERO;
   generation++;
   accepting = true;
+  activeUserId = userId;
   boardReported = false;
   inboxReported = false;
   painted = undefined;

@@ -41,6 +41,8 @@ export interface AppNotificationReadQueue {
   enqueue(id: string, callbacks: ReadWriteCallbacks): Promise<void>;
   /** True while any write is queued or in flight for `(currentGeneration, id)`. */
   isBusy(id: string): boolean;
+  /** Wait only for the writes already queued when the action began. */
+  waitForPending(): Promise<void>;
   /** Invalidates pending writes and clears all state (called on user switch / clearDevice). */
   reset(): void;
 }
@@ -69,6 +71,10 @@ export function createAppNotificationReadQueue(
 
     isBusy(id: string): boolean {
       return (pendingCount.get(keyFor(getGeneration(), id)) ?? 0) > 0;
+    },
+
+    async waitForPending() {
+      await Promise.all(tails.values());
     },
 
     reset(): void {
@@ -167,6 +173,10 @@ export function enqueueNotificationReadWrite(
 
 export function isNotificationReadBusy(id: string): boolean {
   return appReadQueue.isBusy(id);
+}
+
+export function waitForPendingNotificationReads(): Promise<void> {
+  return appReadQueue.waitForPending();
 }
 
 export function resetNotificationReadQueue(): void {

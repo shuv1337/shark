@@ -6,6 +6,7 @@ import type {
 import * as Notifications from "expo-notifications";
 import {
   type NativeStackNavigationProp,
+  Stack,
   useFocusEffect,
   useNavigation,
   useRouter,
@@ -53,6 +54,7 @@ import {
   runGenerationAwareRefresh,
 } from "../../../src/lib/inbox-refresh";
 import { onInteractionActionState, QueueFullError } from "../../../src/lib/interactions";
+import { createMarkAllNotificationsRead } from "../../../src/lib/mark-all-notifications-read";
 import { TabRootToolbar } from "../../../src/ui/account-button";
 import { EmptyState, ErrorState, isNetworkError, LoadingState } from "../../../src/ui/empty-state";
 import { List, Row, Section } from "../../../src/ui/list";
@@ -71,6 +73,8 @@ const DOCS_URL = `${API_URL.replace(/\/$/, "")}/docs`;
 const ARRIVAL_GUARD_MS = 1_000;
 
 interface Summary {
+  generation: number;
+  totalUnread: number;
   pending: InboxInteractionDto[];
   active: InboxLiveActivityDto[];
   /** Empty on servers without the project inbox (legacy layout). */
@@ -113,6 +117,7 @@ export default function InboxScreen() {
   const ready = Boolean(userId);
   const [summary, setSummary] = useState<Summary | null>(null);
   const [loadFailure, setLoadFailure] = useState<LoadFailure | null>(null);
+  const [markingAll, setMarkingAll] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [sendingIds, setSendingIds] = useState<ReadonlySet<string>>(() => new Set());
   const [notSavedIds, setNotSavedIds] = useState<ReadonlySet<string>>(() => new Set());
@@ -151,21 +156,20 @@ export default function InboxScreen() {
   }, []);
 
   const refresh = useCallback(async () => {
-    await runGenerationAwareRefresh({
+    const directoryGeneration = getDirectoryGeneration();
+    const isActive = () => mounted.current && directoryGeneration === getDirectoryGeneration();
+    await runGenerationAwareRefresh<Summary | null>({
       sequence: refreshSequence,
       getGeneration: getInboxCacheGeneration,
-      isActive: () => mounted.current,
+      isActive,
       fetch: async (cacheGeneration) => {
-        const directoryGeneration = getDirectoryGeneration();
         if (isSimulatorPreview) {
           return {
-            next: {
-              pending: previewPending,
-              active: previewActive,
-              projects: previewProjects.projects,
-            },
+            generation: cacheGeneration,
             totalUnread: previewProjects.totalUnread,
-            directoryGeneration,
+            pending: previewPending,
+            active: previewActive,
+            projects: previewProjects.projects,
           };
         }
         const [interactionResult, activityResult, projectResult] = await Promise.all([
@@ -181,28 +185,20 @@ export default function InboxScreen() {
               })
             : Promise.resolve(null),
         ]);
-        if (cacheGeneration !== getInboxCacheGeneration()) {
-          return {
-            next: { pending: [], active: [], projects: [] },
-            totalUnread: 0,
-            directoryGeneration,
-          };
-        }
+        if (!isActive() || cacheGeneration !== getInboxCacheGeneration()) return null;
         await showQueuedAnswers(interactionResult.interactions, cacheGeneration);
         return {
-          next: {
-            pending: interactionResult.interactions,
-            active: activityResult.activities,
-            projects: projectResult?.projects ?? [],
-          },
+          generation: cacheGeneration,
           totalUnread: projectResult?.totalUnread ?? 0,
-          directoryGeneration,
+          pending: interactionResult.interactions,
+          active: activityResult.activities,
+          projects: projectResult?.projects ?? [],
         };
       },
-      apply: async ({ next, totalUnread, directoryGeneration }, cacheGeneration, checkStatus) => {
-        if (checkStatus() !== "apply") return false;
+      apply: async (next, cacheGeneration, checkStatus) => {
+        if (!next || !isActive() || checkStatus() !== "apply") return false;
         publishInboxCounts(
-          { unread: totalUnread, waiting: next.pending.length },
+          { unread: next.totalUnread, waiting: next.pending.length },
           directoryGeneration,
         );
         setLoadFailure(null);
@@ -224,7 +220,7 @@ export default function InboxScreen() {
               !currentSettledRequests().has(item.id),
           );
           const outcomes = vanished.length > 0 ? await outcomesOf(vanished, Date.now()) : [];
-          if (checkStatus() !== "apply") return false;
+          if (!isActive() || checkStatus() !== "apply") return false;
           const current = shown.current;
           const known = new Set(current.summary?.pending.map((item) => item.id));
           const arrivals = next.pending
@@ -458,6 +454,19 @@ export default function InboxScreen() {
     [arrivedJustNow, router],
   );
 
+  const markAllRead = useMemo(
+    () =>
+      createMarkAllNotificationsRead({
+        userId,
+        generation: summary?.generation,
+        mounted: () => mounted.current,
+        isFocused: () => navigation.isFocused(),
+        setBusy: setMarkingAll,
+        refresh,
+      }),
+    [userId, summary?.generation, navigation, refresh],
+  );
+  const canMarkAll = !isSimulatorPreview && !!userId && (summary?.totalUnread ?? 0) > 0;
   const projects = summary?.projects ?? [];
   const active = summary?.active ?? [];
   const requests = useMemo(() => {
@@ -481,7 +490,19 @@ export default function InboxScreen() {
 
   return (
     <>
-      <TabRootToolbar />
+      <TabRootToolbar>
+        <Stack.Toolbar.Menu accessibilityLabel="More" hidden={!canMarkAll} icon="ellipsis">
+          <Stack.Toolbar.MenuAction
+            disabled={!canMarkAll || markingAll}
+            icon="envelope.open"
+            onPress={() => {
+              if (canMarkAll) void markAllRead();
+            }}
+          >
+            Mark All as Read
+          </Stack.Toolbar.MenuAction>
+        </Stack.Toolbar.Menu>
+      </TabRootToolbar>
       <List onRefresh={summary || loadFailure ? onRefresh : undefined} refreshing={refreshing}>
         {summary === null ? (
           loadFailure ? (

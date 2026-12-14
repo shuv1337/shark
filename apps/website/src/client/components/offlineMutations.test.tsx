@@ -330,7 +330,7 @@ describe("mutations while offline", () => {
   it("disables marking the inbox read while still showing the list", async () => {
     await mount(
       <MemoryRouter initialEntries={["/inbox"]}>
-        <InboxPanel />
+        <InboxPanel userId="usr_synthetic" />
       </MemoryRouter>,
     );
     expect(named("Mark all read")?.disabled).toBe(false);

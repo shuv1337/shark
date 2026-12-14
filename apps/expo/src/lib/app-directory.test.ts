@@ -5,7 +5,13 @@ import { ApiError, apiErrorFromBody } from "./api-error";
 
 const state = vi.hoisted(() => ({
   listApps: vi.fn<() => Promise<{ apps: AppDto[] }>>(),
-  listPendingInteractions: vi.fn(async () => ({ interactions: [] })),
+  listPendingInteractions: vi.fn(async () => ({ interactions: [] as { id: string }[] })),
+  markNotificationUnread: vi.fn(),
+  markNotificationRead: vi.fn(),
+  listInboxNotifications: vi.fn(),
+  markAllNotificationsRead: vi.fn(),
+  alert: vi.fn(),
+  failure: vi.fn(),
   listInboxProjects: vi.fn(async () => ({ projects: [], totalUnread: 0 })),
   listTeams: vi.fn<() => Promise<{ teams: TeamDto[] }>>(async () => ({ teams: [] })),
   getMyOncall: vi.fn<() => Promise<OncallMeDto | null>>(async () => null),
@@ -22,10 +28,17 @@ vi.mock("expo-notifications", () => ({
 }));
 vi.mock("expo-router", () => ({ usePathname: () => "/inbox" }));
 vi.mock("react-native", () => ({
+  Alert: { alert: state.alert },
   AppState: { addEventListener: () => ({ remove: () => {} }) },
 }));
+vi.mock("./haptics", () => ({ alertFailure: state.failure }));
+vi.mock("./inbox-cache", () => ({ getInboxCacheGeneration: () => 1 }));
 vi.mock("./api", () => ({
   api: {
+    markNotificationUnread: state.markNotificationUnread,
+    markNotificationRead: state.markNotificationRead,
+    listInboxNotifications: state.listInboxNotifications,
+    markAllNotificationsRead: state.markAllNotificationsRead,
     listApps: () => state.listApps(),
     listPendingInteractions: () => state.listPendingInteractions(),
     listInboxProjects: () => state.listInboxProjects(),
@@ -35,11 +48,13 @@ vi.mock("./api", () => ({
 }));
 
 import {
+  changeUnreadCount,
   clearDirectoryForSignOut,
   evictAppFromDirectory,
   evictDirectoryPage,
   getDirectoryGeneration,
   getEffectiveAccountState,
+  invalidateCountsAfterBulkRead,
   patchDirectoryPage,
   publishDirectory,
   publishInboxCounts,
@@ -47,6 +62,8 @@ import {
   setDirectoryUser,
   setEffectiveAccountPending,
 } from "./app-directory";
+import { createMarkAllNotificationsRead } from "./mark-all-notifications-read";
+import { toggleProjectNotificationRead } from "./project-notification-read";
 import { cacheApps, cachedApp } from "./web-apps";
 
 function makeApp(id: string, name: string): AppDto {
@@ -153,6 +170,130 @@ describe("app-directory user scoping", () => {
     // Refresh while signed out is a no-op.
     await expect(refreshDirectory()).resolves.toBeNull();
     expect(state.listApps).toHaveBeenCalledTimes(2);
+  });
+
+  it("waits for project Mark as Unread after Back before taking the global snapshot", async () => {
+    setDirectoryUser("user_a");
+    let unread = 4;
+    const pending = { interactions: [{ id: "first" }, { id: "second" }] };
+    for (let i = 0; i < 2; i++) {
+      state.listApps.mockResolvedValueOnce({ apps: [] });
+      state.listPendingInteractions.mockResolvedValueOnce(pending);
+      state.listInboxProjects.mockImplementationOnce(async () => ({
+        projects: [],
+        totalUnread: unread,
+      }));
+    }
+    await refreshDirectory();
+
+    const delayed = Promise.withResolvers<void>();
+    state.markNotificationUnread.mockImplementationOnce(async () => {
+      await delayed.promise;
+      unread++;
+      return { readAt: null };
+    });
+    let mounted = true;
+    const updateRow = vi.fn();
+    const toggle = toggleProjectNotificationRead(
+      { id: "event:project", readAt: "2026-08-01T12:00:00Z" },
+      () => mounted,
+      updateRow,
+    );
+    mounted = false;
+    expect(state.markNotificationUnread).toHaveBeenCalledWith("event:project");
+    expect(state.badgeCounts.at(-1)).toBe(7);
+
+    state.listInboxNotifications.mockResolvedValueOnce({
+      items: [{}],
+      readThroughToken: "snapshot",
+    });
+    state.alert.mockImplementationOnce((_title, _body, buttons) => buttons[1].onPress());
+    state.markAllNotificationsRead.mockImplementationOnce(async () => {
+      unread = 0;
+      return { ok: true, updated: 5 };
+    });
+    const markAll = createMarkAllNotificationsRead({
+      userId: "user_a",
+      generation: 1,
+      mounted: () => true,
+      isFocused: () => true,
+      setBusy: vi.fn(),
+      refresh: async () => publishInboxCounts({ unread, waiting: pending.interactions.length }),
+    });
+    const globalRead = markAll();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const beforeCommit = {
+      snapshots: state.listInboxNotifications.mock.calls.length,
+      badge: state.badgeCounts.at(-1),
+    };
+    delayed.resolve();
+    await Promise.all([toggle, globalRead]);
+    expect({ beforeCommit, unread, badge: state.badgeCounts.at(-1) }).toEqual({
+      beforeCommit: { snapshots: 0, badge: 7 },
+      unread: 0,
+      badge: 2,
+    });
+    expect(state.markAllNotificationsRead).toHaveBeenCalledWith({ readThrough: "snapshot" });
+    expect(updateRow).not.toHaveBeenCalled();
+    expect(state.failure).not.toHaveBeenCalled();
+  });
+
+  it("applies confirmed project reads and rolls back the badge on a failed unread", async () => {
+    setDirectoryUser("user_a");
+    state.listApps.mockResolvedValueOnce({ apps: [] }).mockResolvedValueOnce({ apps: [] });
+    state.listInboxProjects.mockResolvedValueOnce({ projects: [], totalUnread: 1 });
+    await refreshDirectory();
+    const updateRow = vi.fn();
+    const id = "notification:project";
+    const readAt = "2026-08-01T12:00:00Z";
+    state.markNotificationRead.mockResolvedValueOnce({ readAt });
+    await toggleProjectNotificationRead({ id, readAt: null }, () => true, updateRow);
+    expect(state.markNotificationRead).toHaveBeenCalledWith(id);
+    expect(updateRow).toHaveBeenCalledWith(readAt, -1);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const error = new Error("offline");
+    state.markNotificationUnread.mockRejectedValueOnce(error);
+    await toggleProjectNotificationRead({ id, readAt }, () => true, updateRow);
+    expect(state.failure).toHaveBeenCalledWith("Couldn’t Update Notification", error);
+    expect(updateRow).toHaveBeenCalledOnce();
+    expect(state.badgeCounts.slice(-2)).toEqual([1, 0]);
+  });
+
+  it("keeps a newer arrival and pending requests when a pre-bulk directory load finishes late", async () => {
+    setDirectoryUser("user_a");
+    state.listApps.mockResolvedValueOnce({ apps: [] });
+    state.listInboxProjects.mockResolvedValueOnce({ projects: [], totalUnread: 4 });
+    await refreshDirectory();
+
+    const late = Promise.withResolvers<{ apps: AppDto[] }>();
+    state.listApps.mockReturnValueOnce(late.promise);
+    state.listInboxProjects.mockResolvedValueOnce({ projects: [], totalUnread: 5 });
+    const beforeWrite = refreshDirectory();
+    await changeUnreadCount(1, Promise.resolve());
+    // The individual change has queued another directory read behind the old one.
+    state.listApps.mockResolvedValueOnce({ apps: [] });
+    state.listInboxProjects.mockResolvedValueOnce({ projects: [], totalUnread: 1 });
+    const nextLoad = refreshDirectory();
+    state.badgeCounts.length = 0;
+    invalidateCountsAfterBulkRead();
+    publishInboxCounts({ unread: 1, waiting: 2 });
+    late.resolve({ apps: [] });
+    expect(await beforeWrite).toMatchObject({ unread: 1, waiting: 2 });
+    expect(state.badgeCounts).toEqual([3]);
+    expect(await nextLoad).toMatchObject({ unread: 1 });
+  });
+
+  it("keeps the refreshed tab count even if the first directory load is still pending", async () => {
+    setDirectoryUser("user_a");
+    const late = Promise.withResolvers<{ apps: AppDto[] }>();
+    state.listApps.mockReturnValueOnce(late.promise);
+    state.listInboxProjects.mockResolvedValueOnce({ projects: [], totalUnread: 8 });
+    const initial = refreshDirectory();
+    invalidateCountsAfterBulkRead();
+    publishInboxCounts({ unread: 1, waiting: 2 });
+    late.resolve({ apps: [] });
+    expect(await initial).toMatchObject({ unread: 1, waiting: 2 });
+    expect(state.badgeCounts).toEqual([3]);
   });
 
   it("rejects stale publishInboxCounts from a previous user generation", async () => {
