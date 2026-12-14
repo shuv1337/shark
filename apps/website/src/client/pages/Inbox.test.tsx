@@ -230,6 +230,23 @@ describe("inbox pages", () => {
     });
   };
 
+  it("refreshes off-page unread counts when returning from a read detail", async () => {
+    const read = { ...item, readAt: item.occurredAt };
+    vi.mocked(api.getInboxItem).mockResolvedValue({ ...detail, item: read });
+    vi.mocked(api.listInbox).mockResolvedValue({
+      items: [read],
+      nextCursor: "older",
+      unresolvedCount: 1,
+    });
+    unread = 0;
+    await mount(`/inbox/${encodeURIComponent(item.id)}`);
+    expect(badge()).toBe("0");
+    unread = 1;
+    await click(back());
+    expect(badge()).toBe("1");
+    expect(button("Mark all read")?.disabled).toBe(false);
+  });
+
   it("confirms the whole Inbox even when unread items are beyond the page or filter", async () => {
     vi.useFakeTimers();
     vi.mocked(api.listInbox).mockResolvedValue({

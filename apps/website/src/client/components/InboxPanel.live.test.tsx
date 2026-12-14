@@ -187,7 +187,7 @@ describe("live inbox refresh", () => {
     const countsB = deferred<{ unread: number; needsAction: number }>();
     vi.mocked(api.getInboxCounts)
       .mockReturnValueOnce(staleA.promise)
-      .mockReturnValueOnce(countsB.promise);
+      .mockReturnValue(countsB.promise);
     let staleRefresh!: Promise<void>;
     act(() => {
       staleRefresh = refreshInboxCounts();

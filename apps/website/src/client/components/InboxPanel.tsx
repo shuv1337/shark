@@ -120,6 +120,12 @@ export function InboxPanel({ userId }: { userId: string }) {
     [filter],
   );
 
+  // The shell stays subscribed across navigation. Recheck on Inbox entry
+  // because every visible row can be read while older items are still unread.
+  useEffect(() => {
+    void refreshInboxCounts();
+  }, []);
+
   const currentLoad = useRef<typeof load | null>(null);
   useEffect(() => {
     currentLoad.current = load;
