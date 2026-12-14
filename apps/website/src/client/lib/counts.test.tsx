@@ -82,6 +82,20 @@ describe("navigation counts", () => {
     expect(shown()).toBe("2/4/12/4/12/4/1");
   });
 
+  it("ignores an older count arriving after the post-read refresh", async () => {
+    let resolve!: (value: { unread: number; needsAction: number }) => void;
+    vi.mocked(api.getInboxCounts).mockReturnValueOnce(
+      new Promise((done) => {
+        resolve = done;
+      }),
+    );
+    await mount(<Badge />);
+    vi.mocked(api.getInboxCounts).mockResolvedValueOnce({ unread: 1, needsAction: 2 });
+    await act(async () => refreshInboxCounts());
+    await act(async () => resolve({ unread: 9, needsAction: 2 }));
+    expect(shown()).toBe("2/1/2");
+  });
+
   it("polls once for the whole page, not once per subscriber", async () => {
     await mount(
       <>

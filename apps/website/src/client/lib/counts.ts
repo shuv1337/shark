@@ -68,6 +68,7 @@ let painted: number | undefined;
  * an effect, which can run after the clear for the same reason.
  */
 let generation = 0;
+let inboxRequest = 0;
 let accepting = true;
 
 type Source = "board" | "inbox";
@@ -107,9 +108,11 @@ export function publishBoardWaiting(count: number): void {
 /** Re-read the inbox badge. Call after anything that changes read state. */
 export async function refreshInboxCounts(): Promise<void> {
   const mine = generation;
+  const request = ++inboxRequest;
   try {
     const { unread, needsAction } = await api.getInboxCounts();
-    if (mine !== generation) return;
+    // A poll started before a read-all must not restore the previous badge.
+    if (mine !== generation || request !== inboxRequest) return;
     set({ inboxUnread: unread, inboxNeedsAction: needsAction }, "inbox");
   } catch {
     // Keep the last known numbers; the poll and the next push try again.

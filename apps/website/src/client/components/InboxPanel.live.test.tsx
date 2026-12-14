@@ -8,7 +8,13 @@ import { api } from "../lib/api";
 import { resetNavCounts } from "../lib/counts";
 import { InboxPanel } from "./InboxPanel";
 
-vi.mock("../lib/api", () => ({ api: { listInbox: vi.fn() } }));
+vi.mock("../lib/api", () => ({
+  api: {
+    listInbox: vi.fn(),
+    getBoard: async () => ({ waiting: [] }),
+    getInboxCounts: async () => ({ unread: 0, needsAction: 0 }),
+  },
+}));
 
 const item: InboxItemDto = {
   id: "ibox:event:synthetic",

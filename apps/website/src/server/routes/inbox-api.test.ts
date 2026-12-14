@@ -542,6 +542,62 @@ describe("read state mutations", () => {
     });
     expect(foreignNotification?.readAt).toBeNull();
   });
+
+  it("reads all projects and Other through a one-row snapshot, including their durable Inbox copies", async () => {
+    const common = { title: "Release", body: "Ready", createdAt: new Date(BASE + 1000) };
+    const event = { ...common, serviceId: "svc_a", status: "accepted", deliveredCount: 1 };
+    const agent = { ...common, userId: "user_a", requesterTokenId: "tok_a", acceptedCount: 1 };
+    await db.insert(schema.event).values([
+      { ...event, id: "evt_first", projectId: "prj_app" },
+      { ...event, id: "evt_other" },
+    ]);
+    await db.insert(schema.agentNotification).values({
+      ...agent,
+      id: "anot_second",
+      projectId: "prj_empty",
+    });
+
+    const unread = async (limit: number) =>
+      (await (
+        await get(`/api/inbox/notifications?unread=1&limit=${limit}`)
+      ).json()) as InboxNotificationPageDto;
+    const before = await unread(1);
+    expect(before.items).toHaveLength(1);
+    expect(before.nextCursor).toBeTruthy();
+    const body = { readThrough: before.readThroughToken };
+    // Both sources receive new notifications at the same millisecond while the dialog is open.
+    await db.insert(schema.event).values({ ...event, id: "evt_late", projectId: "prj_empty" });
+    await db.insert(schema.agentNotification).values({ ...agent, id: "anot_late" });
+    // Materialize before writing so the test exercises the update triggers.
+    const counts = (await (await get("/api/inbox/counts")).json()) as { unread: number };
+    expect(counts.unread).toBeGreaterThanOrEqual(5);
+    const mark = async () => (await post("/api/inbox/notifications/read-all", body)).json();
+    expect(await mark()).toEqual({ ok: true, updated: counts.unread - 2 });
+    expect(await mark()).toEqual({ ok: true, updated: 0 });
+    expect((await unread(50)).items.map((row) => row.id).sort()).toEqual([
+      "event:evt_late",
+      "notification:anot_late",
+    ]);
+    const copies = await db.query.inboxItem.findMany({
+      where: (table, { eq }) => eq(table.userId, "user_a"),
+    });
+    expect(
+      copies
+        .filter((row) => row.readAt === null)
+        .map((row) => row.entityId)
+        .sort(),
+    ).toEqual(["anot_late", "evt_late"]);
+    expect(await (await get("/api/inbox/counts")).json()).toMatchObject({ unread: 2 });
+    authState.userId = "user_b";
+    try {
+      expect((await unread(50)).items.map((row) => row.id).sort()).toEqual([
+        "event:evt_foreign",
+        "notification:anot_foreign",
+      ]);
+    } finally {
+      authState.userId = "user_a";
+    }
+  });
 });
 
 describe("legacy activity feed bounding", () => {

@@ -35,11 +35,13 @@ vi.mock("./api", () => ({
 }));
 
 import {
+  changeUnreadCount,
   clearDirectoryForSignOut,
   evictAppFromDirectory,
   evictDirectoryPage,
   getDirectoryGeneration,
   getEffectiveAccountState,
+  invalidateCountsAfterBulkRead,
   patchDirectoryPage,
   publishDirectory,
   publishInboxCounts,
@@ -153,6 +155,43 @@ describe("app-directory user scoping", () => {
     // Refresh while signed out is a no-op.
     await expect(refreshDirectory()).resolves.toBeNull();
     expect(state.listApps).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a newer arrival and pending requests when a pre-bulk directory load finishes late", async () => {
+    setDirectoryUser("user_a");
+    state.listApps.mockResolvedValueOnce({ apps: [] });
+    state.listInboxProjects.mockResolvedValueOnce({ projects: [], totalUnread: 4 });
+    await refreshDirectory();
+
+    const late = Promise.withResolvers<{ apps: AppDto[] }>();
+    state.listApps.mockReturnValueOnce(late.promise);
+    state.listInboxProjects.mockResolvedValueOnce({ projects: [], totalUnread: 5 });
+    const beforeWrite = refreshDirectory();
+    await changeUnreadCount(1, Promise.resolve());
+    // The individual change has queued another directory read behind the old one.
+    state.listApps.mockResolvedValueOnce({ apps: [] });
+    state.listInboxProjects.mockResolvedValueOnce({ projects: [], totalUnread: 1 });
+    const nextLoad = refreshDirectory();
+    state.badgeCounts.length = 0;
+    invalidateCountsAfterBulkRead();
+    publishInboxCounts({ unread: 1, waiting: 2 });
+    late.resolve({ apps: [] });
+    expect(await beforeWrite).toMatchObject({ unread: 1, waiting: 2 });
+    expect(state.badgeCounts).toEqual([3]);
+    expect(await nextLoad).toMatchObject({ unread: 1 });
+  });
+
+  it("keeps the refreshed tab count even if the first directory load is still pending", async () => {
+    setDirectoryUser("user_a");
+    const late = Promise.withResolvers<{ apps: AppDto[] }>();
+    state.listApps.mockReturnValueOnce(late.promise);
+    state.listInboxProjects.mockResolvedValueOnce({ projects: [], totalUnread: 8 });
+    const initial = refreshDirectory();
+    invalidateCountsAfterBulkRead();
+    publishInboxCounts({ unread: 1, waiting: 2 });
+    late.resolve({ apps: [] });
+    expect(await initial).toMatchObject({ unread: 1, waiting: 2 });
+    expect(state.badgeCounts).toEqual([3]);
   });
 
   it("rejects stale publishInboxCounts from a previous user generation", async () => {

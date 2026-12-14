@@ -42,7 +42,7 @@ export function Inbox() {
 
   return (
     <main className={`${PAGE_COLUMN} flex-1 pt-10 pb-16`}>
-      <InboxPanel />
+      <InboxPanel key={session.user.id} />
       <LiveActivitiesSection />
     </main>
   );

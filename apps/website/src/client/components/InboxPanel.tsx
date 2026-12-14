@@ -10,8 +10,8 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router";
 import { ApiRequestError, api } from "../lib/api";
-import { offlineProps, subscribeToReconnect, useOffline } from "../lib/connection";
-import { refreshInboxCounts } from "../lib/counts";
+import { isOffline, offlineProps, subscribeToReconnect, useOffline } from "../lib/connection";
+import { refreshInboxCounts, useNavCounts } from "../lib/counts";
 import { subscribeToInboxUpdates } from "../lib/inboxUpdates";
 import { ActivityLogSection } from "./ActivityLog";
 import { useConfirm } from "./ConfirmDialog";
@@ -88,6 +88,8 @@ export function InboxPanel() {
   // Reading is local; marking read is a write, and it is the one control here
   // that cannot do anything useful without the server.
   const offline = useOffline();
+  const { inboxUnread } = useNavCounts();
+  const { confirm, dialog } = useConfirm();
 
   const load = useCallback(
     async (cursor?: string | null, initial = false) => {
@@ -118,11 +120,14 @@ export function InboxPanel() {
     [filter],
   );
 
+  const currentLoad = useRef<typeof load | null>(null);
   useEffect(() => {
+    currentLoad.current = load;
     setItems([]);
     setNextCursor(null);
     void load(undefined, true);
     return () => {
+      currentLoad.current = null;
       listRequest.current++;
     };
   }, [load]);
@@ -155,13 +160,20 @@ export function InboxPanel() {
   };
 
   const markAllRead = async () => {
+    if (markingRead || dialog || isOffline()) return;
+    const confirmed = await confirm({
+      title: "Mark the entire Inbox as read?",
+      message:
+        "This includes notifications, interactions and Live Activities across all projects and Other, even outside this filter. Pending requests will stay open.",
+      confirmLabel: "Mark all as read",
+    });
+    if (!confirmed || !currentLoad.current || isOffline()) return;
     setMarkingRead(true);
     try {
       await api.markAllInboxRead();
-      const readAt = new Date().toISOString();
-      setItems((current) => current.map((item) => ({ ...item, readAt: item.readAt ?? readAt })));
-      void load();
-      void refreshInboxCounts();
+      // The filter or the account can change while the write is in flight.
+      if (!currentLoad.current) return;
+      await Promise.all([currentLoad.current(), refreshInboxCounts()]);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not mark the inbox as read");
     } finally {
@@ -169,7 +181,7 @@ export function InboxPanel() {
     }
   };
 
-  const hasUnread = items.some((item) => !item.readAt);
+  const hasUnread = inboxUnread > 0 || items.some((item) => !item.readAt);
   const empty = filter ? EMPTY_COPY[filter] : null;
 
   return (
@@ -195,7 +207,7 @@ export function InboxPanel() {
             {hasUnread ? (
               <button
                 className={quietButton}
-                disabled={markingRead}
+                disabled={markingRead || !!dialog}
                 onClick={() => void markAllRead()}
                 type="button"
                 {...offlineProps(offline)}
@@ -292,6 +304,7 @@ export function InboxPanel() {
           ) : null}
         </>
       ) : null}
+      {dialog}
     </section>
   );
 }
