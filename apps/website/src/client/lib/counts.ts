@@ -71,6 +71,7 @@ let painted: number | undefined;
  */
 let generation = 0;
 let inboxRequest = 0;
+let readingInboxFor: number | undefined;
 let accepting = true;
 
 type Source = "board" | "inbox";
@@ -124,8 +125,12 @@ export function publishBoardWaiting(count: number): void {
 }
 
 /** Re-read the inbox badge. Call after anything that changes read state. */
-export async function refreshInboxCounts(): Promise<void> {
+export async function refreshInboxCounts(reason: "entry" | "refresh" = "refresh"): Promise<void> {
   const mine = generation;
+  // The shell may already be fetching this account's badge. Writes and push
+  // refreshes always start a newer request, even during the initial load.
+  if (reason === "entry" && readingInboxFor === mine) return;
+  readingInboxFor = mine;
   const request = ++inboxRequest;
   try {
     const { unread, needsAction } = await api.getInboxCounts();
@@ -134,6 +139,8 @@ export async function refreshInboxCounts(): Promise<void> {
     set({ inboxUnread: unread, inboxNeedsAction: needsAction }, "inbox");
   } catch {
     // Keep the last known numbers; the poll and the next push try again.
+  } finally {
+    if (request === inboxRequest) readingInboxFor = undefined;
   }
 }
 

@@ -180,6 +180,7 @@ describe("live inbox refresh", () => {
 
   it("shows no previous account count or action while the next account loads empty", async () => {
     await mount();
+    expect(api.getInboxCounts).toHaveBeenCalledOnce();
     expect(container.querySelector("[data-testid='badge']")?.textContent).toBe("3");
     expect(findButton("Mark all read")).not.toBeUndefined();
 
@@ -187,7 +188,7 @@ describe("live inbox refresh", () => {
     const countsB = deferred<{ unread: number; needsAction: number }>();
     vi.mocked(api.getInboxCounts)
       .mockReturnValueOnce(staleA.promise)
-      .mockReturnValue(countsB.promise);
+      .mockReturnValueOnce(countsB.promise);
     let staleRefresh!: Promise<void>;
     act(() => {
       staleRefresh = refreshInboxCounts();
@@ -196,6 +197,7 @@ describe("live inbox refresh", () => {
     const inboxB = deferred<InboxPageDto>();
     vi.mocked(api.listInbox).mockReturnValueOnce(inboxB.promise);
     await mount("usr_b");
+    expect(api.getInboxCounts).toHaveBeenCalledTimes(3);
     expect(container.querySelector("[data-testid='badge']")?.textContent).toBe("0");
     expect(findButton("Mark all read")).toBeUndefined();
 
