@@ -272,11 +272,10 @@ export default function InboxScreen() {
   useEffect(() => {
     if (!ready) return;
     load();
-    const quiet = load;
-    const timer = setInterval(quiet, POLL_MS);
-    const received = Notifications.addNotificationReceivedListener(quiet);
+    const timer = setInterval(load, POLL_MS);
+    const received = Notifications.addNotificationReceivedListener(load);
     const appState = AppState.addEventListener("change", (state) => {
-      if (state === "active") quiet();
+      if (state === "active") load();
       else if (state === "background") {
         restOrder();
         restNext.current = true;
@@ -336,13 +335,13 @@ export default function InboxScreen() {
     const unsubscribeFailures = onQueuedAnswerFailure((error) => {
       if (covered.current || AppState.currentState !== "active") return;
       alertFailure("Couldn’t Send Response", answerFailure(error));
-      void refresh().catch(() => {});
+      load();
     });
     return () => {
       unsubscribeActions();
       unsubscribeFailures();
     };
-  }, [refresh]);
+  }, [load]);
 
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), TICK_MS);
@@ -436,19 +435,19 @@ export default function InboxScreen() {
               );
             }
           }
-          void refresh().catch(() => {});
+          load();
         } catch (error) {
           if (generation !== getInboxCacheGeneration()) return;
           setNotSavedIds((prev) => new Set([...prev, item.id]));
           alertFailure("Couldn’t Send Response", answerFailure(error));
-          void refresh().catch(() => {});
+          load();
         } finally {
           sending.current.delete(item.id);
           setSendingIds(new Set(sending.current));
         }
       })();
     },
-    [arrivedJustNow, refresh],
+    [arrivedJustNow, load],
   );
 
   const reply = useCallback(
@@ -499,11 +498,11 @@ export default function InboxScreen() {
     saveUnreadOnly(userId, value);
     AccessibilityInfo.announceForAccessibility(value ? "Unread projects" : "All projects");
   };
-  const { visible, inboxZero } = inboxProjection(
-    projects,
-    unreadOnly,
-    waiting > 0 || requests.some(({ outcome }) => outcome?.kind === "queued"),
-  );
+  const { visible, inboxZero, retry } = inboxProjection(projects, unreadOnly, {
+    pending: summary?.pending.length ?? 0,
+    waiting: waiting > 0 || requests.some(({ outcome }) => outcome?.kind === "queued"),
+    failed: !!loadFailure,
+  });
   const empty =
     !unreadOnly && requests.length === 0 && active.length === 0 && projects.length === 0;
 
@@ -552,7 +551,7 @@ export default function InboxScreen() {
           )
         ) : (
           <>
-            {unreadOnly && (!inboxZero || loadFailure) ? (
+            {unreadOnly && !inboxZero ? (
               <FilterLine label="Unread" margin={0} onShowAll={() => chooseFilter(false)} />
             ) : null}
             {requests.length > 0 ? (
@@ -573,7 +572,7 @@ export default function InboxScreen() {
                 ))}
               </Section>
             ) : null}
-            {inboxZero && loadFailure ? (
+            {retry ? (
               <ErrorState
                 network={loadFailure === "network"}
                 title="Couldn’t Refresh Inbox"

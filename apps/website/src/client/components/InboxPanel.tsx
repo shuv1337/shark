@@ -94,6 +94,7 @@ export function InboxPanel({ userId, children }: { userId: string; children?: Re
   const [view, setView] = useState<InboxView>(() => initialView(preference));
   const unread = view === "unread";
   const [projects, setProjects] = useState<InboxProjectsDto | null>(null);
+  const [projectError, setProjectError] = useState<string | null>(null);
   const selectView = (next: InboxView) => {
     setView(next);
     try {
@@ -133,13 +134,21 @@ export function InboxPanel({ userId, children }: { userId: string; children?: Re
           unread && !cursor ? api.listInboxProjects() : null,
         ]);
         if (request !== listRequest.current) return;
-        if (summary.status === "fulfilled" && summary.value) setProjects(summary.value);
+        // Paging requests does not refresh projects. Only a new summary
+        // can clear its own failure or replace the last known project list.
+        if (summary.status === "rejected") {
+          setProjectError(
+            summary.reason instanceof Error ? summary.reason.message : "Could not load projects",
+          );
+        } else if (summary.value) {
+          setProjects(summary.value);
+          setProjectError(null);
+        }
         if (result.status === "rejected") throw result.reason;
         const page = result.value;
         setItems((current) => (cursor ? [...current, ...page.items] : page.items));
         setNextCursor(page.nextCursor);
         setUnresolvedCount(page.unresolvedCount);
-        if (summary.status === "rejected") throw summary.reason;
         setError(null);
       } catch (reason) {
         if (request !== listRequest.current) return;
@@ -166,6 +175,7 @@ export function InboxPanel({ userId, children }: { userId: string; children?: Re
     currentLoad.current = load;
     setItems([]);
     setProjects(null);
+    setProjectError(null);
     setUnresolvedCount(0);
     setError(null);
     setNextCursor(null);
@@ -226,6 +236,7 @@ export function InboxPanel({ userId, children }: { userId: string; children?: Re
     !loading &&
     !refreshing &&
     !error &&
+    !projectError &&
     !offline &&
     projects?.totalUnread === 0 &&
     !unresolvedCount &&
@@ -375,6 +386,14 @@ export function InboxPanel({ userId, children }: { userId: string; children?: Re
             >
               {loadingMore ? "Loading…" : "Load older"}
             </button>
+          ) : null}
+          {unread && projectError && !offline ? (
+            <p
+              role="alert"
+              className="mt-4 rounded-xl border border-danger-line bg-danger-soft px-4 py-3 text-sm text-danger"
+            >
+              {projectError}
+            </p>
           ) : null}
           {unread && visibleProjects.length > 0 ? (
             <UnreadProjects

@@ -22,6 +22,8 @@ function project(projectId: string | null, unreadCount: number) {
   };
 }
 
+const caughtUp = { pending: 0, waiting: false, failed: false };
+
 describe("Inbox Unread filter", () => {
   beforeEach(() => {
     store.clear();
@@ -29,10 +31,10 @@ describe("Inbox Unread filter", () => {
 
   it("keeps older unread notifications and Other without changing the full summary", () => {
     const projects = [project("first", 0), project(null, 1), project("last", 2)];
-    const filtered = inboxProjection(projects, true, false);
+    const filtered = inboxProjection(projects, true, caughtUp);
     expect(filtered.visible.map((p) => p.name)).toEqual(["Other", "last"]);
     expect(filtered.inboxZero).toBe(false);
-    expect(inboxProjection(projects, false, false).visible.map((p) => p.name)).toEqual([
+    expect(inboxProjection(projects, false, caughtUp).visible.map((p) => p.name)).toEqual([
       "first",
       "Other",
       "last",
@@ -41,10 +43,20 @@ describe("Inbox Unread filter", () => {
 
   it("requires both an empty unread list and no outstanding requests", () => {
     const read = [project("first", 0), project(null, 0)];
-    expect(inboxProjection(read, true, true).inboxZero).toBe(false);
-    expect(inboxProjection(read, true, false).inboxZero).toBe(true);
-    expect(inboxProjection([], true, false).inboxZero).toBe(true);
-    expect(inboxProjection([], false, false).inboxZero).toBe(false);
+    expect(inboxProjection(read, true, { ...caughtUp, waiting: true }).inboxZero).toBe(false);
+    expect(inboxProjection(read, true, caughtUp).inboxZero).toBe(true);
+    expect(inboxProjection([], true, caughtUp).inboxZero).toBe(true);
+    expect(inboxProjection([], false, caughtUp).inboxZero).toBe(false);
+  });
+
+  it("waits for server confirmation after the last answer and offers retry on failure", () => {
+    const answered = { pending: 1, waiting: false, failed: false };
+    expect(inboxProjection([], true, answered).inboxZero).toBe(false);
+    expect(inboxProjection([], true, { ...answered, failed: true })).toMatchObject({
+      inboxZero: false,
+      retry: true,
+    });
+    expect(inboxProjection([], true, caughtUp)).toMatchObject({ inboxZero: true, retry: false });
   });
 
   it("restores only the current account and remembers Show All", () => {

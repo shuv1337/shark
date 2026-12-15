@@ -379,6 +379,33 @@ describe("live inbox refresh", () => {
     expect(button("All").getAttribute("aria-pressed")).toBe("true");
   });
 
+  it("keeps the summary failure during pending pagination until a successful refresh", async () => {
+    await mount();
+    vi.mocked(api.listInboxProjects).mockRejectedValueOnce(new Error("Projects unavailable"));
+    vi.mocked(api.listInbox)
+      .mockResolvedValueOnce({
+        items: [{ ...item, needsAction: true }],
+        nextCursor: "older",
+        unresolvedCount: 2,
+      })
+      .mockResolvedValueOnce({
+        items: [{ ...item, id: "other", title: "Second request", needsAction: true }],
+        nextCursor: null,
+        unresolvedCount: 2,
+      });
+    await click("Unread");
+    await click("Load older");
+    expect(container.textContent).toContain("Second request");
+    expect(container.textContent).toContain("Projects unavailable");
+    vi.mocked(api.listInboxProjects).mockResolvedValue({
+      projects: [project("Recovered", 1)],
+      totalUnread: 1,
+    });
+    await click("Refresh");
+    expect(container.textContent).not.toContain("Projects unavailable");
+    expect(container.textContent).toContain("Recovered");
+  });
+
   it("keeps pending items if summaries fail and never reports zero after a failed request", async () => {
     await mount();
     vi.mocked(api.listInboxProjects).mockRejectedValueOnce(new Error("Projects unavailable"));

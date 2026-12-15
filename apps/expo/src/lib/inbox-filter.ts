@@ -26,8 +26,15 @@ export function saveUnreadOnly(userId: string | null, unread: boolean): void {
 export function inboxProjection(
   projects: InboxProjectSummaryDto[],
   unreadOnly: boolean,
-  hasPending: boolean,
+  requests: { pending: number; waiting: boolean; failed: boolean },
 ) {
   const visible = unreadOnly ? projects.filter((project) => project.unreadCount > 0) : projects;
-  return { visible, inboxZero: unreadOnly && !hasPending && visible.length === 0 };
+  // An answer settles its row immediately. Only a new server snapshot
+  // can confirm that the last pending request actually left the Inbox.
+  const empty = unreadOnly && !requests.waiting && visible.length === 0;
+  return {
+    visible,
+    inboxZero: empty && !requests.failed && requests.pending === 0,
+    retry: empty && requests.failed,
+  };
 }
