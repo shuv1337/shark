@@ -207,7 +207,16 @@ describe("inbox pages", () => {
     expect(heading?.textContent).toBe(older.title);
     expect(api.markInboxItemRead).toHaveBeenCalledWith(older.id);
     expect(next()?.disabled).toBe(true);
-    await click(previous());
+    const swipeRight = async (startX: number) => {
+      const touch = { bubbles: true, pointerType: "touch", pointerId: 1, isPrimary: true };
+      await act(async () => {
+        heading?.dispatchEvent(new PointerEvent("pointerdown", { ...touch, clientX: startX }));
+        heading?.dispatchEvent(new PointerEvent("pointerup", { ...touch, clientX: startX + 90 }));
+      });
+    };
+    await swipeRight(12);
+    expect(api.getInboxItem).toHaveBeenLastCalledWith(older.id);
+    await swipeRight(150);
     expect(api.getInboxItem).toHaveBeenLastCalledWith(item.id);
     await click(next());
     await click(back());
