@@ -4,11 +4,11 @@ import {
   type InboxNotificationSummaryDto,
   type InboxProjectSummaryDto,
 } from "@hark/contracts";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { api } from "../lib/api";
 import { offlineProps, useOffline } from "../lib/connection";
 import { ErrorText } from "./DashboardKit";
-import { IconChevronDown } from "./icons";
+import { IconChevronDown, IconExternalLink } from "./icons";
 import { focusRing, quietButton, rowButton } from "./ui";
 
 // Project notification IDs and durable Inbox IDs are different. In particular,
@@ -17,7 +17,8 @@ function Notification({ item, onRead }: { item: InboxNotificationSummaryDto; onR
   const offline = useOffline();
   const [body, setBody] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const detailId = useId();
 
   const toggle = async () => {
     if (body !== null) {
@@ -25,12 +26,12 @@ function Notification({ item, onRead }: { item: InboxNotificationSummaryDto; onR
       return;
     }
     setBusy(true);
-    setError(false);
+    setError(null);
     try {
       const { notification } = await api.getInboxNotification(item.id);
       setBody(notification.body);
     } catch {
-      setError(true);
+      setError("Couldn’t load this notification. Try again.");
     } finally {
       setBusy(false);
     }
@@ -38,24 +39,26 @@ function Notification({ item, onRead }: { item: InboxNotificationSummaryDto; onR
 
   const markRead = async () => {
     setBusy(true);
-    setError(false);
+    setError(null);
     try {
       await api.markNotificationRead(item.id);
       onRead();
     } catch {
-      setError(true);
+      setError("Couldn’t mark this notification as read. Try again.");
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <li className="py-3">
+    <li className="py-3" aria-busy={busy}>
       <div className="flex items-center gap-3">
         <button
           type="button"
+          aria-controls={body !== null ? detailId : undefined}
           aria-expanded={body !== null}
           disabled={busy}
+          {...offlineProps(offline && body === null)}
           className={`min-w-0 flex-1 rounded-lg text-left ${focusRing}`}
           onClick={() => void toggle()}
         >
@@ -67,6 +70,7 @@ function Notification({ item, onRead }: { item: InboxNotificationSummaryDto; onR
         </button>
         <button
           type="button"
+          aria-label={`Mark ${item.title} as read`}
           className={rowButton}
           disabled={busy}
           {...offlineProps(offline)}
@@ -76,11 +80,16 @@ function Notification({ item, onRead }: { item: InboxNotificationSummaryDto; onR
         </button>
       </div>
       {body !== null ? (
-        <p className="mt-2 whitespace-pre-wrap break-words text-sm text-ink">{body}</p>
+        <div id={detailId}>
+          <p className="mt-2 whitespace-pre-wrap break-words text-sm text-ink">{body}</p>
+          {item.url && /^https?:\/\//i.test(item.url) ? (
+            <a className={`${quietButton} mt-2`} href={item.url} rel="noreferrer" target="_blank">
+              Open link <IconExternalLink className="size-4" />
+            </a>
+          ) : null}
+        </div>
       ) : null}
-      <ErrorText>
-        {error && !offline ? "Couldn’t update this notification. Try again." : null}
-      </ErrorText>
+      <ErrorText>{offline ? null : error}</ErrorText>
     </li>
   );
 }
@@ -93,50 +102,69 @@ function UnreadProject({
   onRead: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const offline = useOffline();
+  const listId = useId();
+  const projectId = project.projectId ?? INBOX_UNFILED_PROJECT;
   const [page, setPage] = useState<InboxNotificationPageDto | null>(null);
-  const [older, setOlder] = useState<{ project: InboxProjectSummaryDto; cursor: string } | null>(
-    null,
-  );
-  const cursor = older?.project === project ? older.cursor : null;
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState(false);
+  const [retry, setRetry] = useState<"older" | "refresh" | null>(null);
+  const request = useRef(0);
+  const depth = useRef(1);
 
-  // A new summary after a push or a read invalidates the expanded page too.
-  // Fetch only expanded projects, never one request per project on entry.
+  // A changed summary invalidates cursors. Rebuild the visible range from
+  // the top, replacing it only once the previously opened pages are ready.
+  const load = useCallback(
+    async (prior: InboxNotificationPageDto | null) => {
+      const mine = ++request.current;
+      setLoading(true);
+      setRetry(null);
+      try {
+        let next = await api.listUnreadNotifications(projectId, prior?.nextCursor ?? null);
+        if (mine !== request.current) return;
+        let pages = 1;
+        if (prior) {
+          next = { ...next, items: [...prior.items, ...next.items] };
+          pages = depth.current + 1;
+        } else {
+          while (pages < depth.current && next.nextCursor) {
+            const older = await api.listUnreadNotifications(projectId, next.nextCursor);
+            if (mine !== request.current) return;
+            next = { ...older, items: [...next.items, ...older.items] };
+            pages++;
+          }
+        }
+        depth.current = pages;
+        setPage(next);
+      } catch {
+        if (mine === request.current) setRetry(prior ? "older" : "refresh");
+      } finally {
+        if (mine === request.current) setLoading(false);
+      }
+    },
+    [projectId],
+  );
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: revalidate when the unread count or newest arrival changes, not on unrelated pushes
   useEffect(() => {
     if (!expanded) return;
-    let current = true;
-    setLoading(true);
-    setError(false);
-    void api
-      .listUnreadNotifications(project.projectId ?? INBOX_UNFILED_PROJECT, cursor)
-      .then((next) => {
-        if (!current) return;
-        setPage((prior) =>
-          cursor && prior ? { ...next, items: [...prior.items, ...next.items] } : next,
-        );
-      })
-      .catch(() => {
-        if (current) setError(true);
-      })
-      .finally(() => {
-        if (current) setLoading(false);
-      });
+    void load(null);
     return () => {
-      current = false;
+      request.current++;
     };
-  }, [expanded, project, cursor]);
+  }, [expanded, load, project.unreadCount, project.latestAt]);
 
   return (
     <li>
       <button
         type="button"
         aria-expanded={expanded}
+        aria-controls={expanded ? listId : undefined}
+        {...offlineProps(offline && !expanded)}
         className={`flex w-full items-center gap-3 rounded-lg py-4 text-left hover:bg-accent-wash ${focusRing}`}
         onClick={() => {
           setExpanded(!expanded);
           setPage(null);
-          setOlder(null);
+          depth.current = 1;
         }}
       >
         <span className="min-w-0 flex-1 truncate text-sm font-semibold text-ink">
@@ -148,7 +176,7 @@ function UnreadProject({
         <IconChevronDown className={`size-4 text-ink-subtle ${expanded ? "" : "-rotate-90"}`} />
       </button>
       {expanded ? (
-        <div className="mb-3 border-l-2 border-line pl-4">
+        <div id={listId} className="mb-3 border-l-2 border-line pl-4">
           {page ? (
             <ul className="divide-y divide-line">
               {page.items.map((item) => (
@@ -156,19 +184,35 @@ function UnreadProject({
               ))}
             </ul>
           ) : null}
-          {loading ? <p className="py-3 text-sm text-ink-subtle">Loading…</p> : null}
-          {error ? <ErrorText>Couldn’t load notifications. Refresh to try again.</ErrorText> : null}
-          {page?.items.length === 0 && !loading ? (
+          {loading ? (
+            <p role="status" className="py-3 text-sm text-ink-subtle">
+              Loading…
+            </p>
+          ) : null}
+          {retry && !offline ? (
+            <>
+              <ErrorText>Couldn’t load notifications.</ErrorText>
+              <button
+                type="button"
+                className={quietButton}
+                onClick={() => void load(retry === "older" ? page : null)}
+              >
+                Try again
+              </button>
+            </>
+          ) : null}
+          {page?.items.length === 0 && !loading && !retry ? (
             <p className="text-sm text-ink-subtle">
               No unread notifications left in this project. Refresh to update the list.
             </p>
           ) : null}
-          {page?.nextCursor && !error ? (
+          {page?.nextCursor && !retry ? (
             <button
               type="button"
               className={quietButton}
               disabled={loading}
-              onClick={() => page.nextCursor && setOlder({ project, cursor: page.nextCursor })}
+              {...offlineProps(offline)}
+              onClick={() => void load(page)}
             >
               Load older notifications
             </button>

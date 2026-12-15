@@ -554,7 +554,7 @@ export default function InboxScreen() {
             {unreadOnly && !inboxZero ? (
               <FilterLine label="Unread" margin={0} onShowAll={() => chooseFilter(false)} />
             ) : null}
-            {requests.length > 0 ? (
+            {requests.length > 0 && !inboxZero ? (
               <Section detail={needsYouDetail} prominent title="Needs You">
                 {requests.map(({ item, outcome }) => (
                   <RequestRow
@@ -572,11 +572,13 @@ export default function InboxScreen() {
                 ))}
               </Section>
             ) : null}
-            {retry ? (
+            {retry && refreshing ? (
+              <LoadingState />
+            ) : retry ? (
               <ErrorState
                 network={loadFailure === "network"}
                 title="Couldn’t Refresh Inbox"
-                onRetry={load}
+                onRetry={onRefresh}
               />
             ) : inboxZero ? (
               <EmptyState

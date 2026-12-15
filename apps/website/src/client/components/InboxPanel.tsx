@@ -94,6 +94,7 @@ export function InboxPanel({ userId, children }: { userId: string; children?: Re
   const [view, setView] = useState<InboxView>(() => initialView(preference));
   const unread = view === "unread";
   const [projects, setProjects] = useState<InboxProjectsDto | null>(null);
+  const [confirmedEmpty, setConfirmedEmpty] = useState(false);
   const [projectError, setProjectError] = useState<string | null>(null);
   const selectView = (next: InboxView) => {
     setView(next);
@@ -134,6 +135,21 @@ export function InboxPanel({ userId, children }: { userId: string; children?: Re
           unread && !cursor ? api.listInboxProjects() : null,
         ]);
         if (request !== listRequest.current) return;
+        // Only a complete snapshot can establish zero. Keep a verified
+        // snapshot mounted while refreshing or showing last-loaded data offline.
+        if (unread && !cursor) {
+          if (result.status === "fulfilled" && summary.status === "fulfilled") {
+            const page = result.value;
+            setConfirmedEmpty(
+              summary.value?.totalUnread === 0 &&
+                !page.unresolvedCount &&
+                !page.items.length &&
+                !page.nextCursor,
+            );
+          } else if (!isOffline()) {
+            setConfirmedEmpty(false);
+          }
+        }
         // Paging requests does not refresh projects. Only a new summary
         // can clear its own failure or replace the last known project list.
         if (summary.status === "rejected") {
@@ -175,6 +191,7 @@ export function InboxPanel({ userId, children }: { userId: string; children?: Re
     currentLoad.current = load;
     setItems([]);
     setProjects(null);
+    setConfirmedEmpty(false);
     setProjectError(null);
     setUnresolvedCount(0);
     setError(null);
@@ -188,18 +205,15 @@ export function InboxPanel({ userId, children }: { userId: string; children?: Re
 
   useEffect(() => subscribeToInboxUpdates(() => void load()), [load]);
 
-  /*
-   * Back online: drop the error this page stopped showing while the shell's
-   * banner was up, and read again. Without this the error would simply
-   * reappear as the banner left, over data that is about to be replaced.
-   */
+  // subscribeToInboxUpdates already reloads on reconnect. Clear the errors
+  // hidden by the offline banner while that request is in flight.
   useEffect(
     () =>
       subscribeToReconnect(() => {
         setError(null);
-        void load();
+        setProjectError(null);
       }),
-    [load],
+    [],
   );
 
   const loadMore = async () => {
@@ -231,17 +245,8 @@ export function InboxPanel({ userId, children }: { userId: string; children?: Re
   const visibleProjects = projects?.projects.filter((project) => project.unreadCount > 0) ?? [];
   const hasUnread =
     inboxUnread > 0 || items.some((item) => !item.readAt) || visibleProjects.length > 0;
-  const inboxZero =
-    unread &&
-    !loading &&
-    !refreshing &&
-    !error &&
-    !projectError &&
-    !offline &&
-    projects?.totalUnread === 0 &&
-    !unresolvedCount &&
-    !items.length &&
-    !nextCursor;
+  const noUnreadRows = unread && !items.length && !unresolvedCount && !visibleProjects.length;
+  const inboxZero = noUnreadRows && confirmedEmpty;
   const empty = filter ? EMPTY_COPY[filter] : null;
 
   return (
@@ -339,6 +344,11 @@ export function InboxPanel({ userId, children }: { userId: string; children?: Re
               rowClassName="h-20"
               rows={4}
             />
+          ) : null}
+          {noUnreadRows && offline && !loading && !confirmedEmpty ? (
+            <p className="mt-6 text-sm text-ink-muted">
+              Reconnect to check unread projects and pending requests.
+            </p>
           ) : null}
           {inboxZero ? (
             <div className="mx-auto flex max-w-sm flex-col items-center px-6 py-14 text-center">

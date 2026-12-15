@@ -359,6 +359,105 @@ describe("live inbox refresh", () => {
     expect(container.textContent).toContain("Nothing yet");
   });
 
+  it("keeps a verified zero mounted through push refresh and loss of connectivity", async () => {
+    vi.mocked(api.listInbox).mockResolvedValue(page([]));
+    await mount();
+    await click("Unread");
+    const zero = container.querySelector('[role="status"]');
+    expect(zero?.textContent).toContain("Inbox Zero");
+    const pending = deferred<InboxPageDto>();
+    vi.mocked(api.listInbox).mockReturnValueOnce(pending.promise);
+    await push();
+    expect(zero?.isConnected).toBe(true);
+    vi.stubGlobal("navigator", { serviceWorker: worker, onLine: false });
+    await act(async () => {
+      window.dispatchEvent(new Event("offline"));
+      pending.reject(new Error("Offline"));
+    });
+    expect(zero?.isConnected).toBe(true);
+    expect(button("Show all").disabled).toBe(false);
+    vi.stubGlobal("navigator", { serviceWorker: worker, onLine: true });
+    vi.mocked(api.listInboxProjects).mockResolvedValue({
+      projects: [project("New arrival", 1)],
+      totalUnread: 1,
+    });
+    await act(async () => {
+      window.dispatchEvent(new Event("online"));
+    });
+    expect(container.textContent).toContain("New arrival");
+    expect(zero?.isConnected).toBe(false);
+  });
+
+  it("retries the same older page, keeps it on refresh and restores its depth after a read", async () => {
+    vi.mocked(api.listInbox).mockResolvedValue(page([]));
+    const summary = (count: number) => ({ projects: [project(null, count)], totalUnread: count });
+    vi.mocked(api.listInboxProjects).mockImplementation(async () => summary(3));
+    const newer = { items: [notification], nextCursor: "next", readThroughToken: "cut" };
+    const older = {
+      items: [{ ...notification, id: "event:older", title: "Older" }],
+      nextCursor: null,
+      readThroughToken: "cut",
+    };
+    vi.mocked(api.listUnreadNotifications)
+      .mockResolvedValueOnce(newer)
+      .mockRejectedValueOnce(new Error("Failed"))
+      .mockResolvedValueOnce(older);
+    await mount();
+    await click("Unread");
+    await click("Other3 unread");
+    await click("Load older notifications");
+    expect(container.textContent).toContain("Couldn’t load notifications");
+    await click("Try again");
+    expect(api.listUnreadNotifications).toHaveBeenLastCalledWith("unfiled", "next");
+    expect(container.textContent).toContain("Older");
+    await push();
+    expect(api.listUnreadNotifications).toHaveBeenCalledTimes(3);
+    expect(container.textContent).toContain("Older");
+    vi.mocked(api.listInboxProjects).mockResolvedValue(summary(2));
+    vi.mocked(api.listUnreadNotifications)
+      .mockResolvedValueOnce({
+        ...newer,
+        items: [{ ...notification, id: "event:another", title: "Another" }],
+      })
+      .mockResolvedValueOnce(older);
+    vi.mocked(api.markNotificationRead).mockResolvedValue({ ok: true });
+    await click("Mark read");
+    expect(container.textContent).toContain("Another");
+    expect(container.textContent).toContain("Older");
+    expect(container.textContent).not.toContain("Notice");
+  });
+
+  it("distinguishes failed previews from writes and exposes the notification link", async () => {
+    vi.mocked(api.listInbox).mockResolvedValue(page([]));
+    vi.mocked(api.listInboxProjects).mockResolvedValue({
+      projects: [project(null, 1)],
+      totalUnread: 1,
+    });
+    const linked = { ...notification, url: "https://example.test/notice" };
+    vi.mocked(api.listUnreadNotifications).mockResolvedValue({
+      items: [linked],
+      nextCursor: null,
+      readThroughToken: "cut",
+    });
+    vi.mocked(api.getInboxNotification)
+      .mockRejectedValueOnce(new Error("Failed"))
+      .mockResolvedValueOnce({
+        notification: { ...linked, body: "Text", summary: null, status: "accepted" },
+      });
+    await mount();
+    await click("Unread");
+    await click("Other1 unread");
+    await click("NoticeAgentPreview");
+    expect(container.textContent).toContain("Couldn’t load this notification");
+    await click("NoticeAgentPreview");
+    expect(container.querySelector('a[target="_blank"]')?.getAttribute("href")).toBe(linked.url);
+    expect(api.markNotificationRead).not.toHaveBeenCalled();
+    vi.mocked(api.markNotificationRead).mockRejectedValueOnce(new Error("Failed"));
+    await click("Mark read");
+    expect(container.textContent).toContain("Couldn’t mark this notification as read");
+    expect(container.textContent).toContain("Text");
+  });
+
   it("remembers Unread per user, ignores a late summary, and persists Show all", async () => {
     const pending = deferred<InboxProjectsDto>();
     vi.mocked(api.listInboxProjects).mockReturnValueOnce(pending.promise);
