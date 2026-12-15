@@ -23,6 +23,28 @@ both the draft and the PR.
 
 ## Source baseline
 
+- 2026-12-14, 7:55 PM PST — #202 at
+  `6e6d9f4c2628b56b57c9eb213a4dd46d78fcd5f5`, previous
+  `c372ef5efbe881d94e0ff28da0c6b1189739ef03`
+  - [Publisher run 49458113374](https://github.com/shuv1337/shark/actions/runs/49458113374)
+    passed verification and attested the image with digest
+    `sha256:1e68bf35c2e47780968eb1de53705241f67b42cdd44f8dfcd525e5cc53ea8197`.
+  - All four installed helpers matched the reviewed source. Before promotion, the helper
+    verified the SQLite checkpoint and a byte-for-byte restore of encrypted Restic snapshot
+    `23f646dd3f98`. No migrations or rollback were needed. The previous image is retained.
+    The Compose file hash stayed unchanged.
+  - The running image ID and OCI revision matched the release record. Loopback and public
+    `/api/health` returned HTTP 200 with `{"ok":true}`. The container was healthy with zero
+    restarts, startup errors or 5xx responses. Anonymous requests to `/`, `/inbox`,
+    `/api/inbox/projects`, `/api/inbox/counts`, `/board`, `/settings` and `/mcp` returned 401.
+    `/api/nope`, `/foo/bar.json`, `/robots.txt` and `/sitemap.xml` returned 404.
+  - Build 7 passed device acceptance. Authenticated dashboard, live notification and
+    physical device tests were outside this release verification.
+  - Xcode 27.2 (27B52) archived iOS 1.0.0 (8) from the same SHA. The universal
+    iPhone/iPad app, Watch companion, widgets and notification service passed strict
+    signature, entitlement, profile and version checks. Apple validation and upload passed.
+    At 8:33 PM PST, App Store Connect reported `VALID` and `IN_BETA_TESTING` for build 8.
+    The build was listed in the internal Shuv Testers group. Device acceptance is pending.
 - 2026-12-14, 4:39 PM PST — #198 and #200 at
   `c372ef5efbe881d94e0ff28da0c6b1189739ef03`, previous
   `e55c8ef2cf2c6ba89deb461020de3efea792d8bb`
