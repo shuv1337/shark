@@ -103,6 +103,7 @@ export function InboxPanel({
   const [view, setView] = useState<InboxView>(() => initialView(preference));
   const unread = view === "unread";
   const [readingProject, setReadingProject] = useState(false);
+  const [bulkReadRevision, setBulkReadRevision] = useState(0);
   const [projects, setProjects] = useState<InboxProjectsDto | null>(null);
   const [confirmedEmpty, setConfirmedEmpty] = useState(false);
   const [projectError, setProjectError] = useState<string | null>(null);
@@ -258,6 +259,7 @@ export function InboxPanel({
     setMarkingRead(true);
     try {
       await api.markAllInboxRead();
+      setBulkReadRevision((revision) => revision + 1);
       // The shared badge outlives this panel. Reload only the currently mounted list.
       await Promise.all([
         activeRef.current ? currentLoad.current?.() : undefined,
@@ -437,6 +439,7 @@ export function InboxPanel({
           {unread ? (
             <UnreadProjects
               projects={visibleProjects}
+              bulkReadRevision={bulkReadRevision}
               onReadingChange={setReadingProject}
               onRead={() => {
                 void currentLoad.current?.();

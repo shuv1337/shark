@@ -1,5 +1,6 @@
 import {
   INBOX_UNFILED_PROJECT,
+  type InboxNotificationDetailDto,
   type InboxNotificationPageDto,
   type InboxNotificationSummaryDto,
   type InboxProjectSummaryDto,
@@ -26,7 +27,9 @@ function Notification({
   onClose?: () => void;
 }) {
   const offline = useOffline();
-  const [body, setBody] = useState<string | null>(null);
+  const [detail, setDetail] = useState<InboxNotificationDetailDto | null>(null);
+  const body = detail?.body ?? null;
+  const read = Boolean(detail?.readAt || item.readAt);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const detailId = useId();
@@ -36,7 +39,7 @@ function Notification({
     setError(null);
     try {
       const { notification } = await api.getInboxNotification(item.id);
-      setBody(notification.body);
+      setDetail(notification);
     } catch {
       setError("Couldn’t load this notification. Try again.");
     } finally {
@@ -88,13 +91,13 @@ function Notification({
         </button>
         <button
           type="button"
-          aria-label={item.readAt ? `${item.title} is read` : `Mark ${item.title} as read`}
+          aria-label={read ? `${item.title} is read` : `Mark ${item.title} as read`}
           className={rowButton}
-          disabled={busy || Boolean(item.readAt)}
+          disabled={busy || read}
           {...offlineProps(offline)}
           onClick={() => void markRead()}
         >
-          {item.readAt ? "Read" : "Mark read"}
+          {read ? "Read" : "Mark read"}
         </button>
       </div>
       {body !== null ? (
@@ -250,10 +253,12 @@ function UnreadProject({
 
 export function UnreadProjects({
   projects,
+  bulkReadRevision,
   onRead,
   onReadingChange,
 }: {
   projects: InboxProjectSummaryDto[];
+  bulkReadRevision: number;
   onRead: () => void;
   onReadingChange: (reading: boolean) => void;
 }) {
@@ -284,7 +289,8 @@ export function UnreadProjects({
         >
           <ul>
             <Notification
-              key={reading.id}
+              // Reload the current detail after a bulk receipt without replacing the snapshot.
+              key={`${reading.id}:${bulkReadRevision}`}
               item={reading}
               onClose={close}
               onRead={() => {
