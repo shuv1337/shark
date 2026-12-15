@@ -23,6 +23,32 @@ both the draft and the PR.
 
 ## Source baseline
 
+- 2026-12-15, 1:39 AM PST — #204 at
+  `4cbc3fb41a639d9faeb2c5e46990ff29e0fa9608`, previous
+  `6e6d9f4c2628b56b57c9eb213a4dd46d78fcd5f5`
+  - [Publisher run 49509019524](https://github.com/shuv1337/shark/actions/runs/49509019524)
+    passed verification and attested the image with digest
+    `sha256:98df2972a15e3fe5e6caad3f22834222d6c95cc448bf70f08b610a98cdcfc0b5`.
+  - All four installed helpers matched the reviewed source. Before promotion, the helper
+    verified the SQLite checkpoint and a byte-for-byte restore of encrypted Restic snapshot
+    `04332b63518e`. No migrations or rollback were needed. The previous image was retained.
+    The Compose file hash stayed unchanged.
+  - The running image ID and OCI revision matched the release record. Loopback and public
+    `/api/health` returned HTTP 200 with `{"ok":true}`. The container was healthy with zero
+    restarts, startup errors or 5xx responses in 54 HTTP requests over the first ten minutes.
+    Anonymous requests to `/`, `/inbox`,
+    a notification detail URL, `/api/inbox/projects`, `/api/inbox/counts`, `/board`,
+    `/settings` and `/mcp` returned 401. `/api/nope`, `/foo/bar.json`, `/robots.txt`
+    and `/sitemap.xml` returned 404.
+  - Build 8 passed device acceptance before this release. Authenticated dashboard, live
+    notification and physical device checks were outside this release verification.
+  - NoMac built the unsigned iOS 1.0.0 (9) archive with Xcode 27.2 (27B52) from the same
+    SHA. shuvbot verified the transferred archive checksum, exported and signed the universal
+    iPhone/iPad app, Watch companion, widgets and notification service, then verified all
+    four bundles' strict signatures, entitlements, App Store profiles and build numbers.
+    Apple validation passed and upload succeeded at 1:47 AM PST.
+    At 2:03 AM PST, App Store Connect reported `VALID` and `IN_BETA_TESTING` for build 9,
+    and the build was listed in the internal Shuv Testers group. Device acceptance is pending.
 - 2026-12-14, 7:55 PM PST — #202 at
   `6e6d9f4c2628b56b57c9eb213a4dd46d78fcd5f5`, previous
   `c372ef5efbe881d94e0ff28da0c6b1189739ef03`
