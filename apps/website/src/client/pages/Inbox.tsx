@@ -1,5 +1,5 @@
-import { useEffect } from "react";
-import { useLocation, useNavigate, useParams } from "react-router";
+import { useEffect, useRef } from "react";
+import { useNavigate, useParams } from "react-router";
 import { SkeletonList } from "../components/DashboardKit";
 import { InboxDetailView, InboxPanel } from "../components/InboxPanel";
 import { LiveActivitiesSection } from "../components/LiveActivities";
@@ -18,7 +18,11 @@ export function Inbox() {
   const { id } = useParams();
   const { data: session, isPending } = useSession();
   const navigate = useNavigate();
-  const { state } = useLocation();
+  const listUser = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!id) listUser.current = session?.user.id ?? null;
+  }, [id, session?.user.id]);
 
   useEffect(() => {
     // navigate() can return a promise; the router owns navigation errors.
@@ -35,7 +39,7 @@ export function Inbox() {
 
   return (
     <main className={`${PAGE_COLUMN} flex-1 ${id ? "pt-6 pb-16" : "pt-10 pb-16"}`}>
-      {!id || state?.navigationIds ? (
+      {!id || listUser.current === session.user.id ? (
         <div hidden={Boolean(id)}>
           <InboxPanel active={!id} key={session.user.id} userId={session.user.id}>
             <LiveActivitiesSection />

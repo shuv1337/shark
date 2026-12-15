@@ -86,10 +86,10 @@ describe("inbox pages", () => {
   /** What the server would answer right now, as actions change it. */
   let unread = 3;
 
-  const mount = async (path: string) => {
+  const mount = async (path: string, state?: unknown) => {
     await act(async () =>
       root.render(
-        <MemoryRouter initialEntries={[path]}>
+        <MemoryRouter initialEntries={[{ pathname: path, state }]}>
           <Routes>
             <Route element={<Inbox />} path="/inbox" />
             <Route element={<Inbox />} path="/inbox/:id" />
@@ -241,6 +241,23 @@ describe("inbox pages", () => {
     // Nothing to pop: a push deep link is the first entry in the history.
     await click(back());
     expect(row()).not.toBeNull();
+  });
+
+  it("does not mount a background Inbox on a detail reload with saved navigation", async () => {
+    await mount(`/inbox/${encodeURIComponent(item.id)}`, {
+      navigationIds: [item.id, "ibox:older"],
+    });
+    expect(api.listInbox).not.toHaveBeenCalled();
+    expect(api.listLiveActivities).not.toHaveBeenCalled();
+    expect(container.querySelector('[aria-label="Next notification"]')).not.toBeNull();
+    await click(back());
+    expect(api.listInbox).toHaveBeenCalledOnce();
+  });
+
+  it("ignores a malformed saved navigation snapshot", async () => {
+    await mount(`/inbox/${encodeURIComponent(item.id)}`, { navigationIds: { id: item.id } });
+    expect(container.textContent).toContain("Production approval");
+    expect(container.querySelector('[aria-label="Notification navigation"]')).toBeNull();
   });
 
   it("names the problem when an item cannot be loaded", async () => {

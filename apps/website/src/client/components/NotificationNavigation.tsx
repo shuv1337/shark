@@ -10,7 +10,7 @@ export function NotificationNavigation({
   back,
   disabled = false,
 }: {
-  ids: readonly string[];
+  ids: unknown;
   id: string;
   onOpen: (id: string) => void;
   children: ReactNode;
@@ -18,10 +18,14 @@ export function NotificationNavigation({
   disabled?: boolean;
 }) {
   const start = useRef<{ pointerId: number; x: number; y: number; at: number } | null>(null);
-  const index = ids.indexOf(id);
-  const hasNeighbors = index >= 0 && ids.length > 1;
-  const previous = hasNeighbors ? ids[index - 1] : undefined;
-  const next = hasNeighbors ? ids[index + 1] : undefined;
+  const orderedIds =
+    Array.isArray(ids) && ids.every((item) => typeof item === "string")
+      ? [...new Set<string>(ids)]
+      : [];
+  const index = orderedIds.indexOf(id);
+  const hasNeighbors = index >= 0 && orderedIds.length > 1;
+  const previous = hasNeighbors ? orderedIds[index - 1] : undefined;
+  const next = hasNeighbors ? orderedIds[index + 1] : undefined;
 
   return (
     <>

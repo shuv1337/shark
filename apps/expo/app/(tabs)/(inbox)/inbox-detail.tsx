@@ -426,7 +426,8 @@ export default function InboxDetailScreen() {
         pathname: "/inbox-detail",
         params: { id: nextId, navigationIds: params.navigationIds },
       }),
-    signedIn && focused && !(state.kind === "loaded" && state.submitting),
+    signedIn && focused,
+    state.kind === "loaded" && state.submitting,
   );
 
   if (!sessionPending && !signedIn) return <Redirect href="/" />;

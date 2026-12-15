@@ -349,6 +349,13 @@ describe("live inbox refresh", () => {
     await click("Previous");
     expect(api.getInboxNotification).toHaveBeenLastCalledWith(notification.id);
     expect(api.markNotificationRead).not.toHaveBeenCalled();
+    const pendingRead = deferred<{ ok: true }>();
+    vi.mocked(api.markNotificationRead).mockReturnValueOnce(pendingRead.promise);
+    await click("Mark read");
+    expect(button("Next").disabled).toBe(true);
+    await act(async () => pendingRead.reject(new Error("Read failed")));
+    expect(container.textContent).toContain("Couldn’t mark this notification as read");
+    expect(button("Next").disabled).toBe(false);
     vi.mocked(api.markNotificationRead).mockResolvedValue({ ok: true });
     vi.mocked(api.listInboxProjects).mockResolvedValue({
       projects: [project(null, 1)],

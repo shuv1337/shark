@@ -133,7 +133,7 @@ export function InboxPanel({
   // The filter remains usable offline. Read receipts require a connection.
   const offline = useOffline();
   const { inboxUnread } = useNavCounts(userId);
-  const { confirm, dialog } = useConfirm();
+  const { confirm, dialog } = useConfirm(active);
 
   const load = useCallback(
     async (cursor?: string | null, initial = false) => {
@@ -198,8 +198,8 @@ export function InboxPanel({
   // The shell stays subscribed across navigation. Recheck on Inbox entry
   // because every visible row can be read while older items are still unread.
   useEffect(() => {
-    void refreshInboxCounts("entry");
-  }, []);
+    if (active) void refreshInboxCounts("entry");
+  }, [active]);
 
   const currentLoad = useRef<typeof load | null>(null);
   useEffect(() => {
@@ -354,7 +354,7 @@ export function InboxPanel({
         })}
       </fieldset>
 
-      {view === "activity" ? <ActivityLogSection /> : null}
+      {active && view === "activity" ? <ActivityLogSection /> : null}
 
       {filter ? (
         <>
@@ -450,7 +450,7 @@ export function InboxPanel({
         </>
       ) : null}
       {dialog}
-      {!unread ? children : null}
+      {active && !unread ? children : null}
     </section>
   );
 }
@@ -535,7 +535,7 @@ function InboxAvatar({ item }: { item: InboxItemDto }) {
 export function InboxDetailView({ id }: { id: string }) {
   const navigate = useNavigate();
   const location = useLocation();
-  const navigationIds: string[] = location.state?.navigationIds ?? [];
+  const navigationIds: unknown = location.state?.navigationIds;
   const [locked, setLocked] = useState(false);
 
   return (

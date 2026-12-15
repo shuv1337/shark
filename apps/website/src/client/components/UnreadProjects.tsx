@@ -20,17 +20,19 @@ function Notification({
   onRead,
   onOpen,
   onClose,
+  onMarkingChange,
 }: {
   item: InboxNotificationSummaryDto;
   onRead: () => void;
   onOpen?: () => void;
   onClose?: () => void;
+  onMarkingChange?: (marking: boolean) => void;
 }) {
   const offline = useOffline();
   const [detail, setDetail] = useState<InboxNotificationDetailDto | null>(null);
   const body = detail?.body ?? null;
   const read = Boolean(detail?.readAt || item.readAt);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState(Boolean(onClose));
   const [error, setError] = useState<string | null>(null);
   const detailId = useId();
 
@@ -59,6 +61,7 @@ function Notification({
   };
 
   const markRead = async () => {
+    onMarkingChange?.(true);
     setBusy(true);
     setError(null);
     try {
@@ -68,6 +71,7 @@ function Notification({
       setError("Couldn’t mark this notification as read. Try again.");
     } finally {
       setBusy(false);
+      onMarkingChange?.(false);
     }
   };
 
@@ -110,7 +114,9 @@ function Notification({
           ) : null}
         </div>
       ) : null}
-      <ErrorText>{offline ? null : error}</ErrorText>
+      <ErrorText>
+        {offline && reading && body === null ? "Reconnect to load this notification." : error}
+      </ErrorText>
     </li>
   );
 }
@@ -262,6 +268,8 @@ export function UnreadProjects({
   onRead: () => void;
   onReadingChange: (reading: boolean) => void;
 }) {
+  const offline = useOffline();
+  const [marking, setMarking] = useState(false);
   const [reader, setReader] = useState<{
     projectName: string;
     items: InboxNotificationSummaryDto[];
@@ -280,9 +288,15 @@ export function UnreadProjects({
         <NotificationNavigation
           ids={reader.items.map((item) => item.id)}
           id={reading.id}
+          disabled={offline || marking}
           onOpen={(id) => setReader({ ...reader, id })}
           back={
-            <button className={`${quietButton} min-w-0 max-w-full`} type="button" onClick={close}>
+            <button
+              className={`${quietButton} min-w-0 max-w-full`}
+              disabled={marking}
+              type="button"
+              onClick={close}
+            >
               <span className="truncate">Back to {reader.projectName}</span>
             </button>
           }
@@ -293,6 +307,7 @@ export function UnreadProjects({
               key={`${reading.id}:${bulkReadRevision}`}
               item={reading}
               onClose={close}
+              onMarkingChange={setMarking}
               onRead={() => {
                 const readAt = new Date().toISOString();
                 setReader(
