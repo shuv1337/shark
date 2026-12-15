@@ -17,7 +17,10 @@ import type {
   InboxCountsDto,
   InboxDetailDto,
   InboxFilter,
+  InboxNotificationDetailDto,
+  InboxNotificationPageDto,
   InboxPageDto,
+  InboxProjectsDto,
   InteractionDto,
   LiveActivityDto,
   OncallGroupCreateInput,
@@ -172,6 +175,18 @@ export const api = {
     if (cursor) params.set("cursor", cursor);
     return request<InboxPageDto>(`/api/inbox?${params}`);
   },
+  listInboxProjects: () => request<InboxProjectsDto>("/api/inbox/projects"),
+  listUnreadNotifications: (project: string, cursor: string | null) => {
+    const params = new URLSearchParams({ project, unread: "1" });
+    if (cursor) params.set("cursor", cursor);
+    return request<InboxNotificationPageDto>(`/api/inbox/notifications?${params}`);
+  },
+  getInboxNotification: (notificationId: string) =>
+    request<{ notification: InboxNotificationDetailDto }>(
+      `/api/inbox/notifications/${id(notificationId)}`,
+    ),
+  markNotificationRead: (notificationId: string) =>
+    send<{ ok: true }>(`/api/inbox/notifications/${id(notificationId)}/read`, "POST"),
   getInboxCounts: () => request<InboxCountsDto>("/api/inbox/counts"),
   getInboxItem: (id: string) => request<InboxDetailDto>(`/api/inbox/${encodeURIComponent(id)}`),
   markInboxItemRead: (id: string) =>

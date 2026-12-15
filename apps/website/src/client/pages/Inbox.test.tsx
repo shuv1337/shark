@@ -21,6 +21,7 @@ vi.mock("../lib/api", () => ({
   ApiRequestError: Error,
   api: {
     listInbox: vi.fn(),
+    listInboxProjects: vi.fn(),
     getInboxItem: vi.fn(),
     getInboxCounts: vi.fn(),
     markInboxItemRead: vi.fn(),
@@ -273,6 +274,37 @@ describe("inbox pages", () => {
     expect(badge()).toBe("0");
     expect(button("Mark all read")).toBeUndefined();
     expect(container.textContent).toContain("1 waiting");
+  });
+
+  it("keeps a read request in Unread after mark-all and restores the filter on return", async () => {
+    vi.useFakeTimers();
+    const store = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => store.get(k),
+      setItem: (k: string, v: string) => store.set(k, v),
+    });
+    vi.mocked(api.listInboxProjects).mockResolvedValue({ projects: [], totalUnread: 0 });
+    await mount("/inbox");
+    await click(button("Unread"));
+    await click(button("Mark all read"));
+    unread = 0;
+    const read = { ...item, readAt: item.occurredAt };
+    vi.mocked(api.listInbox).mockResolvedValue({
+      items: [read],
+      nextCursor: null,
+      unresolvedCount: 1,
+    });
+    await answer("Mark all as read");
+    expect(api.markAllInboxRead).toHaveBeenCalledOnce();
+    expect(api.listInbox).toHaveBeenLastCalledWith("needs_action", undefined);
+    expect(container.textContent).toContain("Production approval");
+    expect(container.textContent).not.toContain("Inbox Zero");
+    vi.mocked(api.getInboxItem).mockResolvedValue({ ...detail, item: read });
+    await click(row());
+    vi.mocked(api.listInbox).mockResolvedValue({ items: [], nextCursor: null, unresolvedCount: 0 });
+    await click(back());
+    expect(button("Unread")?.getAttribute("aria-pressed")).toBe("true");
+    expect(container.textContent).toContain("Inbox Zero");
   });
 
   it("keeps the badge on failure and refreshes to the actual count on retry", async () => {

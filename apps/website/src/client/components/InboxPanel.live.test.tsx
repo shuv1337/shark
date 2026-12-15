@@ -1,5 +1,10 @@
 // @vitest-environment happy-dom
-import type { InboxItemDto, InboxPageDto } from "@hark/contracts";
+import type {
+  InboxItemDto,
+  InboxNotificationSummaryDto,
+  InboxPageDto,
+  InboxProjectsDto,
+} from "@hark/contracts";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router";
@@ -11,6 +16,10 @@ import { InboxPanel } from "./InboxPanel";
 vi.mock("../lib/api", () => ({
   api: {
     listInbox: vi.fn(),
+    listInboxProjects: vi.fn(),
+    listUnreadNotifications: vi.fn(),
+    getInboxNotification: vi.fn(),
+    markNotificationRead: vi.fn(),
     getBoard: async () => ({ waiting: [] }),
     getInboxCounts: vi.fn(async () => ({ unread: 0, needsAction: 0 })),
   },
@@ -41,6 +50,33 @@ const page = (items = [item], nextCursor: string | null = null): InboxPageDto =>
   nextCursor,
   unresolvedCount: 0,
 });
+
+function project(id: string | null, unreadCount: number) {
+  return {
+    projectId: id,
+    name: id ?? "Other",
+    unreadCount,
+    totalCount: 3,
+    latestTitle: "Read preview",
+    latestPreview: null,
+    latestAt: null,
+  };
+}
+
+const notification: InboxNotificationSummaryDto = {
+  id: "event:notice",
+  origin: "event",
+  projectId: null,
+  projectName: null,
+  title: "Notice",
+  sourceName: "Agent",
+  sourceImageUrl: null,
+  createdAt: item.occurredAt,
+  preview: "Preview",
+  readAt: null,
+  url: null,
+  bodyFormat: "text",
+};
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -86,6 +122,16 @@ describe("live inbox refresh", () => {
 
   beforeEach(() => {
     vi.useFakeTimers();
+    const saved = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => saved.get(key),
+      setItem: (key: string, value: string) => saved.set(key, value),
+    });
+    vi.mocked(api.listInboxProjects)
+      .mockReset()
+      .mockResolvedValue({ projects: [], totalUnread: 0 });
+    vi.mocked(api.listUnreadNotifications).mockReset();
+    vi.mocked(api.markNotificationRead).mockReset();
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     worker = new EventTarget();
     vi.stubGlobal("navigator", { serviceWorker: worker });
@@ -213,5 +259,164 @@ describe("live inbox refresh", () => {
     expect(container.textContent).toContain("Nothing yet");
     expect(container.querySelector("[data-testid='badge']")?.textContent).toBe("0");
     expect(findButton("Mark all read")).toBeUndefined();
+  });
+  const click = async (label: string) => act(async () => button(label).click());
+
+  it("shows unread projects and Other alongside a read-but-open request, independent of history pagination", async () => {
+    vi.mocked(api.listInbox).mockResolvedValueOnce(
+      page([{ ...item, readAt: item.occurredAt }], "older"),
+    );
+    await mount();
+    vi.mocked(api.listInbox).mockResolvedValue({
+      items: [
+        {
+          ...item,
+          title: "Still needs a reply",
+          kind: "interaction",
+          needsAction: true,
+          readAt: item.occurredAt,
+        },
+      ],
+      nextCursor: "older-requests",
+      unresolvedCount: 2,
+    });
+    vi.mocked(api.listInboxProjects).mockResolvedValue({
+      projects: [project("Read", 0), project(null, 1), project("Older unread", 2)],
+      totalUnread: 3,
+    });
+    await click("Unread");
+    expect(api.listInbox).toHaveBeenLastCalledWith("needs_action", undefined);
+    expect(container.textContent).toContain("Still needs a reply");
+    expect(container.textContent).not.toContain("Original notification");
+    expect(findButton("Read0 unread")).toBeUndefined();
+    expect(button("Other1 unread").getAttribute("aria-expanded")).toBe("false");
+    expect(button("Older unread2 unread")).toBeDefined();
+    expect(api.listUnreadNotifications).not.toHaveBeenCalled();
+    vi.mocked(api.listInbox).mockResolvedValueOnce(
+      page([{ ...item, id: "older", title: "Older request", needsAction: true }]),
+    );
+    await click("Load older");
+    expect(api.listInbox).toHaveBeenLastCalledWith("needs_action", "older-requests");
+    expect(container.textContent).toContain("Older request");
+    expect(api.listInboxProjects).toHaveBeenCalledOnce();
+    expect(container.textContent).not.toContain("Inbox Zero");
+  });
+
+  it("pages through Other on demand, previews without writing and reconciles the final read", async () => {
+    vi.mocked(api.listInbox).mockResolvedValue(page([]));
+    vi.mocked(api.listInboxProjects).mockResolvedValue({
+      projects: [project(null, 2)],
+      totalUnread: 2,
+    });
+    vi.mocked(api.listUnreadNotifications)
+      .mockResolvedValueOnce({
+        items: [notification],
+        nextCursor: "next",
+        readThroughToken: "test",
+      })
+      .mockResolvedValueOnce({
+        items: [{ ...notification, id: "event:older", title: "Older" }],
+        nextCursor: null,
+        readThroughToken: "test",
+      });
+    await mount();
+    await click("Unread");
+    await click("Other2 unread");
+    expect(api.listUnreadNotifications).toHaveBeenCalledWith("unfiled", null);
+    await click("Load older notifications");
+    expect(api.listUnreadNotifications).toHaveBeenLastCalledWith("unfiled", "next");
+    expect(container.textContent).toContain("Older");
+    vi.mocked(api.getInboxNotification).mockResolvedValue({
+      notification: { ...notification, body: "Full text", summary: null, status: "accepted" },
+    });
+    await click("NoticeAgentPreview");
+    expect(container.textContent).toContain("Full text");
+    expect(api.markNotificationRead).not.toHaveBeenCalled();
+    vi.mocked(api.markNotificationRead).mockResolvedValue({ ok: true });
+    vi.mocked(api.listInboxProjects).mockResolvedValue({
+      projects: [project(null, 1)],
+      totalUnread: 1,
+    });
+    vi.mocked(api.listUnreadNotifications).mockResolvedValue({
+      items: [{ ...notification, id: "event:older", title: "Older" }],
+      nextCursor: null,
+      readThroughToken: "test",
+    });
+    await click("Mark read");
+    expect(api.markNotificationRead).toHaveBeenCalledWith("event:notice");
+    expect(api.listUnreadNotifications).toHaveBeenLastCalledWith("unfiled", null);
+    expect(container.textContent).not.toContain("Full text");
+    vi.mocked(api.listInboxProjects).mockResolvedValue({
+      projects: [project(null, 0)],
+      totalUnread: 0,
+    });
+    vi.mocked(api.getInboxCounts).mockResolvedValue({ unread: 0, needsAction: 0 });
+    await click("Mark read");
+    expect(container.textContent).toContain("Inbox Zero");
+    expect(container.querySelector("[data-testid='badge']")?.textContent).toBe("0");
+    await click("Show all");
+    expect(button("All").getAttribute("aria-pressed")).toBe("true");
+    expect(container.textContent).toContain("Nothing yet");
+  });
+
+  it("remembers Unread per user, ignores a late summary, and persists Show all", async () => {
+    const pending = deferred<InboxProjectsDto>();
+    vi.mocked(api.listInboxProjects).mockReturnValueOnce(pending.promise);
+    vi.mocked(api.listInbox).mockResolvedValue(page([]));
+    await mount();
+    await click("Unread");
+    expect(container.textContent).not.toContain("Inbox Zero");
+    await mount("usr_b");
+    expect(button("All").getAttribute("aria-pressed")).toBe("true");
+    await act(async () => pending.resolve({ projects: [project("Private", 2)], totalUnread: 2 }));
+    expect(container.textContent).not.toContain("Private");
+    await mount();
+    expect(button("Unread").getAttribute("aria-pressed")).toBe("true");
+    expect(container.textContent).toContain("Inbox Zero");
+    await click("Show all");
+    await mount("usr_b");
+    await mount();
+    expect(button("All").getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("keeps pending items if summaries fail and never reports zero after a failed request", async () => {
+    await mount();
+    vi.mocked(api.listInboxProjects).mockRejectedValueOnce(new Error("Projects unavailable"));
+    vi.mocked(api.listInbox).mockResolvedValue({
+      items: [{ ...item, readAt: item.occurredAt, needsAction: true }],
+      nextCursor: null,
+      unresolvedCount: 1,
+    });
+    await click("Unread");
+    expect(container.textContent).toContain("Projects unavailable");
+    expect(container.textContent).toContain("Original notification");
+    expect(container.textContent).not.toContain("Inbox Zero");
+    await push();
+    expect(container.textContent).not.toContain("Inbox Zero");
+    vi.mocked(api.listInbox).mockResolvedValue(page([]));
+    await push();
+    expect(container.textContent).toContain("Inbox Zero");
+    vi.mocked(api.listInbox).mockRejectedValueOnce(new Error("Requests unavailable"));
+    await click("Refresh");
+    expect(container.textContent).toContain("Requests unavailable");
+    expect(container.textContent).not.toContain("Inbox Zero");
+  });
+
+  it("falls back to All and permits switching when storage is blocked", async () => {
+    vi.stubGlobal("localStorage", {
+      getItem() {
+        throw new Error("blocked");
+      },
+      setItem() {
+        throw new Error("blocked");
+      },
+    });
+    vi.mocked(api.listInbox).mockResolvedValue(page([]));
+    await mount();
+    expect(button("All").getAttribute("aria-pressed")).toBe("true");
+    await click("Unread");
+    expect(container.textContent).toContain("Inbox Zero");
+    await click("Show all");
+    expect(container.textContent).toContain("Nothing yet");
   });
 });
