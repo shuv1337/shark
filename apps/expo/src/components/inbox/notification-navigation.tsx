@@ -1,7 +1,12 @@
 import { Stack } from "expo-router";
 import { useRef } from "react";
-import { type GestureResponderEvent, useWindowDimensions } from "react-native";
+import { type GestureResponderEvent, useWindowDimensions, type ViewProps } from "react-native";
 import { notificationNeighbors, notificationSwipe } from "../../lib/notification-navigation";
+
+export type NotificationTouchHandlers = Pick<
+  ViewProps,
+  "onTouchStart" | "onTouchMove" | "onTouchCancel" | "onTouchEnd"
+>;
 
 export function useNotificationNavigation(
   id: string,
@@ -13,9 +18,9 @@ export function useNotificationNavigation(
   const { width } = useWindowDimensions();
   const start = useRef<{ x: number; y: number; at: number } | null>(null);
 
-  // Observe the touch stream without taking the responder from the ScrollView,
-  // selectable text, or the native back gesture.
-  const touchHandlers = neighbors
+  // Apply these handlers only to non-interactive content. Observe the touch
+  // stream while leaving the ScrollView and native edge gesture in control.
+  const touchHandlers: NotificationTouchHandlers | undefined = neighbors
     ? {
         onTouchStart({ nativeEvent }: GestureResponderEvent) {
           start.current =
@@ -45,7 +50,7 @@ export function useNotificationNavigation(
           if (target) open(target);
         },
       }
-    : {};
+    : undefined;
 
   return {
     touchHandlers,

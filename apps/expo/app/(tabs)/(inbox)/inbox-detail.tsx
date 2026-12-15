@@ -3,7 +3,10 @@ import { Redirect, Stack, useIsFocused, useLocalSearchParams, useRouter } from "
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { Alert, AppState, Image, StyleSheet, TextInput, useColorScheme, View } from "react-native";
 import { BodyText } from "../../../src/components/inbox/body-text";
-import { useNotificationNavigation } from "../../../src/components/inbox/notification-navigation";
+import {
+  type NotificationTouchHandlers,
+  useNotificationNavigation,
+} from "../../../src/components/inbox/notification-navigation";
 import { activityItemStateLabel } from "../../../src/lib/activity-feed";
 import { ApiError, api } from "../../../src/lib/api";
 import { getDirectoryGeneration, refreshDirectory } from "../../../src/lib/app-directory";
@@ -434,7 +437,7 @@ export default function InboxDetailScreen() {
       {navigation.buttons ? (
         <Stack.Toolbar placement="right">{navigation.buttons}</Stack.Toolbar>
       ) : null}
-      <List key={id} reading={!wide} {...navigation.touchHandlers}>
+      <List key={id} reading={!wide}>
         {state.kind === "loaded" ? (
           <InboxDetailContent
             detail={state.detail}
@@ -446,6 +449,7 @@ export default function InboxDetailScreen() {
             reply={reply}
             submitted={state.submitted}
             submitting={state.submitting}
+            touchHandlers={navigation.touchHandlers}
           />
         ) : state.kind === "loading" ? (
           <LoadingState />
@@ -473,6 +477,7 @@ function InboxDetailContent({
   submitting,
   refreshing,
   submitted,
+  touchHandlers,
   onDismiss,
   onReply,
   onRespond,
@@ -483,6 +488,7 @@ function InboxDetailContent({
   submitting: boolean;
   refreshing: boolean;
   submitted: SubmittedOutcome | null;
+  touchHandlers?: NotificationTouchHandlers;
   onDismiss: () => void;
   onReply: (value: string) => void;
   onRespond: (action: "approve" | "deny" | "yes" | "no" | "reply") => void;
@@ -494,22 +500,28 @@ function InboxDetailContent({
 
   return (
     <>
-      <View accessibilityLabel={spoken(item.sourceName, occurred)} accessible style={styles.source}>
-        <SourceAvatar name={item.sourceName} size={32} url={item.sourceImageUrl} />
-        <View style={styles.sourceCopy}>
-          <Text variant="subheadline" weight="600">
-            {item.sourceName}
-          </Text>
-          <Text color="tertiaryLabel" variant="footnote">
-            {occurred}
-          </Text>
+      <View {...touchHandlers}>
+        <View
+          accessibilityLabel={spoken(item.sourceName, occurred)}
+          accessible
+          style={styles.source}
+        >
+          <SourceAvatar name={item.sourceName} size={32} url={item.sourceImageUrl} />
+          <View style={styles.sourceCopy}>
+            <Text variant="subheadline" weight="600">
+              {item.sourceName}
+            </Text>
+            <Text color="tertiaryLabel" variant="footnote">
+              {occurred}
+            </Text>
+          </View>
         </View>
-      </View>
 
-      <Text accessibilityRole="header" selectable style={styles.title} variant="title2">
-        {item.title}
-      </Text>
-      {item.body ? <BodyText body={item.body} /> : null}
+        <Text accessibilityRole="header" selectable style={styles.title} variant="title2">
+          {item.title}
+        </Text>
+      </View>
+      {item.body ? <BodyText body={item.body} touchHandlers={touchHandlers} /> : null}
 
       {item.imageUrl ? (
         <Image

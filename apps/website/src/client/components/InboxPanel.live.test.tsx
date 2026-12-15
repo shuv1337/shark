@@ -326,22 +326,19 @@ describe("live inbox refresh", () => {
     await click("Load older notifications");
     expect(api.listUnreadNotifications).toHaveBeenLastCalledWith("unfiled", "next");
     expect(container.textContent).toContain("Older");
-    vi.mocked(api.getInboxNotification).mockResolvedValue({
-      notification: { ...notification, body: "Full text", summary: null, status: "accepted" },
-    });
-    await click("NoticeAgentPreview");
-    expect(container.textContent).toContain("Full text");
-    expect(api.markNotificationRead).not.toHaveBeenCalled();
-    vi.mocked(api.getInboxNotification).mockResolvedValueOnce({
+    vi.mocked(api.getInboxNotification).mockImplementation(async (id) => ({
       notification: {
         ...notification,
-        id: "event:older",
-        title: "Older",
-        body: "Older full text",
+        id,
+        title: id === notification.id ? notification.title : "Older",
+        body: id === notification.id ? "Full text" : "Older full text",
         summary: null,
         status: "accepted",
       },
-    });
+    }));
+    await click("NoticeAgentPreview");
+    expect(container.textContent).toContain("Full text");
+    expect(api.markNotificationRead).not.toHaveBeenCalled();
     expect(button("Previous").disabled).toBe(true);
     await click("Next");
     expect(api.getInboxNotification).toHaveBeenLastCalledWith("event:older");
@@ -363,13 +360,21 @@ describe("live inbox refresh", () => {
     await click("Mark read");
     expect(api.markNotificationRead).toHaveBeenCalledWith("event:notice");
     expect(api.listUnreadNotifications).toHaveBeenLastCalledWith("unfiled", null);
-    expect(container.textContent).not.toContain("Full text");
+    expect(container.textContent).toContain("Full text");
+    expect(button("Read").disabled).toBe(true);
+    await click("Next");
+    expect(api.getInboxNotification).toHaveBeenLastCalledWith("event:older");
     vi.mocked(api.listInboxProjects).mockResolvedValue({
       projects: [project(null, 0)],
       totalUnread: 0,
     });
     vi.mocked(api.getInboxCounts).mockResolvedValue({ unread: 0, needsAction: 0 });
     await click("Mark read");
+    expect(api.markNotificationRead).toHaveBeenLastCalledWith("event:older");
+    expect(container.textContent).not.toContain("Inbox Zero");
+    await click("Previous");
+    expect(button("Read").disabled).toBe(true);
+    await click("Back to Other");
     expect(container.textContent).toContain("Inbox Zero");
     expect(container.querySelector("[data-testid='badge']")?.textContent).toBe("0");
     await click("Show all");

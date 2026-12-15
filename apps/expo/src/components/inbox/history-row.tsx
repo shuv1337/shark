@@ -22,10 +22,12 @@ export const HISTORY_AVATAR = 30;
 export const HistoryRow = memo(function HistoryRow({
   item,
   margin,
+  navigationIds,
 }: {
   item: InboxActivityDto;
   /** The plain list's screen margin, so rows line up with the title. */
   margin: number;
+  navigationIds: string;
 }) {
   const router = useRouter();
   const [expanded, setExpanded] = useState(false);
@@ -75,7 +77,11 @@ export const HistoryRow = memo(function HistoryRow({
       accessible
       onPress={
         opens
-          ? () => router.push({ pathname: "/notification/[id]", params: { id: item.id } })
+          ? () =>
+              router.push({
+                pathname: "/notification/[id]",
+                params: { id: item.id, navigationIds },
+              })
           : expandable
             ? () => {
                 animateListChange();

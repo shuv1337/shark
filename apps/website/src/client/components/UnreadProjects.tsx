@@ -88,13 +88,13 @@ function Notification({
         </button>
         <button
           type="button"
-          aria-label={`Mark ${item.title} as read`}
+          aria-label={item.readAt ? `${item.title} is read` : `Mark ${item.title} as read`}
           className={rowButton}
-          disabled={busy}
+          disabled={busy || Boolean(item.readAt)}
           {...offlineProps(offline)}
           onClick={() => void markRead()}
         >
-          Mark read
+          {item.readAt ? "Read" : "Mark read"}
         </button>
       </div>
       {body !== null ? (
@@ -115,20 +115,17 @@ function Notification({
 function UnreadProject({
   project,
   onRead,
+  onOpen,
 }: {
   project: InboxProjectSummaryDto;
   onRead: () => void;
+  onOpen: (items: InboxNotificationSummaryDto[], id: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const offline = useOffline();
   const listId = useId();
   const projectId = project.projectId ?? INBOX_UNFILED_PROJECT;
   const [page, setPage] = useState<InboxNotificationPageDto | null>(null);
-  const [reader, setReader] = useState<{
-    items: InboxNotificationSummaryDto[];
-    id: string;
-  } | null>(null);
-  const reading = reader?.items.find((item) => item.id === reader.id);
   const [loading, setLoading] = useState(false);
   const [retry, setRetry] = useState<"older" | "refresh" | null>(null);
   const request = useRef(0);
@@ -186,7 +183,6 @@ function UnreadProject({
         className={`flex w-full items-center gap-3 rounded-lg py-4 text-left hover:bg-accent-wash ${focusRing}`}
         onClick={() => {
           setExpanded(!expanded);
-          setReader(null);
           setPage(null);
           depth.current = 1;
         }}
@@ -201,36 +197,13 @@ function UnreadProject({
       </button>
       {expanded ? (
         <div id={listId} className="mb-3 border-l-2 border-line pl-4">
-          {reader && reading ? (
-            <NotificationNavigation
-              ids={reader.items.map((item) => item.id)}
-              id={reading.id}
-              onOpen={(id) => setReader({ ...reader, id })}
-              back={
-                <button className={quietButton} type="button" onClick={() => setReader(null)}>
-                  Back to project
-                </button>
-              }
-            >
-              <ul>
-                <Notification
-                  key={reading.id}
-                  item={reading}
-                  onClose={() => setReader(null)}
-                  onRead={() => {
-                    setReader((current) => (current?.id === reading.id ? null : current));
-                    onRead();
-                  }}
-                />
-              </ul>
-            </NotificationNavigation>
-          ) : page ? (
+          {page ? (
             <ul className="divide-y divide-line">
               {page.items.map((item) => (
                 <Notification
                   key={item.id}
                   item={item}
-                  onOpen={() => setReader({ items: page.items, id: item.id })}
+                  onOpen={() => onOpen(page.items, item.id)}
                   onRead={onRead}
                 />
               ))}
@@ -253,12 +226,12 @@ function UnreadProject({
               </button>
             </>
           ) : null}
-          {!reader && page?.items.length === 0 && !loading && !retry ? (
+          {page?.items.length === 0 && !loading && !retry ? (
             <p className="text-sm text-ink-subtle">
               No unread notifications left in this project. Refresh to update the list.
             </p>
           ) : null}
-          {!reader && page?.nextCursor && !retry ? (
+          {page?.nextCursor && !retry ? (
             <button
               type="button"
               className={quietButton}
@@ -278,22 +251,81 @@ function UnreadProject({
 export function UnreadProjects({
   projects,
   onRead,
+  onReadingChange,
 }: {
   projects: InboxProjectSummaryDto[];
   onRead: () => void;
+  onReadingChange: (reading: boolean) => void;
 }) {
+  const [reader, setReader] = useState<{
+    projectName: string;
+    items: InboxNotificationSummaryDto[];
+    id: string;
+  } | null>(null);
+  const reading = reader?.items.find((item) => item.id === reader.id);
+  const close = () => {
+    setReader(null);
+    onReadingChange(false);
+  };
+  if (!reader && !projects.length) return null;
+
   return (
     <section className="mt-6" aria-label="Unread projects">
-      <h2 className="text-base font-semibold text-ink">Projects</h2>
-      <ul className="mt-2 divide-y divide-line border-y border-line">
-        {projects.map((project) => (
-          <UnreadProject
-            key={project.projectId ?? INBOX_UNFILED_PROJECT}
-            project={project}
-            onRead={onRead}
-          />
-        ))}
-      </ul>
+      {reader && reading ? (
+        <NotificationNavigation
+          ids={reader.items.map((item) => item.id)}
+          id={reading.id}
+          onOpen={(id) => setReader({ ...reader, id })}
+          back={
+            <button className={`${quietButton} min-w-0 max-w-full`} type="button" onClick={close}>
+              <span className="truncate">Back to {reader.projectName}</span>
+            </button>
+          }
+        >
+          <ul>
+            <Notification
+              key={reading.id}
+              item={reading}
+              onClose={close}
+              onRead={() => {
+                const readAt = new Date().toISOString();
+                setReader(
+                  (current) =>
+                    current && {
+                      ...current,
+                      items: current.items.map((item) =>
+                        item.id === reading.id ? { ...item, readAt } : item,
+                      ),
+                    },
+                );
+                onRead();
+              }}
+            />
+          </ul>
+        </NotificationNavigation>
+      ) : null}
+      <div hidden={Boolean(reader)}>
+        <h2 className="text-base font-semibold text-ink">Projects</h2>
+        <ul className="mt-2 divide-y divide-line border-y border-line">
+          {projects.map((project) => (
+            <UnreadProject
+              key={project.projectId ?? INBOX_UNFILED_PROJECT}
+              project={project}
+              onOpen={(items, id) => {
+                // The active summary can disappear as its last unread item is read.
+                // Keep the reader above that summary so its navigation survives.
+                setReader({
+                  projectName: project.name,
+                  items: [...new Map(items.map((item) => [item.id, item])).values()],
+                  id,
+                });
+                onReadingChange(true);
+              }}
+              onRead={onRead}
+            />
+          ))}
+        </ul>
+      </div>
     </section>
   );
 }

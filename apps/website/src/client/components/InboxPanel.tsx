@@ -102,11 +102,14 @@ export function InboxPanel({
   const preference = `hark.inbox.filter.${userId}`;
   const [view, setView] = useState<InboxView>(() => initialView(preference));
   const unread = view === "unread";
+  const [readingProject, setReadingProject] = useState(false);
   const [projects, setProjects] = useState<InboxProjectsDto | null>(null);
   const [confirmedEmpty, setConfirmedEmpty] = useState(false);
   const [projectError, setProjectError] = useState<string | null>(null);
   const selectView = (next: InboxView) => {
+    if (next === view) return;
     setView(next);
+    setReadingProject(false);
     try {
       localStorage.setItem(preference, next === "unread" ? "unread" : "all");
     } catch {
@@ -271,7 +274,7 @@ export function InboxPanel({
   const hasUnread =
     inboxUnread > 0 || items.some((item) => !item.readAt) || visibleProjects.length > 0;
   const noUnreadRows = unread && !items.length && !unresolvedCount && !visibleProjects.length;
-  const inboxZero = noUnreadRows && confirmedEmpty;
+  const inboxZero = noUnreadRows && confirmedEmpty && !readingProject;
   const empty = filter ? EMPTY_COPY[filter] : null;
   const navigationIds = [...new Set(items.map((item) => item.id))];
 
@@ -431,9 +434,10 @@ export function InboxPanel({
               {projectError}
             </p>
           ) : null}
-          {unread && visibleProjects.length > 0 ? (
+          {unread ? (
             <UnreadProjects
               projects={visibleProjects}
+              onReadingChange={setReadingProject}
               onRead={() => {
                 void currentLoad.current?.();
                 void refreshInboxCounts();
