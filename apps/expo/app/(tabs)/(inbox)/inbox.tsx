@@ -41,6 +41,7 @@ import {
   useHandledInteractionIds,
   useSettledRequests,
 } from "../../../src/lib/inbox-cache";
+import { inboxProjection, readUnreadOnly, saveUnreadOnly } from "../../../src/lib/inbox-filter";
 import {
   isSimulatorPreview,
   previewActive,
@@ -57,7 +58,7 @@ import { onInteractionActionState, QueueFullError } from "../../../src/lib/inter
 import { createMarkAllNotificationsRead } from "../../../src/lib/mark-all-notifications-read";
 import { TabRootToolbar } from "../../../src/ui/account-button";
 import { EmptyState, ErrorState, isNetworkError, LoadingState } from "../../../src/ui/empty-state";
-import { List, Row, Section } from "../../../src/ui/list";
+import { FilterLine, List, Row, Section } from "../../../src/ui/list";
 import { animateListChange } from "../../../src/ui/motion";
 
 /** The Inbox polls while it is mounted (the tabs keep it mounted). */
@@ -74,6 +75,7 @@ const ARRIVAL_GUARD_MS = 1_000;
 
 interface Summary {
   generation: number;
+  supportsProjects: boolean;
   totalUnread: number;
   pending: InboxInteractionDto[];
   active: InboxLiveActivityDto[];
@@ -117,6 +119,8 @@ export default function InboxScreen() {
   const ready = Boolean(userId);
   const [summary, setSummary] = useState<Summary | null>(null);
   const [loadFailure, setLoadFailure] = useState<LoadFailure | null>(null);
+  // SignedInTabs remounts on account changes. Read the preference before the first list.
+  const [filterUnread, setFilterUnread] = useState(() => readUnreadOnly(userId));
   const [markingAll, setMarkingAll] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [sendingIds, setSendingIds] = useState<ReadonlySet<string>>(() => new Set());
@@ -166,6 +170,7 @@ export default function InboxScreen() {
         if (isSimulatorPreview) {
           return {
             generation: cacheGeneration,
+            supportsProjects: true,
             totalUnread: previewProjects.totalUnread,
             pending: previewPending,
             active: previewActive,
@@ -189,6 +194,7 @@ export default function InboxScreen() {
         await showQueuedAnswers(interactionResult.interactions, cacheGeneration);
         return {
           generation: cacheGeneration,
+          supportsProjects: !!projectResult,
           totalUnread: projectResult?.totalUnread ?? 0,
           pending: interactionResult.interactions,
           active: activityResult.activities,
@@ -266,11 +272,10 @@ export default function InboxScreen() {
   useEffect(() => {
     if (!ready) return;
     load();
-    const quiet = () => void refresh().catch(() => {});
-    const timer = setInterval(quiet, POLL_MS);
-    const received = Notifications.addNotificationReceivedListener(quiet);
+    const timer = setInterval(load, POLL_MS);
+    const received = Notifications.addNotificationReceivedListener(load);
     const appState = AppState.addEventListener("change", (state) => {
-      if (state === "active") quiet();
+      if (state === "active") load();
       else if (state === "background") {
         restOrder();
         restNext.current = true;
@@ -281,7 +286,7 @@ export default function InboxScreen() {
       received.remove();
       appState.remove();
     };
-  }, [load, ready, refresh, restOrder]);
+  }, [load, ready, restOrder]);
 
   useEffect(() => {
     const unsubscribeEnd = navigation.addListener("transitionEnd", (event) => {
@@ -330,13 +335,13 @@ export default function InboxScreen() {
     const unsubscribeFailures = onQueuedAnswerFailure((error) => {
       if (covered.current || AppState.currentState !== "active") return;
       alertFailure("Couldn’t Send Response", answerFailure(error));
-      void refresh().catch(() => {});
+      load();
     });
     return () => {
       unsubscribeActions();
       unsubscribeFailures();
     };
-  }, [refresh]);
+  }, [load]);
 
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), TICK_MS);
@@ -344,16 +349,16 @@ export default function InboxScreen() {
   }, []);
 
   const focusRefreshPolicy = useRef(createFocusRefreshPolicy()).current;
-  const refreshRef = useRef(refresh);
+  const loadRef = useRef(load);
   const readyRef = useRef(ready);
   useEffect(() => {
-    refreshRef.current = refresh;
+    loadRef.current = load;
     readyRef.current = ready;
-  }, [ready, refresh]);
+  }, [ready, load]);
   useFocusEffect(
     useCallback(() => {
       if (focusRefreshPolicy.onFocus(readyRef.current)) {
-        void refreshRef.current().catch(() => {});
+        loadRef.current();
       }
       return () => focusRefreshPolicy.onBlur();
     }, [focusRefreshPolicy]),
@@ -377,7 +382,7 @@ export default function InboxScreen() {
       try {
         await refresh();
       } catch (error) {
-        if (generation === getInboxCacheGeneration() && !summaryJson.current) {
+        if (generation === getInboxCacheGeneration()) {
           setLoadFailure(isNetworkError(error) ? "network" : "other");
         }
       } finally {
@@ -430,19 +435,19 @@ export default function InboxScreen() {
               );
             }
           }
-          void refresh().catch(() => {});
+          load();
         } catch (error) {
           if (generation !== getInboxCacheGeneration()) return;
           setNotSavedIds((prev) => new Set([...prev, item.id]));
           alertFailure("Couldn’t Send Response", answerFailure(error));
-          void refresh().catch(() => {});
+          load();
         } finally {
           sending.current.delete(item.id);
           setSendingIds(new Set(sending.current));
         }
       })();
     },
-    [arrivedJustNow, refresh],
+    [arrivedJustNow, load],
   );
 
   const reply = useCallback(
@@ -486,11 +491,38 @@ export default function InboxScreen() {
       : waiting > 0
         ? `${waiting} waiting`
         : "None waiting";
-  const empty = requests.length === 0 && active.length === 0 && projects.length === 0;
+  const canFilter = !!summary?.supportsProjects;
+  const unreadOnly = canFilter && filterUnread;
+  const chooseFilter = (value: boolean) => {
+    setFilterUnread(value);
+    saveUnreadOnly(userId, value);
+    AccessibilityInfo.announceForAccessibility(value ? "Unread projects" : "All projects");
+  };
+  const { visible, inboxZero, retry } = inboxProjection(projects, unreadOnly, {
+    pending: summary?.pending.length ?? 0,
+    waiting: waiting > 0 || requests.some(({ outcome }) => outcome?.kind === "queued"),
+    failed: !!loadFailure,
+  });
+  const empty =
+    !unreadOnly && requests.length === 0 && active.length === 0 && projects.length === 0;
 
   return (
     <>
       <TabRootToolbar>
+        <Stack.Toolbar.Button
+          accessibilityHint={
+            unreadOnly ? "Shows all projects" : "Shows projects with unread notifications"
+          }
+          accessibilityLabel="Unread Only"
+          hidden={!canFilter}
+          icon={
+            unreadOnly
+              ? "line.3.horizontal.decrease.circle.fill"
+              : "line.3.horizontal.decrease.circle"
+          }
+          onPress={() => chooseFilter(!unreadOnly)}
+          selected={unreadOnly}
+        />
         <Stack.Toolbar.Menu accessibilityLabel="More" hidden={!canMarkAll} icon="ellipsis">
           <Stack.Toolbar.MenuAction
             disabled={!canMarkAll || markingAll}
@@ -519,7 +551,10 @@ export default function InboxScreen() {
           )
         ) : (
           <>
-            {requests.length > 0 ? (
+            {unreadOnly && !inboxZero ? (
+              <FilterLine label="Unread" margin={0} onShowAll={() => chooseFilter(false)} />
+            ) : null}
+            {requests.length > 0 && !inboxZero ? (
               <Section detail={needsYouDetail} prominent title="Needs You">
                 {requests.map(({ item, outcome }) => (
                   <RequestRow
@@ -537,6 +572,23 @@ export default function InboxScreen() {
                 ))}
               </Section>
             ) : null}
+            {retry && refreshing ? (
+              <LoadingState />
+            ) : retry ? (
+              <ErrorState
+                network={loadFailure === "network"}
+                title="Couldn’t Refresh Inbox"
+                onRetry={onRefresh}
+              />
+            ) : inboxZero ? (
+              <EmptyState
+                actionTitle="Show All"
+                message="No unread notifications or pending requests."
+                onAction={() => chooseFilter(false)}
+                symbol="checkmark.circle"
+                title="Inbox Zero"
+              />
+            ) : null}
             {active.length > 0 ? (
               <Section prominent title="In Progress">
                 {active.map((item) => (
@@ -544,9 +596,9 @@ export default function InboxScreen() {
                 ))}
               </Section>
             ) : null}
-            {projects.length > 0 ? (
+            {visible.length > 0 ? (
               <Section prominent title="Projects">
-                {projects.map((item) => (
+                {visible.map((item) => (
                   <ProjectRow item={item} key={item.projectId ?? "unfiled"} now={now} />
                 ))}
               </Section>

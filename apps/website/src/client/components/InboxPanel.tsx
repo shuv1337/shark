@@ -4,6 +4,7 @@ import {
   type InboxFilter,
   type InboxItemDto,
   type InboxItemEventDto,
+  type InboxProjectsDto,
   isInboxItemActive,
   isInboxItemDeliveryFailure,
 } from "@hark/contracts";
@@ -16,22 +17,37 @@ import { subscribeToInboxUpdates } from "../lib/inboxUpdates";
 import { ActivityLogSection } from "./ActivityLog";
 import { useConfirm } from "./ConfirmDialog";
 import { EmptyState, ErrorText, InlineCode, SkeletonList } from "./DashboardKit";
-import { IconChevronDown, IconExternalLink } from "./icons";
+import { IconCheck, IconChevronDown, IconExternalLink } from "./icons";
+import { UnreadProjects } from "./UnreadProjects";
 import { focusRing, quietButton, rowButton, secondaryButton } from "./ui";
 
 /**
  * The inbox: notifications, interactions and Live Activities, newest first.
  *
- * Activity is a sixth filter rather than a page of its own — it answers the
+ * Activity is a filter rather than a page of its own — it answers the
  * same question ("what has my agent sent?") one level lower, at the delivery
  * attempt. Selecting it swaps the list for the webhook delivery log.
  */
-type InboxView = InboxFilter | "activity";
+type InboxView = InboxFilter | "unread" | "activity";
 
-const INBOX_VIEWS = [...INBOX_FILTERS, "activity"] as const satisfies readonly InboxView[];
+const INBOX_VIEWS: InboxView[] = [
+  "all",
+  "unread",
+  ...INBOX_FILTERS.filter((f) => f !== "all"),
+  "activity",
+];
+
+function initialView(key: string): InboxView {
+  try {
+    return localStorage.getItem(key) === "unread" ? "unread" : "all";
+  } catch {
+    return "all";
+  }
+}
 
 const VIEW_LABELS: Record<InboxView, string> = {
   all: "All",
+  unread: "Unread",
   needs_action: "Needs action",
   active: "Active",
   failed: "Failed",
@@ -73,8 +89,21 @@ const EMPTY_COPY: Record<InboxFilter, { title: string; body: React.ReactNode }> 
   },
 };
 
-export function InboxPanel({ userId }: { userId: string }) {
-  const [view, setView] = useState<InboxView>("all");
+export function InboxPanel({ userId, children }: { userId: string; children?: React.ReactNode }) {
+  const preference = `hark.inbox.filter.${userId}`;
+  const [view, setView] = useState<InboxView>(() => initialView(preference));
+  const unread = view === "unread";
+  const [projects, setProjects] = useState<InboxProjectsDto | null>(null);
+  const [confirmedEmpty, setConfirmedEmpty] = useState(false);
+  const [projectError, setProjectError] = useState<string | null>(null);
+  const selectView = (next: InboxView) => {
+    setView(next);
+    try {
+      localStorage.setItem(preference, next === "unread" ? "unread" : "all");
+    } catch {
+      // Browsers can block storage. The current view remains usable.
+    }
+  };
   const [items, setItems] = useState<InboxItemDto[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [unresolvedCount, setUnresolvedCount] = useState(0);
@@ -84,9 +113,9 @@ export function InboxPanel({ userId }: { userId: string }) {
   const [markingRead, setMarkingRead] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const listRequest = useRef(0);
-  const filter: InboxFilter | null = view === "activity" ? null : view;
-  // Reading is local; marking read is a write, and it is the one control here
-  // that cannot do anything useful without the server.
+  const filter: InboxFilter | null =
+    view === "activity" ? null : view === "unread" ? "needs_action" : view;
+  // The filter remains usable offline. Read receipts require a connection.
   const offline = useOffline();
   const { inboxUnread } = useNavCounts(userId);
   const { confirm, dialog } = useConfirm();
@@ -99,9 +128,40 @@ export function InboxPanel({ userId }: { userId: string }) {
       setRefreshing(!cursor && !initial);
       setLoadingMore(Boolean(cursor));
       try {
-        const page = await api.listInbox(filter, cursor);
-        // A push refresh or filter change supersedes any older page request.
+        // The history cursor says nothing about unread projects. Read their
+        // complete summary alongside open requests, even the already-read ones.
+        const [result, summary] = await Promise.allSettled([
+          api.listInbox(filter, cursor),
+          unread && !cursor ? api.listInboxProjects() : null,
+        ]);
         if (request !== listRequest.current) return;
+        // Only a complete snapshot can establish zero. Keep a verified
+        // snapshot mounted while refreshing or showing last-loaded data offline.
+        if (unread && !cursor) {
+          if (result.status === "fulfilled" && summary.status === "fulfilled") {
+            const page = result.value;
+            setConfirmedEmpty(
+              summary.value?.totalUnread === 0 &&
+                !page.unresolvedCount &&
+                !page.items.length &&
+                !page.nextCursor,
+            );
+          } else if (!isOffline()) {
+            setConfirmedEmpty(false);
+          }
+        }
+        // Paging requests does not refresh projects. Only a new summary
+        // can clear its own failure or replace the last known project list.
+        if (summary.status === "rejected") {
+          setProjectError(
+            summary.reason instanceof Error ? summary.reason.message : "Could not load projects",
+          );
+        } else if (summary.value) {
+          setProjects(summary.value);
+          setProjectError(null);
+        }
+        if (result.status === "rejected") throw result.reason;
+        const page = result.value;
         setItems((current) => (cursor ? [...current, ...page.items] : page.items));
         setNextCursor(page.nextCursor);
         setUnresolvedCount(page.unresolvedCount);
@@ -117,7 +177,7 @@ export function InboxPanel({ userId }: { userId: string }) {
         }
       }
     },
-    [filter],
+    [filter, unread],
   );
 
   // The shell stays subscribed across navigation. Recheck on Inbox entry
@@ -130,6 +190,11 @@ export function InboxPanel({ userId }: { userId: string }) {
   useEffect(() => {
     currentLoad.current = load;
     setItems([]);
+    setProjects(null);
+    setConfirmedEmpty(false);
+    setProjectError(null);
+    setUnresolvedCount(0);
+    setError(null);
     setNextCursor(null);
     void load(undefined, true);
     return () => {
@@ -140,18 +205,15 @@ export function InboxPanel({ userId }: { userId: string }) {
 
   useEffect(() => subscribeToInboxUpdates(() => void load()), [load]);
 
-  /*
-   * Back online: drop the error this page stopped showing while the shell's
-   * banner was up, and read again. Without this the error would simply
-   * reappear as the banner left, over data that is about to be replaced.
-   */
+  // subscribeToInboxUpdates already reloads on reconnect. Clear the errors
+  // hidden by the offline banner while that request is in flight.
   useEffect(
     () =>
       subscribeToReconnect(() => {
         setError(null);
-        void load();
+        setProjectError(null);
       }),
-    [load],
+    [],
   );
 
   const loadMore = async () => {
@@ -180,7 +242,11 @@ export function InboxPanel({ userId }: { userId: string }) {
     }
   };
 
-  const hasUnread = inboxUnread > 0 || items.some((item) => !item.readAt);
+  const visibleProjects = projects?.projects.filter((project) => project.unreadCount > 0) ?? [];
+  const hasUnread =
+    inboxUnread > 0 || items.some((item) => !item.readAt) || visibleProjects.length > 0;
+  const noUnreadRows = unread && !items.length && !unresolvedCount && !visibleProjects.length;
+  const inboxZero = noUnreadRows && confirmedEmpty;
   const empty = filter ? EMPTY_COPY[filter] : null;
 
   return (
@@ -198,7 +264,9 @@ export function InboxPanel({ userId }: { userId: string }) {
             ) : null}
           </div>
           <p className="mt-1 text-sm text-ink-subtle">
-            Complete notification, interaction, and Live Activity history.
+            {unread
+              ? "Open requests and projects with unread notifications."
+              : "Complete notification, interaction, and Live Activity history."}
           </p>
         </div>
         {filter ? (
@@ -246,7 +314,7 @@ export function InboxPanel({ userId }: { userId: string }) {
                   : "border border-line bg-surface font-medium text-ink-muted hover:bg-surface-hover hover:text-ink"
               }`}
               key={value}
-              onClick={() => setView(value)}
+              onClick={() => selectView(value)}
               type="button"
             >
               {VIEW_LABELS[value]}
@@ -277,10 +345,38 @@ export function InboxPanel({ userId }: { userId: string }) {
               rows={4}
             />
           ) : null}
-          {!loading && !error && items.length === 0 && empty ? (
+          {noUnreadRows && offline && !loading && !confirmedEmpty ? (
+            <p className="mt-6 text-sm text-ink-muted">
+              Reconnect to check unread projects and pending requests.
+            </p>
+          ) : null}
+          {inboxZero ? (
+            <div className="mx-auto flex max-w-sm flex-col items-center px-6 py-14 text-center">
+              <span className="mb-4 grid size-12 place-items-center rounded-full bg-accent-soft text-accent-text">
+                <IconCheck className="size-6" />
+              </span>
+              <div role="status">
+                <h2 className="text-xl font-semibold tracking-tight text-ink">Inbox Zero</h2>
+                <p className="mt-1.5 text-sm text-ink-muted">
+                  No unread project notifications or pending requests.
+                </p>
+              </div>
+              <button
+                type="button"
+                className={`${secondaryButton} mt-5`}
+                onClick={() => selectView("all")}
+              >
+                Show all
+              </button>
+            </div>
+          ) : null}
+          {!unread && !loading && !error && items.length === 0 && empty ? (
             <div className="mt-4">
               <EmptyState title={empty.title}>{empty.body}</EmptyState>
             </div>
+          ) : null}
+          {unread && items.length > 0 ? (
+            <h2 className="mt-6 text-base font-semibold text-ink">Needs You</h2>
           ) : null}
           {items.length > 0 ? (
             <ol className="mt-4 divide-y divide-line border-y border-line">
@@ -301,9 +397,27 @@ export function InboxPanel({ userId }: { userId: string }) {
               {loadingMore ? "Loading…" : "Load older"}
             </button>
           ) : null}
+          {unread && projectError && !offline ? (
+            <p
+              role="alert"
+              className="mt-4 rounded-xl border border-danger-line bg-danger-soft px-4 py-3 text-sm text-danger"
+            >
+              {projectError}
+            </p>
+          ) : null}
+          {unread && visibleProjects.length > 0 ? (
+            <UnreadProjects
+              projects={visibleProjects}
+              onRead={() => {
+                void currentLoad.current?.();
+                void refreshInboxCounts();
+              }}
+            />
+          ) : null}
         </>
       ) : null}
       {dialog}
+      {!unread ? children : null}
     </section>
   );
 }
