@@ -1,8 +1,12 @@
 import type { InboxDetailDto } from "@hark/contracts";
-import { Redirect, Stack, useIsFocused, useLocalSearchParams } from "expo-router";
+import { Redirect, Stack, useIsFocused, useLocalSearchParams, useRouter } from "expo-router";
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { Alert, AppState, Image, StyleSheet, TextInput, useColorScheme, View } from "react-native";
 import { BodyText } from "../../../src/components/inbox/body-text";
+import {
+  type NotificationTouchHandlers,
+  useNotificationNavigation,
+} from "../../../src/components/inbox/notification-navigation";
 import { activityItemStateLabel } from "../../../src/lib/activity-feed";
 import { ApiError, api } from "../../../src/lib/api";
 import { getDirectoryGeneration, refreshDirectory } from "../../../src/lib/app-directory";
@@ -72,7 +76,8 @@ export default function InboxDetailScreen() {
   const signedIn = Boolean(session || isSimulatorPreview);
   const focused = useIsFocused();
   const wide = useStackedRows();
-  const params = useLocalSearchParams<{ id?: string }>();
+  const router = useRouter();
+  const params = useLocalSearchParams<{ id?: string; navigationIds?: string }>();
   const id = typeof params.id === "string" ? params.id : "";
 
   const [state, dispatch] = useReducer(reduceInboxDetail, id, initialInboxDetailState);
@@ -413,12 +418,27 @@ export default function InboxDetailScreen() {
     ]);
   };
 
+  const navigation = useNotificationNavigation(
+    id,
+    params.navigationIds,
+    (nextId) =>
+      router.replace({
+        pathname: "/inbox-detail",
+        params: { id: nextId, navigationIds: params.navigationIds },
+      }),
+    signedIn && focused,
+    state.kind === "loaded" && state.submitting,
+  );
+
   if (!sessionPending && !signedIn) return <Redirect href="/" />;
 
   return (
     <>
       <Stack.Screen options={{ title: "Notification" }} />
-      <List reading={!wide}>
+      {navigation.buttons ? (
+        <Stack.Toolbar placement="right">{navigation.buttons}</Stack.Toolbar>
+      ) : null}
+      <List key={id} reading={!wide}>
         {state.kind === "loaded" ? (
           <InboxDetailContent
             detail={state.detail}
@@ -430,6 +450,7 @@ export default function InboxDetailScreen() {
             reply={reply}
             submitted={state.submitted}
             submitting={state.submitting}
+            touchHandlers={navigation.touchHandlers}
           />
         ) : state.kind === "loading" ? (
           <LoadingState />
@@ -457,6 +478,7 @@ function InboxDetailContent({
   submitting,
   refreshing,
   submitted,
+  touchHandlers,
   onDismiss,
   onReply,
   onRespond,
@@ -467,6 +489,7 @@ function InboxDetailContent({
   submitting: boolean;
   refreshing: boolean;
   submitted: SubmittedOutcome | null;
+  touchHandlers?: NotificationTouchHandlers;
   onDismiss: () => void;
   onReply: (value: string) => void;
   onRespond: (action: "approve" | "deny" | "yes" | "no" | "reply") => void;
@@ -478,22 +501,28 @@ function InboxDetailContent({
 
   return (
     <>
-      <View accessibilityLabel={spoken(item.sourceName, occurred)} accessible style={styles.source}>
-        <SourceAvatar name={item.sourceName} size={32} url={item.sourceImageUrl} />
-        <View style={styles.sourceCopy}>
-          <Text variant="subheadline" weight="600">
-            {item.sourceName}
-          </Text>
-          <Text color="tertiaryLabel" variant="footnote">
-            {occurred}
-          </Text>
+      <View {...touchHandlers}>
+        <View
+          accessibilityLabel={spoken(item.sourceName, occurred)}
+          accessible
+          style={styles.source}
+        >
+          <SourceAvatar name={item.sourceName} size={32} url={item.sourceImageUrl} />
+          <View style={styles.sourceCopy}>
+            <Text variant="subheadline" weight="600">
+              {item.sourceName}
+            </Text>
+            <Text color="tertiaryLabel" variant="footnote">
+              {occurred}
+            </Text>
+          </View>
         </View>
-      </View>
 
-      <Text accessibilityRole="header" selectable style={styles.title} variant="title2">
-        {item.title}
-      </Text>
-      {item.body ? <BodyText body={item.body} /> : null}
+        <Text accessibilityRole="header" selectable style={styles.title} variant="title2">
+          {item.title}
+        </Text>
+      </View>
+      {item.body ? <BodyText body={item.body} touchHandlers={touchHandlers} /> : null}
 
       {item.imageUrl ? (
         <Image

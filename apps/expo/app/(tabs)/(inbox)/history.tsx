@@ -131,9 +131,14 @@ export default function HistoryScreen() {
   const current = historyFilterOption(filter);
   const separatorInset = margin + HISTORY_AVATAR + metrics.rowAccessoryGap;
 
+  const navigationIds = JSON.stringify(
+    items.filter((item) => item.kind === "notification").map((item) => item.id),
+  );
   const renderItem = useCallback(
-    ({ item }: { item: InboxActivityDto }) => <HistoryRow item={item} margin={margin} />,
-    [margin],
+    ({ item }: { item: InboxActivityDto }) => (
+      <HistoryRow item={item} margin={margin} navigationIds={navigationIds} />
+    ),
+    [margin, navigationIds],
   );
   const Separator = useCallback(() => <PlainSeparator inset={separatorInset} />, [separatorInset]);
 

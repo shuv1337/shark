@@ -86,10 +86,10 @@ describe("inbox pages", () => {
   /** What the server would answer right now, as actions change it. */
   let unread = 3;
 
-  const mount = async (path: string) => {
+  const mount = async (path: string, state?: unknown) => {
     await act(async () =>
       root.render(
-        <MemoryRouter initialEntries={[path]}>
+        <MemoryRouter initialEntries={[{ pathname: path, state }]}>
           <Routes>
             <Route element={<Inbox />} path="/inbox" />
             <Route element={<Inbox />} path="/inbox/:id" />
@@ -104,7 +104,10 @@ describe("inbox pages", () => {
     if (!element) throw new Error("Nothing to click");
     await act(async () => (element as HTMLElement).click());
   };
-  const row = () => container.querySelector(`a[href='/inbox/${encodeURIComponent(item.id)}']`);
+  const row = () => {
+    const link = container.querySelector(`a[href='/inbox/${encodeURIComponent(item.id)}']`);
+    return link?.closest("[hidden]") ? null : link;
+  };
   const back = () =>
     [...container.querySelectorAll("button")].find((node) => node.textContent?.trim() === "Inbox");
 
@@ -168,6 +171,59 @@ describe("inbox pages", () => {
     expect(row()).toBeNull();
   });
 
+  it("steps through the opening filter across read receipts and returns in one Back", async () => {
+    const older = {
+      ...item,
+      id: "ibox:event:older",
+      kind: "notification" as const,
+      title: "Older notification",
+      action: null,
+    };
+    vi.mocked(api.listInbox).mockResolvedValue({
+      items: [item, older],
+      nextCursor: null,
+      unresolvedCount: 1,
+    });
+    vi.mocked(api.getInboxItem).mockImplementation(async (id) => ({
+      ...detail,
+      item: id === older.id ? older : item,
+    }));
+    const previous = () =>
+      container.querySelector<HTMLButtonElement>('[aria-label="Previous notification"]');
+    const next = () =>
+      container.querySelector<HTMLButtonElement>('[aria-label="Next notification"]');
+    await mount("/inbox");
+    await click(button("Failed"));
+    await click(row());
+    expect(previous()?.disabled).toBe(true);
+
+    vi.mocked(api.listInbox).mockResolvedValue({
+      items: [older],
+      nextCursor: null,
+      unresolvedCount: 0,
+    });
+    await click(next());
+    const heading = [...container.querySelectorAll("h1")].find((node) => !node.closest("[hidden]"));
+    expect(heading?.textContent).toBe(older.title);
+    expect(api.markInboxItemRead).toHaveBeenCalledWith(older.id);
+    expect(next()?.disabled).toBe(true);
+    const swipeRight = async (startX: number) => {
+      const touch = { bubbles: true, pointerType: "touch", pointerId: 1, isPrimary: true };
+      await act(async () => {
+        heading?.dispatchEvent(new PointerEvent("pointerdown", { ...touch, clientX: startX }));
+        heading?.dispatchEvent(new PointerEvent("pointerup", { ...touch, clientX: startX + 90 }));
+      });
+    };
+    await swipeRight(12);
+    expect(api.getInboxItem).toHaveBeenLastCalledWith(older.id);
+    await swipeRight(150);
+    expect(api.getInboxItem).toHaveBeenLastCalledWith(item.id);
+    await click(next());
+    await click(back());
+    expect(button("Failed")?.getAttribute("aria-pressed")).toBe("true");
+    expect(container.querySelector('[aria-label="Notification navigation"]')).toBeNull();
+  });
+
   it("goes back to the list it came from", async () => {
     await mount("/inbox");
     await click(row());
@@ -185,6 +241,23 @@ describe("inbox pages", () => {
     // Nothing to pop: a push deep link is the first entry in the history.
     await click(back());
     expect(row()).not.toBeNull();
+  });
+
+  it("does not mount a background Inbox on a detail reload with saved navigation", async () => {
+    await mount(`/inbox/${encodeURIComponent(item.id)}`, {
+      navigationIds: [item.id, "ibox:older"],
+    });
+    expect(api.listInbox).not.toHaveBeenCalled();
+    expect(api.listLiveActivities).not.toHaveBeenCalled();
+    expect(container.querySelector('[aria-label="Next notification"]')).not.toBeNull();
+    await click(back());
+    expect(api.listInbox).toHaveBeenCalledOnce();
+  });
+
+  it("ignores a malformed saved navigation snapshot", async () => {
+    await mount(`/inbox/${encodeURIComponent(item.id)}`, { navigationIds: { id: item.id } });
+    expect(container.textContent).toContain("Production approval");
+    expect(container.querySelector('[aria-label="Notification navigation"]')).toBeNull();
   });
 
   it("names the problem when an item cannot be loaded", async () => {

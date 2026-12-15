@@ -1,5 +1,6 @@
 import {
   INBOX_UNFILED_PROJECT,
+  type InboxNotificationDetailDto,
   type InboxNotificationPageDto,
   type InboxNotificationSummaryDto,
   type InboxProjectSummaryDto,
@@ -9,35 +10,58 @@ import { api } from "../lib/api";
 import { offlineProps, useOffline } from "../lib/connection";
 import { ErrorText } from "./DashboardKit";
 import { IconChevronDown, IconExternalLink } from "./icons";
+import { NotificationNavigation } from "./NotificationNavigation";
 import { focusRing, quietButton, rowButton } from "./ui";
 
 // Project notification IDs and durable Inbox IDs are different. In particular,
 // a webhook can be represented by an interaction in the history feed.
-function Notification({ item, onRead }: { item: InboxNotificationSummaryDto; onRead: () => void }) {
+function Notification({
+  item,
+  onRead,
+  onOpen,
+  onClose,
+  onMarkingChange,
+}: {
+  item: InboxNotificationSummaryDto;
+  onRead: () => void;
+  onOpen?: () => void;
+  onClose?: () => void;
+  onMarkingChange?: (marking: boolean) => void;
+}) {
   const offline = useOffline();
-  const [body, setBody] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [detail, setDetail] = useState<InboxNotificationDetailDto | null>(null);
+  const body = detail?.body ?? null;
+  const read = Boolean(detail?.readAt || item.readAt);
+  const [busy, setBusy] = useState(Boolean(onClose));
   const [error, setError] = useState<string | null>(null);
   const detailId = useId();
 
-  const toggle = async () => {
-    if (body !== null) {
-      setBody(null);
-      return;
-    }
+  const load = useCallback(async () => {
     setBusy(true);
     setError(null);
     try {
       const { notification } = await api.getInboxNotification(item.id);
-      setBody(notification.body);
+      setDetail(notification);
     } catch {
       setError("Couldn’t load this notification. Try again.");
     } finally {
       setBusy(false);
     }
+  }, [item.id]);
+
+  const reading = Boolean(onClose);
+  useEffect(() => {
+    if (reading) void load();
+  }, [load, reading]);
+
+  const toggle = () => {
+    if (onOpen) onOpen();
+    else if (body !== null) onClose?.();
+    else void load();
   };
 
   const markRead = async () => {
+    onMarkingChange?.(true);
     setBusy(true);
     setError(null);
     try {
@@ -47,6 +71,7 @@ function Notification({ item, onRead }: { item: InboxNotificationSummaryDto; onR
       setError("Couldn’t mark this notification as read. Try again.");
     } finally {
       setBusy(false);
+      onMarkingChange?.(false);
     }
   };
 
@@ -56,11 +81,11 @@ function Notification({ item, onRead }: { item: InboxNotificationSummaryDto; onR
         <button
           type="button"
           aria-controls={body !== null ? detailId : undefined}
-          aria-expanded={body !== null}
+          aria-expanded={reading && body !== null}
           disabled={busy}
           {...offlineProps(offline && body === null)}
           className={`min-w-0 flex-1 rounded-lg text-left ${focusRing}`}
-          onClick={() => void toggle()}
+          onClick={toggle}
         >
           <span className="block truncate text-sm font-medium text-ink">{item.title}</span>
           <span className="block truncate text-xs text-ink-subtle">{item.sourceName}</span>
@@ -70,13 +95,13 @@ function Notification({ item, onRead }: { item: InboxNotificationSummaryDto; onR
         </button>
         <button
           type="button"
-          aria-label={`Mark ${item.title} as read`}
+          aria-label={read ? `${item.title} is read` : `Mark ${item.title} as read`}
           className={rowButton}
-          disabled={busy}
+          disabled={busy || read}
           {...offlineProps(offline)}
           onClick={() => void markRead()}
         >
-          Mark read
+          {read ? "Read" : "Mark read"}
         </button>
       </div>
       {body !== null ? (
@@ -89,7 +114,9 @@ function Notification({ item, onRead }: { item: InboxNotificationSummaryDto; onR
           ) : null}
         </div>
       ) : null}
-      <ErrorText>{offline ? null : error}</ErrorText>
+      <ErrorText>
+        {offline && reading && body === null ? "Reconnect to load this notification." : error}
+      </ErrorText>
     </li>
   );
 }
@@ -97,9 +124,11 @@ function Notification({ item, onRead }: { item: InboxNotificationSummaryDto; onR
 function UnreadProject({
   project,
   onRead,
+  onOpen,
 }: {
   project: InboxProjectSummaryDto;
   onRead: () => void;
+  onOpen: (items: InboxNotificationSummaryDto[], id: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const offline = useOffline();
@@ -180,7 +209,12 @@ function UnreadProject({
           {page ? (
             <ul className="divide-y divide-line">
               {page.items.map((item) => (
-                <Notification key={item.id} item={item} onRead={onRead} />
+                <Notification
+                  key={item.id}
+                  item={item}
+                  onOpen={() => onOpen(page.items, item.id)}
+                  onRead={onRead}
+                />
               ))}
             </ul>
           ) : null}
@@ -225,23 +259,94 @@ function UnreadProject({
 
 export function UnreadProjects({
   projects,
+  bulkReadRevision,
   onRead,
+  onReadingChange,
 }: {
   projects: InboxProjectSummaryDto[];
+  bulkReadRevision: number;
   onRead: () => void;
+  onReadingChange: (reading: boolean) => void;
 }) {
+  const offline = useOffline();
+  const [marking, setMarking] = useState(false);
+  const [reader, setReader] = useState<{
+    projectName: string;
+    items: InboxNotificationSummaryDto[];
+    id: string;
+  } | null>(null);
+  const reading = reader?.items.find((item) => item.id === reader.id);
+  const close = () => {
+    setReader(null);
+    onReadingChange(false);
+  };
+  if (!reader && !projects.length) return null;
+
   return (
     <section className="mt-6" aria-label="Unread projects">
-      <h2 className="text-base font-semibold text-ink">Projects</h2>
-      <ul className="mt-2 divide-y divide-line border-y border-line">
-        {projects.map((project) => (
-          <UnreadProject
-            key={project.projectId ?? INBOX_UNFILED_PROJECT}
-            project={project}
-            onRead={onRead}
-          />
-        ))}
-      </ul>
+      {reader && reading ? (
+        <NotificationNavigation
+          ids={reader.items.map((item) => item.id)}
+          id={reading.id}
+          disabled={offline || marking}
+          onOpen={(id) => setReader({ ...reader, id })}
+          back={
+            <button
+              className={`${quietButton} min-w-0 max-w-full`}
+              disabled={marking}
+              type="button"
+              onClick={close}
+            >
+              <span className="truncate">Back to {reader.projectName}</span>
+            </button>
+          }
+        >
+          <ul>
+            <Notification
+              // Reload the current detail after a bulk receipt without replacing the snapshot.
+              key={`${reading.id}:${bulkReadRevision}`}
+              item={reading}
+              onClose={close}
+              onMarkingChange={setMarking}
+              onRead={() => {
+                const readAt = new Date().toISOString();
+                setReader(
+                  (current) =>
+                    current && {
+                      ...current,
+                      items: current.items.map((item) =>
+                        item.id === reading.id ? { ...item, readAt } : item,
+                      ),
+                    },
+                );
+                onRead();
+              }}
+            />
+          </ul>
+        </NotificationNavigation>
+      ) : null}
+      <div hidden={Boolean(reader)}>
+        <h2 className="text-base font-semibold text-ink">Projects</h2>
+        <ul className="mt-2 divide-y divide-line border-y border-line">
+          {projects.map((project) => (
+            <UnreadProject
+              key={project.projectId ?? INBOX_UNFILED_PROJECT}
+              project={project}
+              onOpen={(items, id) => {
+                // The active summary can disappear as its last unread item is read.
+                // Keep the reader above that summary so its navigation survives.
+                setReader({
+                  projectName: project.name,
+                  items: [...new Map(items.map((item) => [item.id, item])).values()],
+                  id,
+                });
+                onReadingChange(true);
+              }}
+              onRead={onRead}
+            />
+          ))}
+        </ul>
+      </div>
     </section>
   );
 }

@@ -17,6 +17,7 @@ const MIN_HEIGHT = 76;
 
 export interface NotificationRowProps {
   item: InboxNotificationSummaryDto;
+  navigationIds: string;
   /** The plain list's screen margin, so rows line up with the title. */
   margin: number;
   onToggleRead: (item: InboxNotificationSummaryDto) => void;
@@ -32,6 +33,7 @@ export interface NotificationRowProps {
  */
 export const NotificationRow = memo(function NotificationRow({
   item,
+  navigationIds,
   margin,
   onToggleRead,
   onOpenLink,
@@ -85,7 +87,7 @@ export const NotificationRow = memo(function NotificationRow({
   return (
     <MenuLink
       actions={actions}
-      href={{ pathname: "/notification/[id]", params: { id: item.id } }}
+      href={{ pathname: "/notification/[id]", params: { id: item.id, navigationIds } }}
       preview
     >
       <Cell

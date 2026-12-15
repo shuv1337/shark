@@ -22,7 +22,7 @@ interface PendingConfirm {
  *   const { confirm, dialog } = useConfirm();
  *   if (!(await confirm({ title, message, confirmLabel: "Delete", destructive: true }))) return;
  */
-export function useConfirm() {
+export function useConfirm(active = true) {
   const [pending, setPending] = useState<PendingConfirm | null>(null);
 
   const confirm = useCallback(
@@ -38,15 +38,23 @@ export function useConfirm() {
     [],
   );
 
-  const dialog = pending ? (
-    <ConfirmDialog
-      options={pending.options}
-      onClose={(value) => {
-        pending.resolve(value);
-        setPending(null);
-      }}
-    />
-  ) : null;
+  useEffect(() => {
+    if (!active && pending) {
+      pending.resolve(false);
+      setPending(null);
+    }
+  }, [active, pending]);
+
+  const dialog =
+    active && pending ? (
+      <ConfirmDialog
+        options={pending.options}
+        onClose={(value) => {
+          pending.resolve(value);
+          setPending((current) => (current === pending ? null : current));
+        }}
+      />
+    ) : null;
 
   return { confirm, dialog };
 }

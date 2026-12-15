@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { useNavigate, useParams } from "react-router";
 import { SkeletonList } from "../components/DashboardKit";
 import { InboxDetailView, InboxPanel } from "../components/InboxPanel";
@@ -18,6 +18,11 @@ export function Inbox() {
   const { id } = useParams();
   const { data: session, isPending } = useSession();
   const navigate = useNavigate();
+  const listUser = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!id) listUser.current = session?.user.id ?? null;
+  }, [id, session?.user.id]);
 
   useEffect(() => {
     // navigate() can return a promise; the router owns navigation errors.
@@ -32,19 +37,16 @@ export function Inbox() {
     );
   }
 
-  if (id) {
-    return (
-      <main className={`${PAGE_COLUMN} flex-1 pt-6 pb-16`}>
-        <InboxDetailView id={id} />
-      </main>
-    );
-  }
-
   return (
-    <main className={`${PAGE_COLUMN} flex-1 pt-10 pb-16`}>
-      <InboxPanel key={session.user.id} userId={session.user.id}>
-        <LiveActivitiesSection />
-      </InboxPanel>
+    <main className={`${PAGE_COLUMN} flex-1 ${id ? "pt-6 pb-16" : "pt-10 pb-16"}`}>
+      {!id || listUser.current === session.user.id ? (
+        <div hidden={Boolean(id)}>
+          <InboxPanel active={!id} key={session.user.id} userId={session.user.id}>
+            <LiveActivitiesSection />
+          </InboxPanel>
+        </div>
+      ) : null}
+      {id ? <InboxDetailView key={session.user.id} id={id} /> : null}
     </main>
   );
 }

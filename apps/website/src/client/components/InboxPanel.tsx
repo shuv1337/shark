@@ -18,6 +18,7 @@ import { ActivityLogSection } from "./ActivityLog";
 import { useConfirm } from "./ConfirmDialog";
 import { EmptyState, ErrorText, InlineCode, SkeletonList } from "./DashboardKit";
 import { IconCheck, IconChevronDown, IconExternalLink } from "./icons";
+import { NotificationNavigation } from "./NotificationNavigation";
 import { UnreadProjects } from "./UnreadProjects";
 import { focusRing, quietButton, rowButton, secondaryButton } from "./ui";
 
@@ -89,15 +90,27 @@ const EMPTY_COPY: Record<InboxFilter, { title: string; body: React.ReactNode }> 
   },
 };
 
-export function InboxPanel({ userId, children }: { userId: string; children?: React.ReactNode }) {
+export function InboxPanel({
+  userId,
+  active = true,
+  children,
+}: {
+  userId: string;
+  active?: boolean;
+  children?: React.ReactNode;
+}) {
   const preference = `hark.inbox.filter.${userId}`;
   const [view, setView] = useState<InboxView>(() => initialView(preference));
   const unread = view === "unread";
+  const [readingProject, setReadingProject] = useState(false);
+  const [bulkReadRevision, setBulkReadRevision] = useState(0);
   const [projects, setProjects] = useState<InboxProjectsDto | null>(null);
   const [confirmedEmpty, setConfirmedEmpty] = useState(false);
   const [projectError, setProjectError] = useState<string | null>(null);
   const selectView = (next: InboxView) => {
+    if (next === view) return;
     setView(next);
+    setReadingProject(false);
     try {
       localStorage.setItem(preference, next === "unread" ? "unread" : "all");
     } catch {
@@ -113,12 +126,14 @@ export function InboxPanel({ userId, children }: { userId: string; children?: Re
   const [markingRead, setMarkingRead] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const listRequest = useRef(0);
+  const activeRef = useRef(active);
+  activeRef.current = active;
   const filter: InboxFilter | null =
     view === "activity" ? null : view === "unread" ? "needs_action" : view;
   // The filter remains usable offline. Read receipts require a connection.
   const offline = useOffline();
   const { inboxUnread } = useNavCounts(userId);
-  const { confirm, dialog } = useConfirm();
+  const { confirm, dialog } = useConfirm(active);
 
   const load = useCallback(
     async (cursor?: string | null, initial = false) => {
@@ -183,8 +198,8 @@ export function InboxPanel({ userId, children }: { userId: string; children?: Re
   // The shell stays subscribed across navigation. Recheck on Inbox entry
   // because every visible row can be read while older items are still unread.
   useEffect(() => {
-    void refreshInboxCounts("entry");
-  }, []);
+    if (active) void refreshInboxCounts("entry");
+  }, [active]);
 
   const currentLoad = useRef<typeof load | null>(null);
   useEffect(() => {
@@ -203,7 +218,18 @@ export function InboxPanel({ userId, children }: { userId: string; children?: Re
     };
   }, [load]);
 
-  useEffect(() => subscribeToInboxUpdates(() => void load()), [load]);
+  const covered = useRef(false);
+  useEffect(() => {
+    if (!active) {
+      covered.current = true;
+      return;
+    }
+    if (covered.current) {
+      covered.current = false;
+      void load();
+    }
+    return subscribeToInboxUpdates(() => void load());
+  }, [active, load]);
 
   // subscribeToInboxUpdates already reloads on reconnect. Clear the errors
   // hidden by the offline banner while that request is in flight.
@@ -229,12 +255,16 @@ export function InboxPanel({ userId, children }: { userId: string; children?: Re
         "This includes notifications, interactions and Live Activities across all projects and Other, even outside this filter. Pending requests will stay open.",
       confirmLabel: "Mark all as read",
     });
-    if (!confirmed || !currentLoad.current || isOffline()) return;
+    if (!confirmed || !activeRef.current || !currentLoad.current || isOffline()) return;
     setMarkingRead(true);
     try {
       await api.markAllInboxRead();
+      setBulkReadRevision((revision) => revision + 1);
       // The shared badge outlives this panel. Reload only the currently mounted list.
-      await Promise.all([currentLoad.current?.(), refreshInboxCounts()]);
+      await Promise.all([
+        activeRef.current ? currentLoad.current?.() : undefined,
+        refreshInboxCounts(),
+      ]);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not mark the inbox as read");
     } finally {
@@ -246,8 +276,9 @@ export function InboxPanel({ userId, children }: { userId: string; children?: Re
   const hasUnread =
     inboxUnread > 0 || items.some((item) => !item.readAt) || visibleProjects.length > 0;
   const noUnreadRows = unread && !items.length && !unresolvedCount && !visibleProjects.length;
-  const inboxZero = noUnreadRows && confirmedEmpty;
+  const inboxZero = noUnreadRows && confirmedEmpty && !readingProject;
   const empty = filter ? EMPTY_COPY[filter] : null;
+  const navigationIds = [...new Set(items.map((item) => item.id))];
 
   return (
     <section aria-labelledby="inbox-heading">
@@ -323,7 +354,7 @@ export function InboxPanel({ userId, children }: { userId: string; children?: Re
         })}
       </fieldset>
 
-      {view === "activity" ? <ActivityLogSection /> : null}
+      {active && view === "activity" ? <ActivityLogSection /> : null}
 
       {filter ? (
         <>
@@ -382,7 +413,7 @@ export function InboxPanel({ userId, children }: { userId: string; children?: Re
             <ol className="mt-4 divide-y divide-line border-y border-line">
               {items.map((item) => (
                 <li key={item.id}>
-                  <InboxRow item={item} to={inboxItemPath(item.id)} />
+                  <InboxRow item={item} navigationIds={navigationIds} to={inboxItemPath(item.id)} />
                 </li>
               ))}
             </ol>
@@ -405,9 +436,11 @@ export function InboxPanel({ userId, children }: { userId: string; children?: Re
               {projectError}
             </p>
           ) : null}
-          {unread && visibleProjects.length > 0 ? (
+          {unread ? (
             <UnreadProjects
               projects={visibleProjects}
+              bulkReadRevision={bulkReadRevision}
+              onReadingChange={setReadingProject}
               onRead={() => {
                 void currentLoad.current?.();
                 void refreshInboxCounts();
@@ -417,7 +450,7 @@ export function InboxPanel({ userId, children }: { userId: string; children?: Re
         </>
       ) : null}
       {dialog}
-      {!unread ? children : null}
+      {active && !unread ? children : null}
     </section>
   );
 }
@@ -427,10 +460,19 @@ export function inboxItemPath(id: string): string {
   return `/inbox/${encodeURIComponent(id)}`;
 }
 
-export function InboxRow({ item, to }: { item: InboxItemDto; to: string }) {
+export function InboxRow({
+  item,
+  to,
+  navigationIds,
+}: {
+  item: InboxItemDto;
+  to: string;
+  navigationIds?: string[];
+}) {
   return (
     <Link
       className={`group flex w-full items-start gap-3 rounded-lg py-4 text-left transition-colors hover:bg-accent-wash ${focusRing}`}
+      state={navigationIds ? { navigationIds } : undefined}
       to={to}
     >
       <InboxAvatar item={item} />
@@ -493,6 +535,38 @@ function InboxAvatar({ item }: { item: InboxItemDto }) {
 export function InboxDetailView({ id }: { id: string }) {
   const navigate = useNavigate();
   const location = useLocation();
+  const navigationIds: unknown = location.state?.navigationIds;
+  const [locked, setLocked] = useState(false);
+
+  return (
+    <NotificationNavigation
+      id={id}
+      ids={navigationIds}
+      disabled={locked}
+      onOpen={(next) => {
+        void navigate(inboxItemPath(next), { replace: true, state: location.state });
+        window.scrollTo(0, 0);
+      }}
+      back={
+        <button
+          className={`${quietButton} -ml-3`}
+          onClick={() => {
+            if (location.key === "default") void navigate("/inbox");
+            else void navigate(-1);
+          }}
+          type="button"
+        >
+          <IconChevronDown className="size-4 rotate-90" />
+          Inbox
+        </button>
+      }
+    >
+      <InboxDetailItem key={id} id={id} onLock={setLocked} />
+    </NotificationNavigation>
+  );
+}
+
+function InboxDetailItem({ id, onLock }: { id: string; onLock: (locked: boolean) => void }) {
   const [detail, setDetail] = useState<InboxDetailDto | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -500,30 +574,39 @@ export function InboxDetailView({ id }: { id: string }) {
   const { confirm, dialog } = useConfirm();
   const offline = useOffline();
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const value = await api.getInboxItem(id);
-      setDetail(value);
-      setError(null);
-      // Opening an item is reading it, so the badge drops as soon as the
-      // server agrees it has been read.
-      if (!value.item.readAt) {
-        void api
-          .markInboxItemRead(id)
-          .then(() => refreshInboxCounts())
-          .catch(() => {});
+  useEffect(() => {
+    let current = true;
+    const load = async () => {
+      try {
+        const value = await api.getInboxItem(id);
+        if (!current) return;
+        setDetail(value);
+        setError(null);
+        // Opening an item is reading it, so the badge drops as soon as the
+        // server agrees it has been read.
+        if (!value.item.readAt) {
+          void api
+            .markInboxItemRead(id)
+            .then(() => refreshInboxCounts())
+            .catch(() => {});
+        }
+      } catch (reason) {
+        if (current)
+          setError(reason instanceof Error ? reason.message : "Could not load this notification");
+      } finally {
+        if (current) setLoading(false);
       }
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not load this notification");
-    } finally {
-      setLoading(false);
-    }
+    };
+    void load();
+    return () => {
+      current = false;
+    };
   }, [id]);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    onLock(!!dialog || dismissing);
+    return () => onLock(false);
+  }, [dialog, dismissing, onLock]);
 
   const dismiss = async (interactionId: string) => {
     const confirmed = await confirm({
@@ -555,22 +638,6 @@ export function InboxDetailView({ id }: { id: string }) {
 
   return (
     <>
-      <button
-        className={`${quietButton} mb-5 -ml-3`}
-        onClick={() => {
-          // Going back keeps the list's filter and scroll. A push deep link or
-          // a typed URL is the first entry in the history (`key: "default"`),
-          // with nothing to pop, so that lands on the inbox instead.
-          // navigate() can return a promise; the router owns navigation errors.
-          if (location.key === "default") void navigate("/inbox");
-          else void navigate(-1);
-        }}
-        type="button"
-      >
-        <IconChevronDown className="size-4 rotate-90" />
-        Inbox
-      </button>
-
       {loading && !detail ? (
         <SkeletonList label="Loading this notification" rowClassName="h-16" rows={4} />
       ) : null}
