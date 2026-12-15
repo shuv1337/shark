@@ -23,6 +23,28 @@ both the draft and the PR.
 
 ## Source baseline
 
+- 2026-12-14, 4:39 PM PST — #198 and #200 at
+  `c372ef5efbe881d94e0ff28da0c6b1189739ef03`, previous
+  `e55c8ef2cf2c6ba89deb461020de3efea792d8bb`
+  - [Publisher run 49429767258](https://github.com/shuv1337/shark/actions/runs/49429767258)
+    passed verification and attested the image with digest
+    `sha256:d12491817aaae5c32b2da90e462c8e2c108d0c4537015c3af789eb21afbd8463`.
+  - All four installed helpers matched the reviewed source. Before promotion, the deploy
+    helper verified the SQLite checkpoint and a byte-for-byte restore of encrypted Restic
+    snapshot `452c5ff2040c`. No migration changes or rollback. The previous image is retained.
+  - The running image ID and OCI revision matched the recorded release. The container was
+    healthy with zero restarts and no errors in the startup logs. Loopback and public
+    `/api/health` returned 200 with `{"ok":true}`. Anonymous requests to `/`, `/board`,
+    `/inbox`, `/api/inbox/projects`, `/api/inbox/counts`, `/settings` and `/mcp` returned 401.
+    An anonymous `/assets/missing.js` request also returned 401 as covered by the static route
+    test. `/api/nope`, `/foo/bar.json`, `/robots.txt` and `/sitemap.xml` returned 404.
+  - Authenticated dashboard, live notification and device checks were outside this release
+    verification. The previous release passed device acceptance on build 6.
+  - iOS 1.0.0 (7) from the same SHA was archived with Xcode 27.2 (27B52). The universal
+    iPhone/iPad app, embedded Watch app, widgets and notification service passed strict
+    signature, profile, entitlement and build number checks. Apple validation passed.
+    App Store Connect reported the uploaded build as `VALID` and `IN_BETA_TESTING`, and the
+    build was listed in the internal Shuv Testers group. Device acceptance is pending.
 - 2026-12-12, 12:58 AM PST — #189, #191, #190, #193 and #195 at
   `e55c8ef2cf2c6ba89deb461020de3efea792d8bb`; previous
   `29a3deb946f34fac59c748392761168de0988b07`
