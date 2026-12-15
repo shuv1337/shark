@@ -11,6 +11,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { StyleSheet, View } from "react-native";
 import { AppIcon } from "../../../../src/components/app-icon";
 import { BodyText } from "../../../../src/components/inbox/body-text";
+import { useNotificationNavigation } from "../../../../src/components/inbox/notification-navigation";
 import { api, classifyNotificationDetailFailure } from "../../../../src/lib/api";
 import { changeUnreadCount } from "../../../../src/lib/app-directory";
 import { useSession } from "../../../../src/lib/auth";
@@ -77,7 +78,7 @@ export default function NotificationDetailScreen() {
   // At accessibility sizes the 680-pt column leaves about 30 characters a
   // line on iPad, so the text uses the full width (as the Inbox does).
   const wide = useStackedRows();
-  const params = useLocalSearchParams<{ id: string }>();
+  const params = useLocalSearchParams<{ id: string; navigationIds?: string }>();
   const compositeId = typeof params.id === "string" ? params.id : "";
 
   const [notification, setNotification] = useState<InboxNotificationDetailDto | null>(null);
@@ -251,6 +252,17 @@ export default function NotificationDetailScreen() {
     });
   };
 
+  const navigation = useNotificationNavigation(
+    compositeId,
+    params.navigationIds,
+    (id) =>
+      router.replace({
+        pathname: "/notification/[id]",
+        params: { id, navigationIds: params.navigationIds },
+      }),
+    signedIn && focused && !previewed,
+  );
+
   if (!sessionPending && !signedIn) return <Redirect href="/" />;
 
   const read = notification?.readAt != null;
@@ -266,12 +278,13 @@ export default function NotificationDetailScreen() {
       */}
       {previewed ? null : (
         <Stack.Toolbar placement="right">
+          {navigation.buttons}
           <Stack.Toolbar.Button hidden={!notification && !loading} onPress={() => toggleRead()}>
             {notification && !read ? "Mark as Read" : "Mark as Unread"}
           </Stack.Toolbar.Button>
         </Stack.Toolbar>
       )}
-      <List reading={!wide}>
+      <List key={compositeId} reading={!wide} {...navigation.touchHandlers}>
         {notification ? (
           <NotificationContent notification={notification} />
         ) : loading ? (

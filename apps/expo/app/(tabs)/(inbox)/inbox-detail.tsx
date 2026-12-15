@@ -1,8 +1,9 @@
 import type { InboxDetailDto } from "@hark/contracts";
-import { Redirect, Stack, useIsFocused, useLocalSearchParams } from "expo-router";
+import { Redirect, Stack, useIsFocused, useLocalSearchParams, useRouter } from "expo-router";
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { Alert, AppState, Image, StyleSheet, TextInput, useColorScheme, View } from "react-native";
 import { BodyText } from "../../../src/components/inbox/body-text";
+import { useNotificationNavigation } from "../../../src/components/inbox/notification-navigation";
 import { activityItemStateLabel } from "../../../src/lib/activity-feed";
 import { ApiError, api } from "../../../src/lib/api";
 import { getDirectoryGeneration, refreshDirectory } from "../../../src/lib/app-directory";
@@ -72,7 +73,8 @@ export default function InboxDetailScreen() {
   const signedIn = Boolean(session || isSimulatorPreview);
   const focused = useIsFocused();
   const wide = useStackedRows();
-  const params = useLocalSearchParams<{ id?: string }>();
+  const router = useRouter();
+  const params = useLocalSearchParams<{ id?: string; navigationIds?: string }>();
   const id = typeof params.id === "string" ? params.id : "";
 
   const [state, dispatch] = useReducer(reduceInboxDetail, id, initialInboxDetailState);
@@ -413,12 +415,26 @@ export default function InboxDetailScreen() {
     ]);
   };
 
+  const navigation = useNotificationNavigation(
+    id,
+    params.navigationIds,
+    (nextId) =>
+      router.replace({
+        pathname: "/inbox-detail",
+        params: { id: nextId, navigationIds: params.navigationIds },
+      }),
+    signedIn && focused && !(state.kind === "loaded" && state.submitting),
+  );
+
   if (!sessionPending && !signedIn) return <Redirect href="/" />;
 
   return (
     <>
       <Stack.Screen options={{ title: "Notification" }} />
-      <List reading={!wide}>
+      {navigation.buttons ? (
+        <Stack.Toolbar placement="right">{navigation.buttons}</Stack.Toolbar>
+      ) : null}
+      <List key={id} reading={!wide} {...navigation.touchHandlers}>
         {state.kind === "loaded" ? (
           <InboxDetailContent
             detail={state.detail}

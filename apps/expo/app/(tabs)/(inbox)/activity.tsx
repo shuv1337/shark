@@ -233,7 +233,8 @@ export default function ActivityScreen() {
 
   const openDetail = useCallback(
     (item: InboxItemDto) => {
-      router.push({ pathname: "/inbox-detail", params: { id: item.id } });
+      const navigationIds = JSON.stringify(itemsRef.current.map((entry) => entry.id));
+      router.push({ pathname: "/inbox-detail", params: { id: item.id, navigationIds } });
     },
     [router],
   );

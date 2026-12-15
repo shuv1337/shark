@@ -332,6 +332,24 @@ describe("live inbox refresh", () => {
     await click("NoticeAgentPreview");
     expect(container.textContent).toContain("Full text");
     expect(api.markNotificationRead).not.toHaveBeenCalled();
+    vi.mocked(api.getInboxNotification).mockResolvedValueOnce({
+      notification: {
+        ...notification,
+        id: "event:older",
+        title: "Older",
+        body: "Older full text",
+        summary: null,
+        status: "accepted",
+      },
+    });
+    expect(button("Previous").disabled).toBe(true);
+    await click("Next");
+    expect(api.getInboxNotification).toHaveBeenLastCalledWith("event:older");
+    expect(container.textContent).toContain("Older full text");
+    expect(button("Next").disabled).toBe(true);
+    await click("Previous");
+    expect(api.getInboxNotification).toHaveBeenLastCalledWith(notification.id);
+    expect(api.markNotificationRead).not.toHaveBeenCalled();
     vi.mocked(api.markNotificationRead).mockResolvedValue({ ok: true });
     vi.mocked(api.listInboxProjects).mockResolvedValue({
       projects: [project(null, 1)],

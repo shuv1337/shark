@@ -347,17 +347,20 @@ export default function ProjectScreen() {
   const emptyProject =
     status !== "loading" && status !== "error" && !unreadOnly && items.length === 0;
 
+  // Keep the visible order with the detail route while read receipts refresh this list.
+  const navigationIds = JSON.stringify(items.map((item) => item.id));
   const renderItem = useCallback(
     ({ item }: { item: InboxNotificationSummaryDto }) => (
       <NotificationRow
         item={item}
         margin={margin}
+        navigationIds={navigationIds}
         onOpenApp={onOpenApp}
         onOpenLink={onOpenLink}
         onToggleRead={onToggleRead}
       />
     ),
-    [margin, onOpenApp, onOpenLink, onToggleRead],
+    [margin, navigationIds, onOpenApp, onOpenLink, onToggleRead],
   );
   const separatorInset = margin + NOTIFICATION_DOT_COLUMN + NOTIFICATION_DOT_GAP;
   const Separator = useCallback(() => <PlainSeparator inset={separatorInset} />, [separatorInset]);

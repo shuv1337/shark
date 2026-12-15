@@ -9,22 +9,29 @@ import { api } from "../lib/api";
 import { offlineProps, useOffline } from "../lib/connection";
 import { ErrorText } from "./DashboardKit";
 import { IconChevronDown, IconExternalLink } from "./icons";
+import { NotificationNavigation } from "./NotificationNavigation";
 import { focusRing, quietButton, rowButton } from "./ui";
 
 // Project notification IDs and durable Inbox IDs are different. In particular,
 // a webhook can be represented by an interaction in the history feed.
-function Notification({ item, onRead }: { item: InboxNotificationSummaryDto; onRead: () => void }) {
+function Notification({
+  item,
+  onRead,
+  onOpen,
+  onClose,
+}: {
+  item: InboxNotificationSummaryDto;
+  onRead: () => void;
+  onOpen?: () => void;
+  onClose?: () => void;
+}) {
   const offline = useOffline();
   const [body, setBody] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const detailId = useId();
 
-  const toggle = async () => {
-    if (body !== null) {
-      setBody(null);
-      return;
-    }
+  const load = useCallback(async () => {
     setBusy(true);
     setError(null);
     try {
@@ -35,6 +42,17 @@ function Notification({ item, onRead }: { item: InboxNotificationSummaryDto; onR
     } finally {
       setBusy(false);
     }
+  }, [item.id]);
+
+  const reading = Boolean(onClose);
+  useEffect(() => {
+    if (reading) void load();
+  }, [load, reading]);
+
+  const toggle = () => {
+    if (onOpen) onOpen();
+    else if (body !== null) onClose?.();
+    else void load();
   };
 
   const markRead = async () => {
@@ -56,11 +74,11 @@ function Notification({ item, onRead }: { item: InboxNotificationSummaryDto; onR
         <button
           type="button"
           aria-controls={body !== null ? detailId : undefined}
-          aria-expanded={body !== null}
+          aria-expanded={reading && body !== null}
           disabled={busy}
           {...offlineProps(offline && body === null)}
           className={`min-w-0 flex-1 rounded-lg text-left ${focusRing}`}
-          onClick={() => void toggle()}
+          onClick={toggle}
         >
           <span className="block truncate text-sm font-medium text-ink">{item.title}</span>
           <span className="block truncate text-xs text-ink-subtle">{item.sourceName}</span>
@@ -106,6 +124,11 @@ function UnreadProject({
   const listId = useId();
   const projectId = project.projectId ?? INBOX_UNFILED_PROJECT;
   const [page, setPage] = useState<InboxNotificationPageDto | null>(null);
+  const [reader, setReader] = useState<{
+    items: InboxNotificationSummaryDto[];
+    id: string;
+  } | null>(null);
+  const reading = reader?.items.find((item) => item.id === reader.id);
   const [loading, setLoading] = useState(false);
   const [retry, setRetry] = useState<"older" | "refresh" | null>(null);
   const request = useRef(0);
@@ -163,6 +186,7 @@ function UnreadProject({
         className={`flex w-full items-center gap-3 rounded-lg py-4 text-left hover:bg-accent-wash ${focusRing}`}
         onClick={() => {
           setExpanded(!expanded);
+          setReader(null);
           setPage(null);
           depth.current = 1;
         }}
@@ -177,10 +201,38 @@ function UnreadProject({
       </button>
       {expanded ? (
         <div id={listId} className="mb-3 border-l-2 border-line pl-4">
-          {page ? (
+          {reader && reading ? (
+            <NotificationNavigation
+              ids={reader.items.map((item) => item.id)}
+              id={reading.id}
+              onOpen={(id) => setReader({ ...reader, id })}
+              back={
+                <button className={quietButton} type="button" onClick={() => setReader(null)}>
+                  Back to project
+                </button>
+              }
+            >
+              <ul>
+                <Notification
+                  key={reading.id}
+                  item={reading}
+                  onClose={() => setReader(null)}
+                  onRead={() => {
+                    setReader((current) => (current?.id === reading.id ? null : current));
+                    onRead();
+                  }}
+                />
+              </ul>
+            </NotificationNavigation>
+          ) : page ? (
             <ul className="divide-y divide-line">
               {page.items.map((item) => (
-                <Notification key={item.id} item={item} onRead={onRead} />
+                <Notification
+                  key={item.id}
+                  item={item}
+                  onOpen={() => setReader({ items: page.items, id: item.id })}
+                  onRead={onRead}
+                />
               ))}
             </ul>
           ) : null}
@@ -201,12 +253,12 @@ function UnreadProject({
               </button>
             </>
           ) : null}
-          {page?.items.length === 0 && !loading && !retry ? (
+          {!reader && page?.items.length === 0 && !loading && !retry ? (
             <p className="text-sm text-ink-subtle">
               No unread notifications left in this project. Refresh to update the list.
             </p>
           ) : null}
-          {page?.nextCursor && !retry ? (
+          {!reader && page?.nextCursor && !retry ? (
             <button
               type="button"
               className={quietButton}
