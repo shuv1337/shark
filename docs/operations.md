@@ -256,8 +256,8 @@ after deployment and during operator review:
     return 404 with or without a session.
   - `/assets/*` checks the session before it looks for the file, so a miss returns 401 anonymously
     and 404 signed in, never the shell. Spot-check `/assets/missing.js` both ways. An anonymous
-    request that accepts `text/html`, such as typing the address into a browser, is redirected to
-    `/login` instead of getting the 401.
+    request that accepts `text/html`, such as typing the address into a browser, returns 302
+    with `Location: /login?next=%2Fassets%2Fmissing.js` for this probe.
 - The OAuth endpoints for the MCP server are intentionally anonymous. They must not return account
   data:
   - `GET /.well-known/oauth-protected-resource`, `/.well-known/oauth-protected-resource/mcp`,
