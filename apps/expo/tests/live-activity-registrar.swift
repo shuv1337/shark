@@ -13,7 +13,7 @@ final class Activity<Attributes> {
   let id = "native"
   var attributes = LiveActivityAttributes()
   var pushToken: Data? = Data([0xab])
-  let updates = AsyncStream<Data>.makeStream()
+  var updates = AsyncStream<Data>.makeStream()
   var pushTokenUpdates: AsyncStream<Data> { updates.stream }
 }
 
@@ -80,11 +80,13 @@ extension HarkLiveActivityTokenCoordinator {
       retryOnForeground()
       precondition(pending[Fixture.activity.id]?.token == Data([0xde]))
       return 503
-    case 15, 16, 18:
+    case 15, 16, 18, 24:
       return 200
     case 17:
       Fixture.activity.pushToken = Data([0xfa])
       retryOnForeground()
+      return 503
+    case 19...23:
       return 503
     default:
       fatalError("unexpected upload")
@@ -154,6 +156,21 @@ extension HarkLiveActivityTokenCoordinator {
     activity.attributes.tokenRegistrationToken = nil
     retryOnForeground()
     await check(rotated)
+    // Reattach the synthetic observer and emit a token while pushToken is nil.
+    activity.attributes.tokenRegistrationToken = "synthetic"
+    activity.pushToken = nil
+    activity.updates = AsyncStream<Data>.makeStream()
+    tokenObservers[activity.id] = nil
+    observe(activity)
+    activity.updates.continuation.yield(Data([0xfb]))
+    activity.updates.continuation.finish()
+    await tokenObservers[activity.id]?.value
+    let missingSnapshot = rotated + Array(repeating: "fb", count: 5)
+    await check(missingSnapshot)
+    retryOnForeground()
+    await check(missingSnapshot + ["fb"])
+    retryOnForeground()
+    await check(missingSnapshot + ["fb"])
     print("Swift registrar checks passed")
   }
 }

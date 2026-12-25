@@ -1,10 +1,10 @@
 # Carried forward from expo-widgets 57.0.6 and adapted for 57.0.17 Live Activity url attributes.
 diff --git a/ios/HarkLiveActivityTokenRegistrar.swift b/ios/HarkLiveActivityTokenRegistrar.swift
 new file mode 100644
-index 0000000..8c2345c
+index 0000000..814f121
 --- /dev/null
 +++ b/ios/HarkLiveActivityTokenRegistrar.swift
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,149 @@
 +import ActivityKit
 +import Foundation
 +
@@ -50,13 +50,17 @@ index 0000000..8c2345c
 +
 +  func retryOnForeground() {
 +    for activity in Activity<LiveActivityAttributes>.activities {
-+      guard let snapshot = activity.pushToken else { continue }
-+      // Retry the emission even after its initial budget drains. Drop the lag
-+      // history when the snapshot catches up or reveals a fresh token.
-+      if let lag = laggingSnapshots[activity.id], lag.stale.contains(snapshot) {
++      let snapshot = activity.pushToken
++      // An absent or stale snapshot can outlast the emission's retry budget.
++      if let lag = laggingSnapshots[activity.id],
++         snapshot.map({ lag.stale.contains($0) }) ?? true {
 +        register(lag.emitted, for: activity, attempts: 1)
-+      } else {
-+        laggingSnapshots[activity.id] = nil
++      } else if let snapshot {
++        if laggingSnapshots[activity.id]?.emitted == snapshot {
++          laggingSnapshots[activity.id] = ([], snapshot)
++        } else {
++          laggingSnapshots[activity.id] = nil
++        }
 +        register(snapshot, for: activity, attempts: 1)
 +      }
 +    }
@@ -72,15 +76,16 @@ index 0000000..8c2345c
 +      for await token in activity.pushTokenUpdates {
 +        // The snapshot can trail more than one emission. Don't let a scan
 +        // restore the old snapshot or an intermediate queued token.
-+        if let snapshot = activity.pushToken, snapshot != token {
++        let snapshot = activity.pushToken
++        if snapshot != token {
 +          let previous = laggingSnapshots[activity.id]
 +          var stale = previous?.stale ?? []
-+          stale.insert(snapshot)
++          if let snapshot { stale.insert(snapshot) }
 +          if let previous { stale.insert(previous.emitted) }
 +          stale.remove(token)
 +          laggingSnapshots[activity.id] = (stale, token)
 +        } else {
-+          laggingSnapshots[activity.id] = nil
++          laggingSnapshots[activity.id] = ([], token)
 +        }
 +        register(token, for: activity)
 +      }
