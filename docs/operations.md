@@ -251,10 +251,13 @@ after deployment and during operator review:
 - Any other page address — anything without a file extension, such as `/pricing` or a typo — is
   also denied anonymously, and returns the application's 404 shell to a signed-in reader, so the
   client renders its own not-found page. This is the only shell served for addresses that have no
-  page. It must not change what the rest of the boundary answers: `/api/*`, `/hooks/*`, `/mcp` and
-  anything under it, `/.well-known/*`, and a miss under `/assets/*` or any path ending in a file
-  extension all still return 404, signed in or not. Spot-check `/api/nope`, `/mcp/anything`,
-  `/.well-known/anything`, `/assets/missing.js`, and `/foo/bar.json`.
+  page. It must not change what the rest of the boundary answers:
+  - Spot-check that `/api/nope`, `/mcp/anything`, `/.well-known/anything`, and `/foo/bar.json`
+    return 404 with or without a session.
+  - `/assets/*` checks the session before it looks for the file, so a miss returns 401 anonymously
+    and 404 signed in, never the shell. Spot-check `/assets/missing.js` both ways. An anonymous
+    request that accepts `text/html`, such as typing the address into a browser, returns 302
+    with `Location: /login?next=%2Fassets%2Fmissing.js` for this probe.
 - The OAuth endpoints for the MCP server are intentionally anonymous. They must not return account
   data:
   - `GET /.well-known/oauth-protected-resource`, `/.well-known/oauth-protected-resource/mcp`,
