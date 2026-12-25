@@ -239,6 +239,13 @@
       "when": 1797053290181,
       "tag": "0033_live_activity_recovery",
       "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "6",
+      "when": 1798194273693,
+      "tag": "0034_live_activity_start_registration",
+      "breakpoints": true
     }
   ]
 }

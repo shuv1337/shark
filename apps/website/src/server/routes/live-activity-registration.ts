@@ -50,7 +50,6 @@ export function registerDeliveryToken(tx: Executor, registration: Registration) 
       deliveryStatus: liveActivityDelivery.status,
       deviceId: liveActivityDelivery.deviceId,
       nativeActivityId: liveActivityDelivery.nativeActivityId,
-      updateTokenUpdatedAt: liveActivityDelivery.updateTokenUpdatedAt,
       activityId: liveActivity.id,
       activityStatus: liveActivity.status,
       expiresAt: liveActivity.expiresAt,
