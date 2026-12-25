@@ -1,10 +1,10 @@
 # Carried forward from expo-widgets 57.0.6 and adapted for 57.0.17 Live Activity url attributes.
 diff --git a/ios/HarkLiveActivityTokenRegistrar.swift b/ios/HarkLiveActivityTokenRegistrar.swift
 new file mode 100644
-index 0000000..90f1cc5
+index 0000000..00cf57d
 --- /dev/null
 +++ b/ios/HarkLiveActivityTokenRegistrar.swift
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,125 @@
 +import ActivityKit
 +import Foundation
 +
@@ -15,6 +15,13 @@ index 0000000..90f1cc5
 +      await HarkLiveActivityTokenCoordinator.shared.start()
 +    }
 +  }
++
++  static func retryOnForeground() {
++    guard #available(iOS 17.2, *) else { return }
++    Task {
++      await HarkLiveActivityTokenCoordinator.shared.retryOnForeground()
++    }
++  }
 +}
 +
 +@available(iOS 17.2, *)
@@ -23,7 +30,8 @@ index 0000000..90f1cc5
 +
 +  private var activityObserver: Task<Void, Never>?
 +  private var tokenObservers: [String: Task<Void, Never>] = [:]
-+  private var uploadedTokens: [String: String] = [:]
++  private var uploadedTokens: [String: Data] = [:]
++  private var pending: [String: (token: Data, attempts: Int)] = [:]
 +
 +  func start() {
 +    guard activityObserver == nil else { return }
@@ -39,25 +47,47 @@ index 0000000..90f1cc5
 +    }
 +  }
 +
++  func retryOnForeground() {
++    for activity in Activity<LiveActivityAttributes>.activities {
++      if let token = activity.pushToken {
++        register(token, for: activity, attempts: 1)
++      }
++    }
++  }
++
 +  private func observe(_ activity: Activity<LiveActivityAttributes>) {
 +    guard tokenObservers[activity.id] == nil else { return }
 +
 +    tokenObservers[activity.id] = Task {
 +      if let token = activity.pushToken {
-+        await register(token, for: activity)
++        register(token, for: activity)
 +      }
 +      for await token in activity.pushTokenUpdates {
-+        await register(token, for: activity)
++        register(activity.pushToken ?? token, for: activity)
 +      }
 +    }
 +  }
 +
++  // One writer per activity. A rotation replaces queued work, while a foreground
++  // scan can neither restart nor shorten a running background retry budget.
 +  private func register(
-+    _ tokenData: Data,
-+    for activity: Activity<LiveActivityAttributes>
-+  ) async {
-+    let token = tokenData.map { String(format: "%02x", $0) }.joined()
-+    guard uploadedTokens[activity.id] != token else { return }
++    _ token: Data,
++    for activity: Activity<LiveActivityAttributes>,
++    attempts: Int = 5
++  ) {
++    let id = activity.id
++    if let current = pending[id] {
++      pending[id] = (token, current.token == token ? max(current.attempts, attempts) : attempts)
++      return
++    }
++    guard uploadedTokens[id] != token else { return }
++    pending[id] = (token, attempts)
++    Task { await upload(for: activity) }
++  }
++
++  private func upload(for activity: Activity<LiveActivityAttributes>) async {
++    let id = activity.id
++    defer { pending[id] = nil }
 +    guard
 +      let urlString = activity.attributes.tokenRegistrationURL,
 +      let url = URL(string: urlString),
@@ -65,32 +95,38 @@ index 0000000..90f1cc5
 +      let deliveryId = activity.attributes.deliveryId
 +    else { return }
 +
-+    let payload = [
-+      "deliveryId": deliveryId,
-+      "registrationToken": registrationToken,
-+      "nativeActivityId": activity.id,
-+      "updateToken": token,
-+    ]
-+    guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return }
++    while let token = pending[id]?.token, uploadedTokens[id] != token {
++      let payload = [
++        "deliveryId": deliveryId,
++        "registrationToken": registrationToken,
++        "nativeActivityId": id,
++        "updateToken": token.map { String(format: "%02x", $0) }.joined(),
++      ]
++      guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return }
 +
-+    var request = URLRequest(url: url)
-+    request.httpMethod = "POST"
-+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-+    request.httpBody = body
++      var request = URLRequest(url: url)
++      request.httpMethod = "POST"
++      request.setValue("application/json", forHTTPHeaderField: "Content-Type")
++      request.httpBody = body
 +
-+    for attempt in 0..<5 {
-+      do {
-+        let (_, response) = try await URLSession.shared.data(for: request)
-+        if let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
-+          uploadedTokens[activity.id] = token
-+          return
++      var attempt = 0
++      while pending[id]?.token == token {
++        attempt += 1
++        do {
++          let (_, response) = try await URLSession.shared.data(for: request)
++          if let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
++            uploadedTokens[id] = token
++            break
++          }
++        } catch {
++          // Retry within the background runtime ActivityKit grants for token delivery.
 +        }
-+      } catch {
-+        // Retry within the background runtime ActivityKit grants for token delivery.
-+      }
 +
-+      let delay = UInt64(1 << attempt) * 500_000_000
-+      try? await Task.sleep(nanoseconds: delay)
++        guard let latest = pending[id], latest.token == token else { break }
++        guard attempt < latest.attempts else { return }
++        let delay = UInt64(1 << (attempt - 1)) * 500_000_000
++        try? await Task.sleep(nanoseconds: delay)
++      }
 +    }
 +  }
 +}
@@ -334,3 +370,15 @@ index 24d4571..cdb6e6c 100644
        )
        let island = DynamicIsland {
          DynamicIslandExpandedRegion(.center) {
+diff --git a/ios/WidgetsModule.swift b/ios/WidgetsModule.swift
+index b1b4295..872a19e 100644
+--- a/ios/WidgetsModule.swift
++++ b/ios/WidgetsModule.swift
+@@ -62,3 +62,7 @@
++    Function("retryLiveActivityTokenRegistration") {
++      HarkLiveActivityTokenRegistrar.retryOnForeground()
++    }
++
+     Function("reloadAllWidgets") {
+       WidgetCenter.shared.reloadAllTimelines()
+     }
