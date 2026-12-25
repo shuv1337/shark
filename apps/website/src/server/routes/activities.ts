@@ -43,6 +43,7 @@ import {
   liveActivityDelivery,
   liveActivityDeliveryAttempt,
   liveActivityOperation,
+  liveActivityStartRegistration,
   service,
   user as userTable,
 } from "../db/schema";
@@ -1002,9 +1003,8 @@ function idempotentStartResponse(c: Context, existing: ActivityRow) {
   );
 }
 
-// A real follow-up reached APNs with a registered update token. Migration 0033
-// retains that evidence after unregister deletes the delivery and its pin.
-// A local MissingUpdateToken result has no APNs status and proves nothing.
+// Unregister leaves either a follow-up that reached APNs (0033) or the
+// registration IDs (0034). A local MissingUpdateToken alone proves nothing.
 function registeredStartTargets(tx: Executor, activityId: string | typeof liveActivity.id) {
   return tx
     .select({ id: liveActivityDelivery.id })
@@ -1018,6 +1018,12 @@ function registeredStartTargets(tx: Executor, activityId: string | typeof liveAc
           isNotNull(liveActivityDelivery.updateTokenUpdatedAt),
         ),
       ),
+    )
+    .union(
+      tx
+        .select({ id: liveActivityStartRegistration.deliveryId })
+        .from(liveActivityStartRegistration)
+        .where(eq(liveActivityStartRegistration.activityId, activityId)),
     )
     .union(
       tx
@@ -1058,45 +1064,30 @@ function interruptedStartOutcome(tx: Executor, activityId: string, operationId: 
 export function reconcileRegisteredStart(
   tx: Executor,
   now: Date,
-  before: Pick<DeliveryRow, "activityId" | "nativeActivityId" | "updateTokenUpdatedAt"> & {
-    deliveryId: string;
-  },
+  { activityId, deliveryId }: { activityId: string; deliveryId: string },
 ) {
-  const { activityId, deliveryId } = before;
   // A live sender will either record its receipt or reconcile after all sends finish.
   if (startsInFlight.has(activityId)) return;
-  const evidence = tx
-    .selectDistinct({ event: liveActivityDeliveryAttempt.event })
+  const receipt = tx
+    .select({ id: liveActivityDeliveryAttempt.id })
     .from(liveActivityDeliveryAttempt)
     .where(
       and(
         eq(liveActivityDeliveryAttempt.activityId, activityId),
         eq(liveActivityDeliveryAttempt.deliveryId, deliveryId),
-        or(
-          eq(liveActivityDeliveryAttempt.event, "start"),
-          isNotNull(liveActivityDeliveryAttempt.apnsStatus),
-        ),
+        eq(liveActivityDeliveryAttempt.event, "start"),
       ),
     )
-    .all();
-  if (evidence.some(({ event }) => event === "start")) return;
-  const first =
-    before.nativeActivityId === null &&
-    before.updateTokenUpdatedAt === null &&
-    evidence.length === 0;
-  reconcileInterruptedStarts(tx, now, { kind: "registration", activityId, first });
+    .get();
+  if (!receipt) reconcileInterruptedStarts(tx, now, { kind: "registration", activityId });
 }
 
 /** Rebuild start totals independently of the current activity sequence and status. */
 function reconcileInterruptedStarts(
   tx: Executor,
   now: Date,
-  source:
-    | { kind: "startup" }
-    | { kind: "dispatch" | "retry"; activityId: string }
-    | { kind: "registration"; activityId: string; first: boolean },
+  source: { kind: "startup" } | { kind: "dispatch" | "retry" | "registration"; activityId: string },
 ) {
-  const firstRegistration = source.kind === "registration" && source.first;
   // A sibling PATCH can advance the activity before every start finishes.
   const pendingTarget = tx
     .select({ id: liveActivityDelivery.id })
@@ -1151,9 +1142,7 @@ function reconcileInterruptedStarts(
           sql`${liveActivityOperation.acceptedCount} + ${liveActivityOperation.failedCount} < ${targetCount}`,
           and(
             gt(liveActivityOperation.failedCount, 0),
-            firstRegistration
-              ? undefined
-              : sql`${liveActivityOperation.acceptedCount} < ${acceptedCount}`,
+            sql`${liveActivityOperation.acceptedCount} < ${acceptedCount}`,
           ),
         ),
       ),
@@ -1173,12 +1162,11 @@ function reconcileInterruptedStarts(
         .run();
     }
     const result = interruptedStartOutcome(tx, activity.id, operation.id);
-    // Unregister can remove an inferred target before it leaves any follow-up
-    // receipt. Preserve the settled totals for targets no longer in the union.
+    // Preserve settled totals for never-registered targets and registrations
+    // already lost before 0034. Neither can be identified from counts alone.
     const settled = operation.acceptedCount + operation.failedCount;
     if (result.accepted + result.failed < settled) {
-      const newlyAccepted = firstRegistration && operation.failedCount > 0 ? 1 : 0;
-      result.accepted = Math.max(operation.acceptedCount + newlyAccepted, result.accepted);
+      result.accepted = Math.max(operation.acceptedCount, result.accepted);
       result.failed = settled - result.accepted;
     }
     if (operation.acceptedCount !== result.accepted || operation.failedCount !== result.failed) {

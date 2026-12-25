@@ -37,6 +37,7 @@ const pinnedTables = [
   "live_activity_delivery",
   "live_activity_delivery_attempt",
   "live_activity_operation",
+  "live_activity_start_registration",
   "macos_device",
   "message_draft",
   "oauth_access_token",

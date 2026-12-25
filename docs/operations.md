@@ -213,6 +213,12 @@ Removing a device still removes its deliveries and credentials. Attempts now kee
 delivery ID until the owning activity or operation is deleted, so a sibling's late end
 does not lose the removed device's outcome. Previously deleted attempts cannot be restored.
 
+Migration `0034_live_activity_start_registration` retains the activity and delivery IDs
+when device removal would erase the last evidence of registration for a start without a
+receipt. Recovery can then count the registration even if its original count update failed.
+A stored start result takes precedence. The IDs disappear with the activity. Registrations
+lost before this migration cannot be reconstructed.
+
 At startup the server clears the native ID, encrypted update token, token timestamp and claim
 on **every** delivery sharing a native ID with another delivery on the same device. The boot log
 contains only the affected row count. This repair is safe to repeat. A signed registration can
@@ -233,10 +239,10 @@ five attempts and runs again on a cold launch for activities still present. Retu
 foreground alone cannot recover an unbound activity after those attempts fail. Treat native
 foreground recovery as a rollout blocker.
 
-**Rollback across 0033 requires the pre-0033 database.** Readiness now requires 34 ordered
-records ending at `1797053290181`. To return to 0032, follow the
+**Rollback across 0034 requires the pre-0034 database.** Readiness requires 35 ordered
+records ending at `1798194273693`. To return to 0033, follow the
 [verified restore procedure](#rolling-back-across-a-pending-migration) using the copy with
-33 records captured before 0033. Preserve a separate copy of the migrated database for
+34 records captured before 0034. Preserve a separate copy of the migrated database for
 reconciliation. A restore cannot recall pushes already sent.
 
 ## Manual checks
@@ -338,6 +344,7 @@ migrations. Deleting ledger rows leaves the schema ahead and breaks the next upg
 
 | Migration being undone | Required pre-migration copy | Expected schema in the copy |
 | --- | --- | --- |
+| `0034_live_activity_start_registration` | Before 0034, through 0033 with 34 records ending at `1797053290181` | `live_activity_delivery.end_replay_claim` present, `live_activity_start_registration` absent |
 | `0033_live_activity_recovery` | Before 0033, through 0032 with 33 records ending at `1797050703544` | `device.unregister_secret_hash` present, `live_activity_delivery.end_replay_claim` absent |
 | `0032_device_unregister` | Before 0032, through 0031 with 32 records ending at `1796507672171` | `feedback` present, both later columns absent |
 | `0031_agent_feedback` | Before 0031, through 0030 with 31 records ending at `1795055014388` | `feedback` and both later columns absent |

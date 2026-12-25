@@ -202,7 +202,7 @@ describe("0033_live_activity_recovery migration", () => {
     runDrizzle(database, migrationsUpTo(RECOVERY_INDEX + 1));
     expect(count.get()).toBe(34);
     expect(databaseBackupContractIssue(database)).toBeNull();
-    expect(databaseContractIssue(database)).toBeNull();
+    expect(databaseContractIssue(database)).toMatch(/version/);
     expect(
       database.prepare("SELECT unregister_secret_hash FROM device WHERE id = 'dev'").pluck().get(),
     ).toBe("synthetic-unregister-hash");
@@ -232,4 +232,43 @@ describe("0033_live_activity_recovery migration", () => {
     database.exec("DELETE FROM live_activity WHERE id = 'act'");
     expect(database.prepare("SELECT id FROM live_activity_delivery_attempt").all()).toEqual([]);
   });
+});
+
+it("0034 retains only otherwise lost registrations when a device leaves after upgrade", () => {
+  const database = open();
+  runDrizzle(database, migrationsUpTo(RECOVERY_INDEX + 1));
+  database.exec(`
+    INSERT INTO user (id, name, email, email_verified, created_at, updated_at)
+      VALUES ('owner', 'Owner', 'owner@example.test', 1, 1, 1);
+    INSERT INTO api_token (id, user_id, name, token_hash, prefix, scopes, created_at)
+      VALUES ('tok', 'owner', 'Agent', 'synthetic-agent-hash', 'synthetic', '[]', 1);
+    INSERT INTO device (id, user_id, expo_push_token, created_at, last_seen_at)
+      VALUES ('dev', 'owner', 'synthetic-device', 1, 1);
+    INSERT INTO live_activity (id, user_id, requester_token_id, schema_version, props, status,
+      sequence, expires_at, created_at, updated_at)
+      SELECT value, 'owner', 'tok', 1, '{}', 'ended', 1, 3, 1, 1
+      FROM json_each('["registered","missing","receipt","followup"]');
+    INSERT INTO live_activity_delivery (id, activity_id, device_id, status, environment,
+      schema_version, created_at, updated_at, update_token_updated_at)
+      SELECT 'del-' || id, id, 'dev', 'ended', 'sandbox', 1, 1, 1,
+        CASE WHEN id != 'missing' THEN 2 END FROM live_activity;
+    INSERT INTO live_activity_operation (id, activity_id, requester_token_id, event, sequence, created_at)
+      VALUES ('start', 'receipt', 'tok', 'start', 0, 1), ('end', 'followup', 'tok', 'end', 1, 1);
+    INSERT INTO live_activity_delivery_attempt (id, activity_id, delivery_id, operation_id,
+      requester_token_id, event, sequence, apns_status, created_at)
+      VALUES ('first', 'receipt', 'del-receipt', 'start', 'tok', 'start', 0, 410, 2),
+             ('second', 'followup', 'del-followup', 'end', 'tok', 'end', 1, 200, 2);
+  `);
+  runDrizzle(database, migrationRoot);
+  expect(databaseContractIssue(database)).toBeNull();
+  const retained = database.prepare("SELECT * FROM live_activity_start_registration");
+  expect(retained.all()).toEqual([]);
+  database.exec("DELETE FROM device WHERE id = 'dev'");
+  expect(retained.all()).toEqual([{ activity_id: "registered", delivery_id: "del-registered" }]);
+  expect(
+    database.prepare("SELECT count(*) FROM live_activity_delivery_attempt").pluck().get(),
+  ).toBe(2);
+  database.exec("DELETE FROM live_activity");
+  expect(retained.all()).toEqual([]);
+  expect(database.pragma("foreign_key_check")).toEqual([]);
 });

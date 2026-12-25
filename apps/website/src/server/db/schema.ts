@@ -4,6 +4,7 @@ import {
   check,
   index,
   integer,
+  primaryKey,
   real,
   sqliteTable,
   text,
@@ -830,6 +831,19 @@ export const liveActivityDelivery = sqliteTable(
       ),
     index("live_activity_delivery_native_id_idx").on(table.nativeActivityId),
   ],
+);
+
+// Migration 0034 retains only the IDs when unregister would erase the last
+// evidence of a receiptless START. The activity owns this history.
+export const liveActivityStartRegistration = sqliteTable(
+  "live_activity_start_registration",
+  {
+    activityId: text("activity_id")
+      .notNull()
+      .references(() => liveActivity.id, { onDelete: "cascade" }),
+    deliveryId: text("delivery_id").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.activityId, table.deliveryId] })],
 );
 
 export const liveActivityOperation = sqliteTable(
