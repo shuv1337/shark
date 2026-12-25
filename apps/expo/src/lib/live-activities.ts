@@ -1,4 +1,5 @@
 import { LIVE_ACTIVITY_SCHEMA_VERSION } from "@hark/contracts";
+import { requireOptionalNativeModule } from "expo";
 import * as Application from "expo-application";
 import * as SecureStore from "expo-secure-store";
 import { addPushToStartTokenListener, type LiveActivity } from "expo-widgets";
@@ -128,7 +129,10 @@ function observePushToStart(knownDeviceId?: string): void {
   }
 }
 
-export async function syncLiveActivityTokens(knownDeviceId?: string): Promise<void> {
+export async function syncLiveActivityTokens(
+  knownDeviceId?: string,
+  isStillForeground?: () => boolean,
+): Promise<void> {
   if (Platform.OS !== "ios") return;
   const generation = getDirectoryGeneration();
   const version = ++scanVersion;
@@ -136,6 +140,16 @@ export async function syncLiveActivityTokens(knownDeviceId?: string): Promise<vo
   resetInstanceSubscriptions();
   const id = await deviceId(knownDeviceId);
   if (!id || !current()) return;
+  if (isStillForeground?.()) {
+    // Only the native registrar has the signed attributes needed for a first binding.
+    try {
+      requireOptionalNativeModule<{ retryLiveActivityTokenRegistration?(): void }>(
+        "ExpoWidgets",
+      )?.retryLiveActivityTokenRegistration?.();
+    } catch {
+      // A bridge failure must not prevent the usual session uploads and listeners.
+    }
+  }
   let instances: ReturnType<typeof HarkAgentActivity.getInstances>;
   try {
     instances = HarkAgentActivity.getInstances();
@@ -150,13 +164,15 @@ export function startLiveActivityTokenSync(): () => void {
   if (Platform.OS === "ios" && !pushToStartSubscription) observePushToStart();
   if (Platform.OS === "ios" && !appStateSubscription) {
     const generation = getDirectoryGeneration();
+    let active = false;
     const subscription = AppState.addEventListener("change", (state) => {
+      active = state === "active";
       if (
-        state === "active" &&
+        active &&
         appStateSubscription === subscription &&
         generation === getDirectoryGeneration()
       ) {
-        void syncLiveActivityTokens();
+        void syncLiveActivityTokens(undefined, () => active);
       }
     });
     appStateSubscription = subscription;

@@ -395,6 +395,9 @@ Deferred on purpose:
   `0033_live_activity_recovery` keeps attempt history across device removal and stores replay
   claims. Startup reconciles interrupted starts and resumes pending ends. Expo token observers
   discard work from a stopped subscription, a prior scan or an earlier account generation.
+  On authenticated foreground transitions with a device ID, Expo also signals the patched
+  Swift registrar to retry unacknowledged tokens on surviving activities. The optional
+  `ExpoWidgets` method takes no arguments and returns no signed registration material.
 - `7f48a0b` — ops alerts and agent feedback, selectively ported (S3):
   - `lib/ops.ts` posts to the optional `OPS_WEBHOOK_URL` (https only; unset, empty, or under
     tests it sends nothing). Unlike upstream's bare `fetch`, it goes through the pinned

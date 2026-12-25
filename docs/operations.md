@@ -240,10 +240,21 @@ timestamp and operation. Only the current claim can update the outcome.
 
 After duplicate repair, a server-started activity needs a fresh signed registration from its
 own iOS registrar. Foreground session uploads with only a native ID can rotate an existing
-binding. They receive 404 for an unknown or ambiguous ID. The current iOS registrar makes
-five attempts and runs again on a cold launch for activities still present. Returning to the
-foreground alone cannot recover an unbound activity after those attempts fail. Treat native
-foreground recovery as a rollout blocker.
+binding. They receive 404 for an unknown or ambiguous ID.
+
+On iOS 17.2 and later, the native registrar makes up to five signed attempts for each
+observed token and scans surviving activities on cold launch. In builds with the foreground
+retry, returning to the foreground while signed in with a registered device also triggers
+one signed attempt per surviving activity with an unacknowledged current token. Concurrent
+scans share in-flight work. A rotated token supersedes queued retries. Acknowledgments live
+only in memory, so a cold launch can re-register a token acknowledged before a database
+repair. The server still enforces delivery ownership and expiry.
+
+Older builds need a cold launch after retry exhaustion. Keep physical-device acceptance
+pending until a build with the native patch recovers a missed registration on foreground
+without relaunching. To check the registrar locally after a frozen install, run
+`bash apps/expo/tests/live-activity-registrar.sh` on macOS with Swift installed. The harness
+uses synthetic activities, HTTP responses and a mock clock.
 
 **Rollback across 0034 requires the pre-0034 database.** Readiness requires 35 ordered
 records ending at `1798194273693`. To return to 0033, follow the

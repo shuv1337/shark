@@ -4,6 +4,9 @@ process.env.EXPO_PUBLIC_APNS_ENVIRONMENT = "sandbox";
 
 const state = vi.hoisted(() => ({
   generation: 1,
+  deviceId: vi.fn(async (): Promise<string | null> => "dev_1"),
+  retry: vi.fn(),
+  nativeModule: vi.fn(),
   pushListener: null as ((event: { activityPushToStartToken: string }) => void) | null,
   instances: [] as Array<Record<string, unknown>>,
   uploads: [] as Array<Record<string, unknown>>,
@@ -16,7 +19,12 @@ vi.mock("./app-directory", () => ({ getDirectoryGeneration: () => state.generati
 vi.mock("expo-application", () => ({
   getIosPushNotificationServiceEnvironmentAsync: async () => state.pushEnvironment,
 }));
-vi.mock("expo-secure-store", () => ({ getItemAsync: async () => "dev_1" }));
+vi.mock("expo-secure-store", () => ({ getItemAsync: state.deviceId }));
+vi.mock("expo", () => ({
+  requireOptionalNativeModule: state.nativeModule.mockImplementation(() => ({
+    retryLiveActivityTokenRegistration: state.retry,
+  })),
+}));
 vi.mock("expo-widgets", () => ({
   addPushToStartTokenListener: (listener: typeof state.pushListener) => {
     state.pushListener = listener;
@@ -61,6 +69,9 @@ function instance(id: unknown, token: string, usePublicId = false) {
 }
 
 afterEach(() => {
+  state.retry.mockReset();
+  state.nativeModule.mockClear();
+  state.deviceId.mockReset();
   state.instances = [];
   state.uploads.length = 0;
   state.pushListener = null;
@@ -213,9 +224,73 @@ describe("Live Activity token sync", () => {
       await new Promise<void>((resolve) => setImmediate(resolve));
       if (action !== "stop") stop();
       expect(api.registerLiveActivityPushToStartToken).not.toHaveBeenCalled();
+      expect(state.retry).not.toHaveBeenCalled();
       expect(state.uploads).toEqual([]);
     },
   );
+
+  it("signals Swift without arguments only on active with a device, even without JS instances", async () => {
+    const stop = startLiveActivityTokenSync();
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      state.appStateListener?.("inactive");
+      state.deviceId.mockResolvedValueOnce(null);
+      state.appStateListener?.("active");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(state.nativeModule).not.toHaveBeenCalled();
+
+      state.appStateListener?.("active");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(state.nativeModule).toHaveBeenCalledWith("ExpoWidgets");
+      expect(state.retry.mock.calls).toEqual([[]]);
+    } finally {
+      stop();
+    }
+  });
+
+  it.each(["stop", "account change", "replacement", "leaving the foreground"])(
+    "drops a foreground signal waiting for device ID after %s",
+    async (action) => {
+      let stop = startLiveActivityTokenSync();
+      const held = Promise.withResolvers<string>();
+      state.deviceId.mockReturnValueOnce(held.promise);
+      const foreground = state.appStateListener;
+      foreground?.("active");
+      if (action === "account change") state.generation++;
+      else if (action === "leaving the foreground") foreground?.("background");
+      else {
+        stop();
+        if (action === "replacement") {
+          stop = startLiveActivityTokenSync();
+          foreground?.("active");
+        }
+      }
+      held.resolve("dev_1");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (action !== "stop") stop();
+      expect(state.retry).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["missing", "throws"])("keeps session uploads when the signal %s", async (mode) => {
+    const stop = startLiveActivityTokenSync();
+    try {
+      if (mode === "missing") state.nativeModule.mockReturnValueOnce({});
+      else
+        state.retry.mockImplementationOnce(() => {
+          throw new Error("bridge unavailable");
+        });
+      state.instances = [instance("native-session", "fe".repeat(32))];
+      state.appStateListener?.("active");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(state.nativeModule).toHaveBeenCalledOnce();
+      expect(state.uploads).toEqual([
+        expect.objectContaining({ nativeActivityId: "native-session" }),
+      ]);
+    } finally {
+      stop();
+    }
+  });
 
   it("retries the same native ID on foreground after a refused session upload", async () => {
     const upload = vi
