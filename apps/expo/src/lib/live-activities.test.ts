@@ -248,7 +248,7 @@ describe("Live Activity token sync", () => {
     }
   });
 
-  it.each(["stop", "account change", "replacement"])(
+  it.each(["stop", "account change", "replacement", "leaving the foreground"])(
     "drops a foreground signal waiting for device ID after %s",
     async (action) => {
       let stop = startLiveActivityTokenSync();
@@ -257,6 +257,7 @@ describe("Live Activity token sync", () => {
       const foreground = state.appStateListener;
       foreground?.("active");
       if (action === "account change") state.generation++;
+      else if (action === "leaving the foreground") foreground?.("background");
       else {
         stop();
         if (action === "replacement") {

@@ -131,7 +131,7 @@ function observePushToStart(knownDeviceId?: string): void {
 
 export async function syncLiveActivityTokens(
   knownDeviceId?: string,
-  reason: "sync" | "foreground" = "sync",
+  isStillForeground?: () => boolean,
 ): Promise<void> {
   if (Platform.OS !== "ios") return;
   const generation = getDirectoryGeneration();
@@ -140,7 +140,7 @@ export async function syncLiveActivityTokens(
   resetInstanceSubscriptions();
   const id = await deviceId(knownDeviceId);
   if (!id || !current()) return;
-  if (reason === "foreground") {
+  if (isStillForeground?.()) {
     // Only the native registrar has the signed attributes needed for a first binding.
     try {
       requireOptionalNativeModule<{ retryLiveActivityTokenRegistration?(): void }>(
@@ -164,13 +164,15 @@ export function startLiveActivityTokenSync(): () => void {
   if (Platform.OS === "ios" && !pushToStartSubscription) observePushToStart();
   if (Platform.OS === "ios" && !appStateSubscription) {
     const generation = getDirectoryGeneration();
+    let active = false;
     const subscription = AppState.addEventListener("change", (state) => {
+      active = state === "active";
       if (
-        state === "active" &&
+        active &&
         appStateSubscription === subscription &&
         generation === getDirectoryGeneration()
       ) {
-        void syncLiveActivityTokens(undefined, "foreground");
+        void syncLiveActivityTokens(undefined, () => active);
       }
     });
     appStateSubscription = subscription;
