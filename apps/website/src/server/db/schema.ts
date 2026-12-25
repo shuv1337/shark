@@ -866,6 +866,7 @@ export const liveActivityOperation = sqliteTable(
     requestHash: text("request_hash"),
     acceptedCount: integer("accepted_count").notNull().default(0),
     failedCount: integer("failed_count").notNull().default(0),
+    legacyStartAccepts: integer("legacy_start_accepts").notNull().default(0),
     createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
   },
   (table) => [

@@ -216,8 +216,11 @@ does not lose the removed device's outcome. Previously deleted attempts cannot b
 Migration `0034_live_activity_start_registration` retains the activity and delivery IDs
 when device removal would erase the last evidence of registration for a start without a
 receipt. Recovery can then count the registration even if its original count update failed.
-A stored start result takes precedence. The IDs disappear with the activity. Registrations
-lost before this migration cannot be reconstructed.
+A stored start result takes precedence. The IDs disappear with the activity. For registrations
+lost before upgrade, the migration preserves only the number of settled accepts that surviving
+targets cannot explain, capped by the number of missing targets. This lets a new registration
+count once without reconstructing lost IDs. Readiness checks for the retention trigger on
+`live_activity_delivery` and the `legacy_start_accepts` column on `live_activity_operation`.
 
 At startup the server clears the native ID, encrypted update token, token timestamp and claim
 on **every** delivery sharing a native ID with another delivery on the same device. The boot log
@@ -344,7 +347,7 @@ migrations. Deleting ledger rows leaves the schema ahead and breaks the next upg
 
 | Migration being undone | Required pre-migration copy | Expected schema in the copy |
 | --- | --- | --- |
-| `0034_live_activity_start_registration` | Before 0034, through 0033 with 34 records ending at `1797053290181` | `live_activity_delivery.end_replay_claim` present, `live_activity_start_registration` absent |
+| `0034_live_activity_start_registration` | Before 0034, through 0033 with 34 records ending at `1797053290181` | `live_activity_delivery.end_replay_claim` present, `live_activity_start_registration` and `live_activity_operation.legacy_start_accepts` absent |
 | `0033_live_activity_recovery` | Before 0033, through 0032 with 33 records ending at `1797050703544` | `device.unregister_secret_hash` present, `live_activity_delivery.end_replay_claim` absent |
 | `0032_device_unregister` | Before 0032, through 0031 with 32 records ending at `1796507672171` | `feedback` present, both later columns absent |
 | `0031_agent_feedback` | Before 0031, through 0030 with 31 records ending at `1795055014388` | `feedback` and both later columns absent |

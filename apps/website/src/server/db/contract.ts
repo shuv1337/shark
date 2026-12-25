@@ -59,10 +59,11 @@ const tableIntroducedAt = new Map(
 );
 export const REQUIRED_TABLES = [...tableIntroducedAt.keys()];
 
-// Column-only migrations leave the table set unchanged. Use zero-based journal indices here too.
+// Use zero-based journal indices for required columns too.
 const columnsIntroducedAt = [
   { table: "device", column: "unregister_secret_hash", index: 32 },
   { table: "live_activity_delivery", column: "end_replay_claim", index: 33 },
+  { table: "live_activity_operation", column: "legacy_start_accepts", index: 34 },
 ] as const;
 
 // The deployed migrations are immutable. Use Drizzle's own hashing of the
@@ -119,6 +120,16 @@ function contractIssue(database: Database.Database, allowOlder: boolean): string
     } else if (present) {
       return "Database schema is ahead of its migration history.";
     }
+  }
+  if (
+    history.length > 34 &&
+    !database
+      .prepare(
+        "select 1 from sqlite_master where type = 'trigger' and name = 'retain_live_activity_start_registration' and tbl_name = 'live_activity_delivery'",
+      )
+      .get()
+  ) {
+    return "Database is missing the START registration retention trigger.";
   }
   return null;
 }

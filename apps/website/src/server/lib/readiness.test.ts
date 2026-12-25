@@ -76,6 +76,12 @@ function makeDatabase(options?: { migrationCount?: number; latest?: number }) {
   if (count >= 33) database.exec("alter table device add column unregister_secret_hash text");
   if (count >= 34)
     database.exec("alter table live_activity_delivery add column end_replay_claim text");
+  if (count >= 35)
+    database.exec(`
+    alter table live_activity_operation add column legacy_start_accepts integer default 0 not null;
+    create trigger retain_live_activity_start_registration after delete on live_activity_delivery
+    begin select 1; end;
+  `);
   const insert = database.prepare(
     'insert into "__drizzle_migrations" (hash, created_at) values (?, ?)',
   );
@@ -106,6 +112,18 @@ describe("databaseIsReady", () => {
   it("rejects a current ledger without the 0033 replay claim", () => {
     const database = makeDatabase();
     database.exec("alter table live_activity_delivery drop column end_replay_claim");
+    expect(databaseIsReady(database)).toBe(false);
+  });
+
+  it("rejects a current ledger without the 0034 legacy count", () => {
+    const database = makeDatabase();
+    database.exec("alter table live_activity_operation drop column legacy_start_accepts");
+    expect(databaseIsReady(database)).toBe(false);
+  });
+
+  it("rejects a current ledger without the 0034 retention trigger", () => {
+    const database = makeDatabase();
+    database.exec("drop trigger retain_live_activity_start_registration");
     expect(databaseIsReady(database)).toBe(false);
   });
 

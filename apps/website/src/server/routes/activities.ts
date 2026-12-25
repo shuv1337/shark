@@ -1142,7 +1142,7 @@ function reconcileInterruptedStarts(
           sql`${liveActivityOperation.acceptedCount} + ${liveActivityOperation.failedCount} < ${targetCount}`,
           and(
             gt(liveActivityOperation.failedCount, 0),
-            sql`${liveActivityOperation.acceptedCount} < ${acceptedCount}`,
+            sql`${liveActivityOperation.acceptedCount} < ${acceptedCount} + ${liveActivityOperation.legacyStartAccepts}`,
           ),
         ),
       ),
@@ -1162,11 +1162,16 @@ function reconcileInterruptedStarts(
         .run();
     }
     const result = interruptedStartOutcome(tx, activity.id, operation.id);
-    // Preserve settled totals for never-registered targets and registrations
-    // already lost before 0034. Neither can be identified from counts alone.
+    // The migration separated already counted, lost accepts from surviving IDs
+    // before any new registration could mask the gap. Keep other missing targets
+    // failed, and never convert a known failure into a legacy accept.
     const settled = operation.acceptedCount + operation.failedCount;
-    if (result.accepted + result.failed < settled) {
-      result.accepted = Math.max(operation.acceptedCount, result.accepted);
+    const missing = settled - result.accepted - result.failed;
+    if (missing > 0) {
+      result.accepted = Math.max(
+        operation.acceptedCount,
+        result.accepted + Math.min(missing, operation.legacyStartAccepts),
+      );
       result.failed = settled - result.accepted;
     }
     if (operation.acceptedCount !== result.accepted || operation.failedCount !== result.failed) {
