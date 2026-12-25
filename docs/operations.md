@@ -213,6 +213,18 @@ Removing a device still removes its deliveries and credentials. Attempts now kee
 delivery ID until the owning activity or operation is deleted, so a sibling's late end
 does not lose the removed device's outcome. Previously deleted attempts cannot be restored.
 
+Migration `0034_live_activity_start_registration` retains the activity and delivery IDs
+when device removal would erase the last evidence of registration for a start without a
+receipt. Recovery can then count the registration even if its original count update failed.
+A stored start result takes precedence. The IDs disappear with the activity. For registrations
+lost before upgrade, the migration preserves only the number of settled accepts that surviving
+targets cannot explain, capped by the number of missing targets. A surviving registration
+whose repair failed before upgrade can already explain an accepted count from a removed
+device. In that case the old total can remain low because the original credit cannot be
+attributed to either device. The migration preserves the recorded count and recovery uses
+registration evidence retained after upgrade. Readiness checks for the retention trigger on
+`live_activity_delivery` and the `legacy_start_accepts` column on `live_activity_operation`.
+
 At startup the server clears the native ID, encrypted update token, token timestamp and claim
 on **every** delivery sharing a native ID with another delivery on the same device. The boot log
 contains only the affected row count. This repair is safe to repeat. A signed registration can
@@ -244,10 +256,10 @@ without relaunching. To check the registrar locally after a frozen install, run
 `bash apps/expo/tests/live-activity-registrar.sh` on macOS with Swift installed. The harness
 uses synthetic activities, HTTP responses and a mock clock.
 
-**Rollback across 0033 requires the pre-0033 database.** Readiness now requires 34 ordered
-records ending at `1797053290181`. To return to 0032, follow the
+**Rollback across 0034 requires the pre-0034 database.** Readiness requires 35 ordered
+records ending at `1798194273693`. To return to 0033, follow the
 [verified restore procedure](#rolling-back-across-a-pending-migration) using the copy with
-33 records captured before 0033. Preserve a separate copy of the migrated database for
+34 records captured before 0034. Preserve a separate copy of the migrated database for
 reconciliation. A restore cannot recall pushes already sent.
 
 ## Manual checks
@@ -262,10 +274,13 @@ after deployment and during operator review:
 - Any other page address — anything without a file extension, such as `/pricing` or a typo — is
   also denied anonymously, and returns the application's 404 shell to a signed-in reader, so the
   client renders its own not-found page. This is the only shell served for addresses that have no
-  page. It must not change what the rest of the boundary answers: `/api/*`, `/hooks/*`, `/mcp` and
-  anything under it, `/.well-known/*`, and a miss under `/assets/*` or any path ending in a file
-  extension all still return 404, signed in or not. Spot-check `/api/nope`, `/mcp/anything`,
-  `/.well-known/anything`, `/assets/missing.js`, and `/foo/bar.json`.
+  page. It must not change what the rest of the boundary answers:
+  - Spot-check that `/api/nope`, `/mcp/anything`, `/.well-known/anything`, and `/foo/bar.json`
+    return 404 with or without a session.
+  - `/assets/*` checks the session before it looks for the file, so a miss returns 401 anonymously
+    and 404 signed in, never the shell. Spot-check `/assets/missing.js` both ways. An anonymous
+    request that accepts `text/html`, such as typing the address into a browser, returns 302
+    with `Location: /login?next=%2Fassets%2Fmissing.js` for this probe.
 - The OAuth endpoints for the MCP server are intentionally anonymous. They must not return account
   data:
   - `GET /.well-known/oauth-protected-resource`, `/.well-known/oauth-protected-resource/mcp`,
@@ -349,6 +364,7 @@ migrations. Deleting ledger rows leaves the schema ahead and breaks the next upg
 
 | Migration being undone | Required pre-migration copy | Expected schema in the copy |
 | --- | --- | --- |
+| `0034_live_activity_start_registration` | Before 0034, through 0033 with 34 records ending at `1797053290181` | `live_activity_delivery.end_replay_claim` present, `live_activity_start_registration` and `live_activity_operation.legacy_start_accepts` absent |
 | `0033_live_activity_recovery` | Before 0033, through 0032 with 33 records ending at `1797050703544` | `device.unregister_secret_hash` present, `live_activity_delivery.end_replay_claim` absent |
 | `0032_device_unregister` | Before 0032, through 0031 with 32 records ending at `1796507672171` | `feedback` present, both later columns absent |
 | `0031_agent_feedback` | Before 0031, through 0030 with 31 records ending at `1795055014388` | `feedback` and both later columns absent |
