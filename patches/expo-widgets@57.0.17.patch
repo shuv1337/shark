@@ -1,10 +1,10 @@
 # Carried forward from expo-widgets 57.0.6 and adapted for 57.0.17 Live Activity url attributes.
 diff --git a/ios/HarkLiveActivityTokenRegistrar.swift b/ios/HarkLiveActivityTokenRegistrar.swift
 new file mode 100644
-index 0000000..814f121
+index 0000000..2228e17
 --- /dev/null
 +++ b/ios/HarkLiveActivityTokenRegistrar.swift
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,155 @@
 +import ActivityKit
 +import Foundation
 +
@@ -32,6 +32,7 @@ index 0000000..814f121
 +  private var tokenObservers: [String: Task<Void, Never>] = [:]
 +  private var uploadedTokens: [String: Data] = [:]
 +  private var pending: [String: (token: Data, attempts: Int)] = [:]
++  private var lastSnapshotTokens: [String: Data] = [:]
 +  private var laggingSnapshots: [String: (stale: Set<Data>, emitted: Data)] = [:]
 +
 +  func start() {
@@ -61,6 +62,7 @@ index 0000000..814f121
 +        } else {
 +          laggingSnapshots[activity.id] = nil
 +        }
++        lastSnapshotTokens[activity.id] = snapshot
 +        register(snapshot, for: activity, attempts: 1)
 +      }
 +    }
@@ -71,6 +73,7 @@ index 0000000..814f121
 +
 +    tokenObservers[activity.id] = Task {
 +      if let token = activity.pushToken {
++        lastSnapshotTokens[activity.id] = token
 +        register(token, for: activity)
 +      }
 +      for await token in activity.pushTokenUpdates {
@@ -81,6 +84,9 @@ index 0000000..814f121
 +          let previous = laggingSnapshots[activity.id]
 +          var stale = previous?.stale ?? []
 +          if let snapshot { stale.insert(snapshot) }
++          if let lastSnapshot = lastSnapshotTokens[activity.id] { stale.insert(lastSnapshot) }
++          if let uploaded = uploadedTokens[activity.id] { stale.insert(uploaded) }
++          if let queued = pending[activity.id]?.token { stale.insert(queued) }
 +          if let previous { stale.insert(previous.emitted) }
 +          stale.remove(token)
 +          laggingSnapshots[activity.id] = (stale, token)

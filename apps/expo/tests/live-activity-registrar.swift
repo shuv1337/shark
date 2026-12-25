@@ -86,7 +86,14 @@ extension HarkLiveActivityTokenCoordinator {
       Fixture.activity.pushToken = Data([0xfa])
       retryOnForeground()
       return 503
-    case 19...23:
+    case 19:
+      // The previously registered snapshot can reappear while FB is in flight.
+      Fixture.activity.pushToken = Data([0xef])
+      retryOnForeground()
+      precondition(pending[Fixture.activity.id]?.token == Data([0xfb]), "old snapshot displaced emitted token")
+      Fixture.activity.pushToken = nil
+      return 503
+    case 20...23:
       return 503
     default:
       fatalError("unexpected upload")
@@ -169,6 +176,7 @@ extension HarkLiveActivityTokenCoordinator {
     await check(missingSnapshot)
     retryOnForeground()
     await check(missingSnapshot + ["fb"])
+    activity.pushToken = Data([0xfa])
     retryOnForeground()
     await check(missingSnapshot + ["fb"])
     print("Swift registrar checks passed")
