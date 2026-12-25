@@ -218,8 +218,11 @@ when device removal would erase the last evidence of registration for a start wi
 receipt. Recovery can then count the registration even if its original count update failed.
 A stored start result takes precedence. The IDs disappear with the activity. For registrations
 lost before upgrade, the migration preserves only the number of settled accepts that surviving
-targets cannot explain, capped by the number of missing targets. This lets a new registration
-count once without reconstructing lost IDs. Readiness checks for the retention trigger on
+targets cannot explain, capped by the number of missing targets. A surviving registration
+whose repair failed before upgrade can already explain an accepted count from a removed
+device. In that case the old total can remain low because the original credit cannot be
+attributed to either device. The migration preserves the recorded count and recovery uses
+registration evidence retained after upgrade. Readiness checks for the retention trigger on
 `live_activity_delivery` and the `legacy_start_accepts` column on `live_activity_operation`.
 
 At startup the server clears the native ID, encrypted update token, token timestamp and claim
